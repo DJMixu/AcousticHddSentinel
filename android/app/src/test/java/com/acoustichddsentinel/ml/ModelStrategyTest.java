@@ -7,6 +7,9 @@ import android.content.SharedPreferences;
 import org.junit.Before;
 import org.junit.Test;
 
+import com.acoustichddsentinel.dsp.DspConstants;
+
+import java.io.IOException;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
@@ -15,6 +18,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 
 /**
  * Zestaw testów jednostkowych dla wzorca Strategii, zarządzania modelami AI
@@ -300,6 +304,83 @@ public class ModelStrategyTest {
         ClassificationResult scratching = new ClassificationResult("scratching", 0.85f, null, true, 15);
         assertTrue(scratching.isAnomaly());
         assertTrue(scratching.getRecommendation().contains("Head Crash"));
+    }
+
+    // =========================================================================
+    // 6. Testy audytowe C3 (brak cichego fallbacku SMPC) i H5 (walidacja / shutdown)
+    // =========================================================================
+
+    @Test
+    public void testAlternativeDetectorThrowsExplicitlyWithoutSmpcAsset() {
+        AlternativeCnnDetector altDetector = new AlternativeCnnDetector(mockContext);
+        assertFalse("Bez plików SMPC w assets isAvailable() musi zwrócić false", altDetector.isAvailable());
+        try {
+            altDetector.load();
+            fail("AlternativeCnnDetector.load() musi rzucić IOException bez cichego fallbacku na model klasyczny");
+        } catch (IOException expected) {
+            assertTrue(expected.getMessage().contains("SMPC") || expected.getMessage().contains("ALTERNATIVE"));
+        } catch (Exception e) {
+            fail("Oczekiwano IOException, otrzymano: " + e.getClass().getName());
+        }
+        assertFalse(altDetector.isLoaded());
+    }
+
+    @Test
+    public void testDetectorsValidateFlatTensorNullAndLength() throws Exception {
+        LegacyCnnDetector legacyDetector = new LegacyCnnDetector(mockContext);
+        AlternativeCnnDetector altDetector = new AlternativeCnnDetector(mockContext);
+        float[] invalidTensor = new float[100];
+
+        for (DiskFailureDetector detector : new DiskFailureDetector[]{legacyDetector, altDetector}) {
+            try {
+                detector.classifyChunk(null);
+                fail(detector.getModelName() + " powinien odrzucić null flatTensor");
+            } catch (IllegalArgumentException expected) {
+                // Oczekiwany wyjątek H5
+            }
+
+            try {
+                detector.classifyChunk(invalidTensor);
+                fail(detector.getModelName() + " powinien odrzucić błędną długość flatTensor");
+            } catch (IllegalArgumentException expected) {
+                // Oczekiwany wyjątek H5
+            }
+        }
+    }
+
+    @Test
+    public void testModelStrategyManagerBlocksOperationsAfterClose() {
+        ModelStrategyManager manager = new ModelStrategyManager(mockContext);
+        assertFalse(manager.isShutdown());
+        assertFalse(manager.isAlternativeModelAvailable());
+
+        manager.close();
+        assertTrue("Flaga isShutdown musi być true po close()", manager.isShutdown());
+
+        try {
+            manager.loadActiveModel();
+            fail("loadActiveModel() po close() musi rzucić IllegalStateException");
+        } catch (IllegalStateException expected) {
+            // OK
+        } catch (Exception e) {
+            fail("Oczekiwano IllegalStateException, otrzymano: " + e);
+        }
+
+        try {
+            manager.classifyChunk(new float[DspConstants.TENSOR_FLAT_SIZE]);
+            fail("classifyChunk() po close() musi rzucić IllegalStateException");
+        } catch (IllegalStateException expected) {
+            // OK
+        } catch (Exception e) {
+            fail("Oczekiwano IllegalStateException, otrzymano: " + e);
+        }
+
+        try {
+            manager.setModelType(ModelType.ALTERNATIVE);
+            fail("setModelType() po close() musi rzucić IllegalStateException");
+        } catch (IllegalStateException expected) {
+            // OK
+        }
     }
 
     // =========================================================================

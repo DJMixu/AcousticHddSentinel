@@ -2,6 +2,15 @@
   "model_name": "AcousticHddSentinelCNN",
   "version": "1.0.0",
   "architecture": "4-block 2D CNN with BatchNorm and SpatialDropout",
+  "quantization": {
+    "method": "static_qdq",
+    "format": "QDQ",
+    "activation_type": "QUInt8",
+    "weight_type": "QInt8",
+    "calibration_samples": 128,
+    "argmax_agreement_vs_fp32": 1.0,
+    "mean_abs_prob_diff_vs_fp32": 0.003945
+  },
   "parameters_count": 1206756,
   "classes": [
     "beeping",
@@ -32,7 +41,7 @@
       "chunk_duration_sec": 3.0,
       "samples_per_chunk": 66150
     },
-    "normalization": "Channel-wise Z-score normalization"
+    "normalization": "Channel-wise Z-score normalization (MIN_STD=[1.0, 0.15, 0.08])"
   },
   "output_specification": {
     "shape": [

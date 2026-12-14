@@ -8,6 +8,8 @@ import ai.onnxruntime.OrtEnvironment;
 import ai.onnxruntime.OrtException;
 import ai.onnxruntime.OrtSession;
 
+import com.acoustichddsentinel.dsp.DspConstants;
+
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -18,7 +20,8 @@ import java.util.Map;
 
 /**
  * Implementacja strategii detekcji dla klasycznego 4-klasowego modelu 2D CNN.
- * Obsługuje lazy-loading sesji ONNX Runtime oraz dynamiczne zwalnianie zasobów.
+ * Obsługuje lazy-loading sesji ONNX Runtime (INT8 QDQ z jawnym fallbackiem na FP32)
+ * oraz bezpieczne zwalnianie natywnych zasobów JNI.
  * Zgodność z ADR-002, 100% Czysta Java 17.
  */
 public class LegacyCnnDetector implements DiskFailureDetector {
@@ -78,32 +81,39 @@ public class LegacyCnnDetector implements DiskFailureDetector {
             this.environment = OrtEnvironment.getEnvironment();
         }
 
-        OrtSession.SessionOptions options = new OrtSession.SessionOptions();
-        options.setIntraOpNumThreads(Math.max(1, Runtime.getRuntime().availableProcessors() / 2));
+        try (OrtSession.SessionOptions options = new OrtSession.SessionOptions()) {
+            options.setIntraOpNumThreads(Math.max(1, Runtime.getRuntime().availableProcessors() / 2));
 
-        byte[] modelBytes;
-        OrtSession loadedSession = null;
-        String loadedName;
+            byte[] modelBytes;
+            OrtSession loadedSession;
+            String loadedName;
 
-        try {
-            modelBytes = readAssetToByteArray(context, MODEL_ASSET_INT8);
-            loadedSession = environment.createSession(modelBytes, options);
-            loadedName = MODEL_ASSET_INT8;
-            Log.i(TAG, "Pomyślnie załadowano klasyczny model ONNX INT8: " + loadedName + " (" + modelBytes.length + " bajtów)");
-        } catch (Exception e) {
-            Log.w(TAG, "Nie udało się uruchomić sesji INT8 (" + e.getMessage() + "), automatyczny fallback na bazowy FP32...");
-            modelBytes = readAssetToByteArray(context, MODEL_ASSET_FP32);
-            loadedSession = environment.createSession(modelBytes, options);
-            loadedName = MODEL_ASSET_FP32;
-            Log.i(TAG, "Pomyślnie załadowano klasyczny model ONNX FP32: " + loadedName + " (" + modelBytes.length + " bajtów)");
+            try {
+                modelBytes = readAssetToByteArray(context, MODEL_ASSET_INT8);
+                loadedSession = environment.createSession(modelBytes, options);
+                loadedName = MODEL_ASSET_INT8;
+                Log.i(TAG, "Pomyślnie załadowano klasyczny model ONNX INT8: " + loadedName + " (" + modelBytes.length + " bajtów)");
+            } catch (Exception e) {
+                Log.w(TAG, "Nie udało się uruchomić sesji INT8 (" + e.getMessage() + "), automatyczny fallback na bazowy FP32...");
+                modelBytes = readAssetToByteArray(context, MODEL_ASSET_FP32);
+                loadedSession = environment.createSession(modelBytes, options);
+                loadedName = MODEL_ASSET_FP32;
+                Log.i(TAG, "Pomyślnie załadowano klasyczny model ONNX FP32: " + loadedName + " (" + modelBytes.length + " bajtów)");
+            }
+
+            this.session = loadedSession;
+            this.isLoaded = true;
         }
-
-        this.session = loadedSession;
-        this.isLoaded = true;
     }
 
     @Override
     public synchronized ClassificationResult classifyChunk(float[] flatTensor) throws Exception {
+        if (flatTensor == null || flatTensor.length != DspConstants.TENSOR_FLAT_SIZE) {
+            throw new IllegalArgumentException(
+                "flatTensor nie może być null i musi mieć dokładnie " + DspConstants.TENSOR_FLAT_SIZE + " elementów."
+            );
+        }
+
         if (!isLoaded()) {
             load();
         }
@@ -111,7 +121,7 @@ public class LegacyCnnDetector implements DiskFailureDetector {
         long startTime = System.nanoTime();
 
         FloatBuffer buffer = FloatBuffer.wrap(flatTensor);
-        long[] shape = new long[]{1, 3, 128, 259};
+        long[] shape = new long[]{1, DspConstants.NUM_CHANNELS, DspConstants.N_MELS, DspConstants.TIME_STEPS};
 
         try (OnnxTensor inputTensor = OnnxTensor.createTensor(environment, buffer, shape);
              OrtSession.Result result = session.run(Collections.singletonMap(INPUT_NODE_NAME, inputTensor))) {
@@ -119,6 +129,10 @@ public class LegacyCnnDetector implements DiskFailureDetector {
             long inferenceTimeMs = (System.nanoTime() - startTime) / 1_000_000L;
 
             float[][] outputProbabilities = (float[][]) result.get(0).getValue();
+            if (outputProbabilities == null || outputProbabilities.length == 0
+                    || outputProbabilities[0] == null || outputProbabilities[0].length != CLASS_NAMES.length) {
+                throw new IllegalStateException("Nieprawidłowy kształt wyjścia modelu ONNX (oczekiwano [1, " + CLASS_NAMES.length + "]).");
+            }
             float[] probs = outputProbabilities[0];
 
             int bestIdx = 0;
@@ -126,7 +140,7 @@ public class LegacyCnnDetector implements DiskFailureDetector {
             Map<String, Float> probMap = new HashMap<>(CLASS_NAMES.length);
 
             for (int i = 0; i < CLASS_NAMES.length; i++) {
-                float p = probs[i];
+                float p = Float.isFinite(probs[i]) ? probs[i] : 0.0f;
                 probMap.put(CLASS_NAMES[i], p);
                 if (p > maxProb) {
                     maxProb = p;
@@ -148,6 +162,9 @@ public class LegacyCnnDetector implements DiskFailureDetector {
     }
 
     private static byte[] readAssetToByteArray(Context context, String assetPath) throws IOException {
+        if (context.getAssets() == null) {
+            throw new IOException("AssetManager jest niedostępny (null) dla zasobu: " + assetPath);
+        }
         try (InputStream is = context.getAssets().open(assetPath);
              ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
             byte[] buf = new byte[8192];

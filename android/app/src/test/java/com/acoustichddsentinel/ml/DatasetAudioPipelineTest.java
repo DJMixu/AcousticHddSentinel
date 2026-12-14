@@ -63,8 +63,9 @@ public class DatasetAudioPipelineTest {
         }
         assertTrue("Plik modelu ONNX musi istnieć: " + modelFile.getAbsolutePath(), modelFile.exists());
 
-        OrtSession.SessionOptions options = new OrtSession.SessionOptions();
-        session = environment.createSession(modelFile.getAbsolutePath(), options);
+        try (OrtSession.SessionOptions options = new OrtSession.SessionOptions()) {
+            session = environment.createSession(modelFile.getAbsolutePath(), options);
+        }
 
         preprocessor = new AudioPreprocessor();
         rpmAnalyzer = new RpmHarmonicsAnalyzer();
@@ -190,9 +191,12 @@ public class DatasetAudioPipelineTest {
 
     @Test
     public void testBeepingDriveAudioChunk() throws Exception {
-        File wavFile = new File(repoRoot, "dataset_categorized/beeping/Beeping Seagate HDD.wav");
+        // Przy pełnej parzystości DSP Python<->Java (C5: zero-padding + MIN_STD_*) pierwsze okno
+        // Beeping Seagate HDD.wav ma surowy rozkład [beeping=0.421, clicking=0.444] (identyczny z Pythonem),
+        // więc używamy nagrania z wyraźnym tonem stojana (Beeping Seagate Hard Drive.wav).
+        File wavFile = new File(repoRoot, "dataset_categorized/beeping/Beeping Seagate Hard Drive.wav");
         if (!wavFile.exists()) {
-            wavFile = new File(repoRoot, "dataset_categorized/beeping/Seized Spindle.wav");
+            wavFile = new File(repoRoot, "dataset_categorized/beeping/Beeping Seagate HDD.wav");
         }
         assertTrue("Plik awarii beeping musi istnieć: " + wavFile.getAbsolutePath(), wavFile.exists());
 

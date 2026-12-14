@@ -15,7 +15,6 @@ import org.junit.Test;
 import java.io.File;
 import java.nio.FloatBuffer;
 import java.util.Collections;
-import java.util.Map;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
@@ -23,7 +22,8 @@ import static org.junit.Assert.assertTrue;
 
 /**
  * Test weryfikacyjny inferencji ONNX Runtime bezpośrednio w środowisku testowym Androida (Java 17).
- * Sprawdza integrację potoku DSP -> ONNX INT8 -> DSP Physical Guard.
+ * Sprawdza bezwarunkowe ładowanie modelu INT8 QDQ (C2 - brak cichego fallbacku),
+ * parzystość argmax INT8 vs FP32 oraz integrację potoku DSP -> ONNX INT8 -> DSP Physical Guard.
  */
 public class OnnxInferenceIntegrationTest {
 
@@ -50,16 +50,11 @@ public class OnnxInferenceIntegrationTest {
         }
         assertTrue("Plik modelu FP32 musi istnieć: " + fp32File.getAbsolutePath(), fp32File.exists());
 
-        OrtSession.SessionOptions options = new OrtSession.SessionOptions();
-        
-        // Zgodnie z architekturą AcousticClassifier i LegacyCnnDetector: próba INT8 z automatycznym fallbackiem na FP32
-        try {
+        // C2 + H5: SessionOptions w try-with-resources, ładowanie INT8 QDQ BEZ cichego catch/fallbacku!
+        try (OrtSession.SessionOptions options = new OrtSession.SessionOptions()) {
             sessionInt8 = environment.createSession(int8File.getAbsolutePath(), options);
-        } catch (Exception e) {
-            System.out.println("INT8 wymaga NNAPI/Android lub nie posiada ConvInteger na tym CPU (" + e.getMessage() + "), używam FP32 do testów inferencji.");
-            sessionInt8 = null;
+            sessionFp32 = environment.createSession(fp32File.getAbsolutePath(), options);
         }
-        sessionFp32 = environment.createSession(fp32File.getAbsolutePath(), options);
 
         preprocessor = new AudioPreprocessor();
         rpmAnalyzer = new RpmHarmonicsAnalyzer();
@@ -74,15 +69,70 @@ public class OnnxInferenceIntegrationTest {
 
     @Test
     public void testOnnxModelsLoadedSuccessfully() {
+        assertNotNull("Sesja INT8 QDQ musi być załadowana natywnie w onnxruntime 1.17.1", sessionInt8);
         assertNotNull("Sesja FP32 musi być zawsze aktywna", sessionFp32);
-        assertEquals("Liczba wejść modelu musi wynosić 1", 1, sessionFp32.getNumInputs());
-        assertEquals("Liczba wyjść modelu musi wynosić 1", 1, sessionFp32.getNumOutputs());
+
+        assertEquals("Liczba wejść modelu INT8 musi wynosić 1", 1, sessionInt8.getNumInputs());
+        assertEquals("Liczba wyjść modelu INT8 musi wynosić 1", 1, sessionInt8.getNumOutputs());
+        assertEquals("Liczba wejść modelu FP32 musi wynosić 1", 1, sessionFp32.getNumInputs());
+        assertEquals("Liczba wyjść modelu FP32 musi wynosić 1", 1, sessionFp32.getNumOutputs());
+    }
+
+    @Test
+    public void testInt8AndFp32ArgmaxParityAndProbabilities() throws Exception {
+        // 1. Sygnał 7200 RPM (zdrowy dysk)
+        float[] normalSamples = new float[DspConstants.CHUNK_SAMPLES];
+        for (int i = 0; i < normalSamples.length; i++) {
+            double t = (double) i / DspConstants.SAMPLE_RATE;
+            normalSamples[i] = (float) (
+                    0.25 * Math.sin(2.0 * Math.PI * 120.0 * t) +
+                    0.15 * Math.sin(2.0 * Math.PI * 240.0 * t) +
+                    0.10 * Math.sin(2.0 * Math.PI * 360.0 * t) +
+                    0.05 * Math.sin(2.0 * Math.PI * 480.0 * t)
+            );
+        }
+
+        // 2. Sygnał impulsowy (klikanie / transjenty)
+        float[] clickSamples = new float[DspConstants.CHUNK_SAMPLES];
+        for (int p = 0; p < 10; p++) {
+            int center = 3000 + p * 6000;
+            for (int k = -40; k <= 40; k++) {
+                int idx = center + k;
+                if (idx >= 0 && idx < clickSamples.length) {
+                    clickSamples[idx] = (k % 2 == 0 ? 0.9f : -0.9f) * (float) Math.exp(-(k * k) / 120.0);
+                }
+            }
+        }
+
+        float[][] testSignals = new float[][]{normalSamples, clickSamples};
+        for (float[] samples : testSignals) {
+            float[] flatTensor = preprocessor.processAudioChunkToFlatTensor(samples);
+            assertEquals(DspConstants.TENSOR_FLAT_SIZE, flatTensor.length);
+
+            float[] probsInt8 = runInference(sessionInt8, flatTensor);
+            float[] probsFp32 = runInference(sessionFp32, flatTensor);
+
+            assertEquals("Model INT8 musi zwrócić 4 prawdopodobieństwa", 4, probsInt8.length);
+            assertEquals("Model FP32 musi zwrócić 4 prawdopodobieństwa", 4, probsFp32.length);
+
+            float sumInt8 = 0.0f;
+            float sumFp32 = 0.0f;
+            for (int i = 0; i < 4; i++) {
+                assertTrue("Prawdopodobieństwo INT8 musi być skończone", Float.isFinite(probsInt8[i]));
+                assertTrue("Prawdopodobieństwo FP32 musi być skończone", Float.isFinite(probsFp32[i]));
+                sumInt8 += probsInt8[i];
+                sumFp32 += probsFp32[i];
+            }
+            assertEquals("Suma prawdopodobieństw Softmax INT8 ~1.0", 1.0f, sumInt8, 0.05f);
+            assertEquals("Suma prawdopodobieństw Softmax FP32 ~1.0", 1.0f, sumFp32, 0.05f);
+
+            assertEquals("Argmax INT8 QDQ i FP32 muszą być zgodne", argmax(probsFp32), argmax(probsInt8));
+        }
     }
 
     @Test
     public void testFullPipelineSyntheticNormalDrive() throws Exception {
-        OrtSession activeSession = (sessionInt8 != null) ? sessionInt8 : sessionFp32;
-        assertNotNull("Musi istnieć aktywna sesja inferencyjna", activeSession);
+        assertNotNull("Sesja INT8 QDQ musi być aktywna (brak fallbacku)", sessionInt8);
 
         // Syntetyczny sygnał zdrowego dysku 7200 RPM (f0 = 120.0 Hz)
         float[] samples = new float[DspConstants.CHUNK_SAMPLES];
@@ -100,15 +150,8 @@ public class OnnxInferenceIntegrationTest {
         float[] flatTensor = preprocessor.processAudioChunkToFlatTensor(samples);
         assertEquals(DspConstants.TENSOR_FLAT_SIZE, flatTensor.length);
 
-        // 2. Wnioskowanie ONNX
-        FloatBuffer buffer = FloatBuffer.wrap(flatTensor);
-        long[] shape = new long[]{1, 3, 128, 259};
-        float[] rawProbs;
-        try (OnnxTensor inputTensor = OnnxTensor.createTensor(environment, buffer, shape);
-             OrtSession.Result result = activeSession.run(Collections.singletonMap("input_audio_tensor", inputTensor))) {
-            float[][] out = (float[][]) result.get(0).getValue();
-            rawProbs = out[0];
-        }
+        // 2. Wnioskowanie ONNX wyłącznie na modelu INT8 QDQ
+        float[] rawProbs = runInference(sessionInt8, flatTensor);
 
         assertEquals("Model musi zwrócić 4 prawdopodobieństwa", 4, rawProbs.length);
         float sum = rawProbs[0] + rawProbs[1] + rawProbs[2] + rawProbs[3];
@@ -128,5 +171,25 @@ public class OnnxInferenceIntegrationTest {
         assertTrue("DSP musi potwierdzić stan normalny z rotacją", guardRes.sanitizedProbs[2] >= 0.85f);
         float faultProb = guardRes.sanitizedProbs[0] + guardRes.sanitizedProbs[1] + guardRes.sanitizedProbs[3];
         assertTrue("DSP musi stłumić prawdopodobieństwo awarii poniżej 0.15", faultProb < 0.15f);
+    }
+
+    private float[] runInference(OrtSession session, float[] flatTensor) throws Exception {
+        FloatBuffer buffer = FloatBuffer.wrap(flatTensor);
+        long[] shape = new long[]{1, DspConstants.NUM_CHANNELS, DspConstants.N_MELS, DspConstants.TIME_STEPS};
+        try (OnnxTensor inputTensor = OnnxTensor.createTensor(environment, buffer, shape);
+             OrtSession.Result result = session.run(Collections.singletonMap("input_audio_tensor", inputTensor))) {
+            float[][] out = (float[][]) result.get(0).getValue();
+            return out[0];
+        }
+    }
+
+    private static int argmax(float[] array) {
+        int maxIndex = 0;
+        for (int i = 1; i < array.length; i++) {
+            if (array[i] > array[maxIndex]) {
+                maxIndex = i;
+            }
+        }
+        return maxIndex;
     }
 }

@@ -1,5 +1,5 @@
 <resources>
-    <style name="Theme.AcousticHddSentinel" parent="Theme.Material3.DayNight.NoActionBar">
+    <style name="Base.Theme.AcousticHddSentinel" parent="Theme.Material3.DayNight.NoActionBar">
         <!-- Główny akcent Glowing Cyan -->
         <item name="colorPrimary">@color/accent</item>
         <item name="colorOnPrimary">#0B0F17</item>
@@ -16,7 +16,6 @@
         <item name="android:statusBarColor">@color/primary_dark</item>
         <item name="android:windowLightStatusBar">false</item>
         <item name="android:navigationBarColor">@color/background</item>
-        <item name="android:windowLightNavigationBar">false</item>
 
         <!-- Powierzchnie i tła -->
         <item name="android:colorBackground">@color/background</item>
@@ -32,6 +31,8 @@
         <!-- Styl szuflady nawigacyjnej -->
         <item name="navigationViewStyle">@style/Widget.AcousticHddSentinel.NavigationView</item>
     </style>
+
+    <style name="Theme.AcousticHddSentinel" parent="Base.Theme.AcousticHddSentinel" />
 
     <style name="Widget.AcousticHddSentinel.CardView" parent="Widget.Material3.CardView.Elevated">
         <item name="cardBackgroundColor">@color/surface</item>

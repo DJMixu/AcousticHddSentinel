@@ -103,9 +103,9 @@
             <!-- Przycisk odtwarzania nagrania audio WAV -->
             <ImageButton
                 android:id="@+id/btnHistoryPlayAudio"
-                android:layout_width="36dp"
-                android:layout_height="36dp"
-                android:layout_marginStart="6dp"
+                android:layout_width="48dp"
+                android:layout_height="48dp"
+                android:layout_marginStart="4dp"
                 android:background="?attr/selectableItemBackgroundBorderless"
                 android:contentDescription="Odtwórz nagranie dźwięku HDD"
                 android:src="@drawable/ic_audio_play"
@@ -116,9 +116,9 @@
             <!-- Przycisk usunięcia wpisu -->
             <ImageButton
                 android:id="@+id/btnHistoryDelete"
-                android:layout_width="36dp"
-                android:layout_height="36dp"
-                android:layout_marginStart="4dp"
+                android:layout_width="48dp"
+                android:layout_height="48dp"
+                android:layout_marginStart="2dp"
                 android:background="?attr/selectableItemBackgroundBorderless"
                 android:contentDescription="Usuń wpis"
                 android:src="@android:drawable/ic_menu_delete"
@@ -290,13 +290,15 @@
                     android:id="@+id/btnHistorySaveSpectrogram"
                     style="@style/Widget.Material3.Button.TextButton"
                     android:layout_width="wrap_content"
-                    android:layout_height="32dp"
-                    android:paddingHorizontal="6dp"
+                    android:layout_height="wrap_content"
+                    android:minWidth="48dp"
+                    android:minHeight="48dp"
+                    android:paddingHorizontal="8dp"
                     android:text="Zapisz w Galerii"
                     android:textColor="@color/accent"
-                    android:textSize="10sp"
+                    android:textSize="12sp"
                     app:icon="@android:drawable/ic_menu_save"
-                    app:iconSize="14dp"
+                    app:iconSize="16dp"
                     app:iconTint="@color/accent" />
             </LinearLayout>
 

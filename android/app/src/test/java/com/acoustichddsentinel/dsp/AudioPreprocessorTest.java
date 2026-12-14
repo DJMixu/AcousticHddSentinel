@@ -224,4 +224,62 @@ public class AudioPreprocessorTest {
         assertFalse("Weto clicking NIE może zostać nałożone przy autentycznym Crash Stopie", res.vetoClicking);
         assertTrue("Prawdopodobieństwo clicking musi pozostać wysokie", res.sanitizedProbs[1] >= 0.70f);
     }
+
+    @Test
+    public void testStftTransformerEmptyNullAndNonFiniteInput() {
+        float[][] emptyPower = stftTransformer.computePowerSpectrogram(new float[0]);
+        assertNotNull(emptyPower);
+        assertEquals(513, emptyPower.length);
+        assertEquals(1, emptyPower[0].length);
+        assertEquals(0.0f, emptyPower[0][0], 0.0f);
+
+        float[][] nullPower = stftTransformer.computePowerSpectrogram(null);
+        assertNotNull(nullPower);
+        assertEquals(513, nullPower.length);
+
+        float[] nonFinite = new float[2048];
+        nonFinite[0] = Float.NaN;
+        nonFinite[10] = Float.POSITIVE_INFINITY;
+        nonFinite[20] = Float.NEGATIVE_INFINITY;
+        nonFinite[30] = 0.5f;
+        float[][] power = stftTransformer.computePowerSpectrogram(nonFinite);
+        for (float[] row : power) {
+            for (float v : row) {
+                assertTrue("Moc STFT musi być skończona i nieujemna", Float.isFinite(v) && v >= 0.0f);
+            }
+        }
+    }
+
+    @Test
+    public void testAudioPreprocessorHandlesNaNInfinityShortDeltaAndMinStdFloor() {
+        float[] polluted = new float[DspConstants.CHUNK_SAMPLES];
+        polluted[0] = Float.NaN;
+        polluted[1] = Float.POSITIVE_INFINITY;
+        polluted[2] = Float.NEGATIVE_INFINITY;
+        polluted[100] = 0.25f;
+
+        float[] flatTensor = preprocessor.processAudioChunkToFlatTensor(polluted);
+        assertEquals(DspConstants.TENSOR_FLAT_SIZE, flatTensor.length);
+        for (float v : flatTensor) {
+            assertTrue("Tensor wyjściowy nie może zawierać NaN ani Infinity", Float.isFinite(v));
+        }
+
+        // Krótkie macierze timeSteps < 9 nie mogą rzucać ArrayIndexOutOfBoundsException
+        float[][] shortSrc = new float[128][5];
+        float[][] shortDst = new float[128][5];
+        AudioPreprocessor.computeDelta1Internal(shortSrc, shortDst);
+        AudioPreprocessor.computeDelta2Internal(shortSrc, shortDst);
+        assertEquals(0.0f, shortDst[0][0], 0.0f);
+
+        // Podłoga MIN_STD_LOG_MEL (1.0f) zapobiega wzmacnianiu mikroszumów 1e-4 do skali 1.0
+        float[][] microNoise = new float[4][4];
+        for (int r = 0; r < 4; r++) {
+            for (int c = 0; c < 4; c++) {
+                microNoise[r][c] = (c % 2 == 0) ? 0.001f : -0.001f;
+            }
+        }
+        AudioPreprocessor.normalizeChannelZScore(microNoise, DspConstants.MIN_STD_LOG_MEL);
+        assertEquals("Podłoga MIN_STD_LOG_MEL=1.0 musi ograniczyć skalowanie mikroszumu",
+                0.001f, Math.abs(microNoise[0][0]), 1e-5f);
+    }
 }

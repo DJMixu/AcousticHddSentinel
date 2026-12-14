@@ -10,7 +10,7 @@ import java.util.Arrays;
  * Zgodność z ADR-001:
  * 1. Częstotliwość próbkowania: 22050 Hz.
  * 2. Czas trwania okna: 3.0 s (66150 próbek).
- * 3. Normalizacja: Peak Normalization fali + Z-score per kanał tensora.
+ * 3. Normalizacja: Peak Normalization fali + Z-score per kanał tensora z progami MIN_STD_*.
  * 4. Pochodne czasowe: Delta (1.) i Delta-Delta (2.) o szerokości okna N = 9.
  *
  * Optymalizacje wydajnościowe:
@@ -60,7 +60,10 @@ public final class AudioPreprocessor {
         // 1. Dopasowanie długości do dokładnie CHUNK_SAMPLES (66150) in-place
         float[] chunk;
         if (rawSamples != null && rawSamples.length == DspConstants.CHUNK_SAMPLES) {
-            System.arraycopy(rawSamples, 0, preallocatedChunk, 0, DspConstants.CHUNK_SAMPLES);
+            for (int i = 0; i < DspConstants.CHUNK_SAMPLES; i++) {
+                float s = rawSamples[i];
+                preallocatedChunk[i] = Float.isFinite(s) ? s : 0.0f;
+            }
             chunk = preallocatedChunk;
         } else {
             chunk = prepareFixedChunk(rawSamples, DspConstants.CHUNK_SAMPLES, preallocatedChunk);
@@ -76,10 +79,10 @@ public final class AudioPreprocessor {
         computeDelta1Internal(logMelBuffer, delta1Buffer);
         computeDelta2Internal(logMelBuffer, delta2Buffer);
 
-        // 5. Standaryzacja Z-score zgodna 1:1 z treningiem Pythona (eps = 1e-6)
-        normalizeChannelZScore(logMelBuffer, DspConstants.EPSILON);
-        normalizeChannelZScore(delta1Buffer, DspConstants.EPSILON);
-        normalizeChannelZScore(delta2Buffer, DspConstants.EPSILON);
+        // 5. Standaryzacja Z-score zgodna 1:1 z ml/hdd_audio_encoder.py (progi MIN_STD_*)
+        normalizeChannelZScore(logMelBuffer, DspConstants.MIN_STD_LOG_MEL);
+        normalizeChannelZScore(delta1Buffer, DspConstants.MIN_STD_DELTA);
+        normalizeChannelZScore(delta2Buffer, DspConstants.MIN_STD_DELTA_DELTA);
 
         // 6. Spłaszczenie do NCHW: [Log-Mel, Delta, Delta-Delta]
         int numMels = DspConstants.N_MELS;
@@ -94,9 +97,9 @@ public final class AudioPreprocessor {
 
             for (int t = 0; t < timeSteps; t++) {
                 int baseIndex = mOffset + t;
-                outFlatTensor[baseIndex] = melRow[t];
-                outFlatTensor[channelStride + baseIndex] = d1Row[t];
-                outFlatTensor[2 * channelStride + baseIndex] = d2Row[t];
+                outFlatTensor[baseIndex] = Float.isFinite(melRow[t]) ? melRow[t] : 0.0f;
+                outFlatTensor[channelStride + baseIndex] = Float.isFinite(d1Row[t]) ? d1Row[t] : 0.0f;
+                outFlatTensor[2 * channelStride + baseIndex] = Float.isFinite(d2Row[t]) ? d2Row[t] : 0.0f;
             }
         }
     }
@@ -129,18 +132,21 @@ public final class AudioPreprocessor {
     }
 
     /**
-     * Dopasowanie długości próbek do prealokowanego bufora (Zero GC Churn).
+     * Dopasowanie długości próbek do prealokowanego bufora (Zero GC Churn) z sanityzacją IEEE 754.
      */
     private static float[] prepareFixedChunk(float[] samples, int targetSamples, float[] targetBuffer) {
         if (targetBuffer == null || targetBuffer.length < targetSamples) {
             targetBuffer = new float[targetSamples];
         }
-        if (samples == null) {
+        if (samples == null || samples.length == 0) {
             Arrays.fill(targetBuffer, 0, targetSamples, 0.0f);
             return targetBuffer;
         }
         int copyLen = Math.min(samples.length, targetSamples);
-        System.arraycopy(samples, 0, targetBuffer, 0, copyLen);
+        for (int i = 0; i < copyLen; i++) {
+            float s = samples[i];
+            targetBuffer[i] = Float.isFinite(s) ? s : 0.0f;
+        }
         if (copyLen < targetSamples) {
             Arrays.fill(targetBuffer, copyLen, targetSamples, 0.0f);
         }
@@ -157,30 +163,37 @@ public final class AudioPreprocessor {
 
     /**
      * Normalizacja szczytowa (Peak Normalization) fali audio do zakresu [-1.0, 1.0].
-     * Usuwa składową stałą (DC offset).
+     * Usuwa składową stałą (DC offset) oraz sanityzuje niefinite próbki (NaN/Infinity -> 0.0f).
      */
     public static void normalizeWaveformPeak(float[] y) {
         if (y == null || y.length == 0) return;
 
         double sum = 0.0;
-        for (float v : y) {
-            sum += v;
+        for (int i = 0; i < y.length; i++) {
+            float v = y[i];
+            if (Float.isFinite(v)) {
+                sum += v;
+            } else {
+                y[i] = 0.0f;
+            }
         }
         float mean = (float) (sum / y.length);
 
         float peak = 0.0f;
         for (int i = 0; i < y.length; i++) {
-            y[i] -= mean;
+            float centered = y[i] - mean;
+            y[i] = Float.isFinite(centered) ? centered : 0.0f;
             float abs = Math.abs(y[i]);
             if (abs > peak) {
                 peak = abs;
             }
         }
 
-        if (peak > DspConstants.EPSILON) {
+        if (peak > DspConstants.EPSILON && Float.isFinite(peak)) {
             float invPeak = 1.0f / peak;
             for (int i = 0; i < y.length; i++) {
-                y[i] *= invPeak;
+                float scaled = y[i] * invPeak;
+                y[i] = Float.isFinite(scaled) ? scaled : 0.0f;
             }
         }
     }
@@ -197,14 +210,17 @@ public final class AudioPreprocessor {
      * Obliczenie wartości skutecznej energii RMS dla pierwszych 'length' próbek.
      */
     public static float computeRms(float[] signal, int length) {
-        if (signal == null || length <= 0) return 0.0f;
+        if (signal == null || signal.length == 0 || length <= 0) return 0.0f;
         int len = Math.min(signal.length, length);
         double sumSq = 0.0;
         for (int i = 0; i < len; i++) {
             float s = signal[i];
-            sumSq += s * s;
+            if (Float.isFinite(s)) {
+                sumSq += (double) s * s;
+            }
         }
-        return (float) Math.sqrt(sumSq / len);
+        double rms = Math.sqrt(sumSq / len);
+        return Double.isFinite(rms) ? (float) rms : 0.0f;
     }
 
     /**
@@ -223,25 +239,40 @@ public final class AudioPreprocessor {
         for (int m = 0; m < numMels; m++) {
             float[] row = melBuffer[m];
             for (int t = 0; t < timeSteps; t++) {
-                if (row[t] > maxVal) {
-                    maxVal = row[t];
+                float v = row[t];
+                if (Float.isFinite(v) && v > maxVal) {
+                    maxVal = v;
                 }
             }
         }
-        float ref = Math.max(maxVal, 1e-10f);
-        float invRef = 1.0f / ref;
+        double ref = Math.max(maxVal, 1e-10);
+        double refDb = 10.0 * Math.log10(ref);
 
-        // Konwersja do dB: 10 * log10(max(val, 1e-10) / ref) z odcięciem na poziomie -80 dB
+        // Konwersja do dB: 10 * log10(max(val, 1e-10)) - 10 * log10(ref) z odcięciem na poziomie -80 dB
         for (int m = 0; m < numMels; m++) {
             float[] melRow = melBuffer[m];
             float[] logRow = logMelBuffer[m];
             for (int t = 0; t < timeSteps; t++) {
-                float val = Math.max(melRow[t], 1e-10f);
-                float db = 10.0f * (float) Math.log10(val * invRef);
-                if (db < -DspConstants.TOP_DB) {
+                float raw = melRow[t];
+                if (!Float.isFinite(raw)) {
+                    logRow[t] = -DspConstants.TOP_DB;
+                    continue;
+                }
+                double val = Math.max(raw, 1e-10);
+                float db = (float) (10.0 * Math.log10(val) - refDb);
+                if (!Float.isFinite(db) || db < -DspConstants.TOP_DB) {
                     db = -DspConstants.TOP_DB;
                 }
                 logRow[t] = db;
+            }
+        }
+    }
+
+    private static void zeroMatrix(float[][] matrix) {
+        if (matrix == null) return;
+        for (float[] row : matrix) {
+            if (row != null) {
+                Arrays.fill(row, 0.0f);
             }
         }
     }
@@ -250,13 +281,25 @@ public final class AudioPreprocessor {
      * Obliczenie kanału Delta (1. pochodna czasowa) z rozwiniętym jądrem Savitzky-Golay N = 9.
      * Odpowiada wywołaniu librosa.feature.delta(data, order=1, width=9).
      */
-    private static void computeDelta1Internal(float[][] src, float[][] dst) {
-        int numMels = src.length;
+    static void computeDelta1Internal(float[][] src, float[][] dst) {
+        if (src == null || src.length == 0 || dst == null || dst.length == 0
+                || src[0] == null || src[0].length < DspConstants.DELTA_WIDTH) {
+            zeroMatrix(dst);
+            return;
+        }
+
+        int numMels = Math.min(src.length, dst.length);
         int timeSteps = src[0].length;
 
         for (int m = 0; m < numMels; m++) {
             float[] row = src[m];
             float[] dRow = dst[m];
+            if (row == null || dRow == null || row.length < DspConstants.DELTA_WIDTH || dRow.length < timeSteps) {
+                if (dRow != null) {
+                    Arrays.fill(dRow, 0.0f);
+                }
+                continue;
+            }
 
             // Punkty wewnętrzne: Unrolled Savitzky-Golay dla rzędu 1
             for (int t = 4; t < timeSteps - 4; t++) {
@@ -264,7 +307,8 @@ public final class AudioPreprocessor {
                           + 2.0f * (row[t + 2] - row[t - 2])
                           + 3.0f * (row[t + 3] - row[t - 3])
                           + 4.0f * (row[t + 4] - row[t - 4]);
-                dRow[t] = sum * INV_60;
+                float val = sum * INV_60;
+                dRow[t] = Float.isFinite(val) ? val : 0.0f;
             }
 
             // Warunki brzegowe zgodne z scipy savgol_filter mode='interp'
@@ -288,13 +332,25 @@ public final class AudioPreprocessor {
      * Odpowiada wywołaniu librosa.feature.delta(data, order=2, width=9).
      * Współczynniki symetryczne: [28, 7, -8, -17, -20, -17, -8, 7, 28] / 462.0f
      */
-    private static void computeDelta2Internal(float[][] src, float[][] dst) {
-        int numMels = src.length;
+    static void computeDelta2Internal(float[][] src, float[][] dst) {
+        if (src == null || src.length == 0 || dst == null || dst.length == 0
+                || src[0] == null || src[0].length < DspConstants.DELTA_WIDTH) {
+            zeroMatrix(dst);
+            return;
+        }
+
+        int numMels = Math.min(src.length, dst.length);
         int timeSteps = src[0].length;
 
         for (int m = 0; m < numMels; m++) {
             float[] row = src[m];
             float[] dRow = dst[m];
+            if (row == null || dRow == null || row.length < DspConstants.DELTA_WIDTH || dRow.length < timeSteps) {
+                if (dRow != null) {
+                    Arrays.fill(dRow, 0.0f);
+                }
+                continue;
+            }
 
             // Punkty wewnętrzne: Wykorzystanie symetrii wag Savitzky-Golay (redukcja mnożeń o 45%)
             for (int t = 4; t < timeSteps - 4; t++) {
@@ -303,7 +359,8 @@ public final class AudioPreprocessor {
                           - 8.0f * (row[t + 2] + row[t - 2])
                           - 17.0f * (row[t + 1] + row[t - 1])
                           - 20.0f * row[t];
-                dRow[t] = sum * INV_462;
+                float val = sum * INV_462;
+                dRow[t] = Float.isFinite(val) ? val : 0.0f;
             }
 
             // Warunki brzegowe
@@ -333,38 +390,58 @@ public final class AudioPreprocessor {
     /**
      * Standaryzacja Z-score z konfigurowalnym progiem minimalnego odchylenia standardowego (minStd).
      * Zapobiega nadmiernemu wzmacnianiu mikroszumów tła w kanałach różniczkowych (Delta/Delta-Delta).
+     * Zgodność 1:1 z ml/hdd_audio_encoder.py: eff_std = max(std, min_std, MIN_STD, eps).
      */
     public static void normalizeChannelZScore(float[][] channel, float minStd) {
+        if (channel == null || channel.length == 0 || channel[0] == null || channel[0].length == 0) {
+            return;
+        }
+
         int rows = channel.length;
         int cols = channel[0].length;
         int total = rows * cols;
 
         double sum = 0.0;
-        for (float[] r : channel) {
-            for (float v : r) {
-                sum += v;
+        for (int r = 0; r < rows; r++) {
+            float[] row = channel[r];
+            if (row == null) continue;
+            int rowLen = Math.min(cols, row.length);
+            for (int c = 0; c < rowLen; c++) {
+                float v = row[c];
+                if (Float.isFinite(v)) {
+                    sum += v;
+                } else {
+                    row[c] = 0.0f;
+                }
             }
         }
         float mean = (float) (sum / total);
 
         double sumSq = 0.0;
-        for (float[] r : channel) {
-            for (float v : r) {
-                float diff = v - mean;
-                sumSq += diff * diff;
+        for (int r = 0; r < rows; r++) {
+            float[] row = channel[r];
+            if (row == null) continue;
+            int rowLen = Math.min(cols, row.length);
+            for (int c = 0; c < rowLen; c++) {
+                float diff = row[c] - mean;
+                sumSq += (double) diff * diff;
             }
         }
         float std = (float) Math.sqrt(sumSq / total);
-        float floor = Math.max(minStd, DspConstants.EPSILON);
-        if (std < floor) {
+        float safeMinStd = Float.isFinite(minStd) ? minStd : DspConstants.MIN_STD;
+        float floor = Math.max(Math.max(safeMinStd, DspConstants.MIN_STD), DspConstants.EPSILON);
+        if (!Float.isFinite(std) || std < floor) {
             std = floor;
         }
 
         float invStd = 1.0f / std;
         for (int r = 0; r < rows; r++) {
             float[] row = channel[r];
-            for (int c = 0; c < cols; c++) {
-                row[c] = (row[c] - mean) * invStd;
+            if (row == null) continue;
+            int rowLen = Math.min(cols, row.length);
+            for (int c = 0; c < rowLen; c++) {
+                float norm = (row[c] - mean) * invStd;
+                row[c] = Float.isFinite(norm) ? norm : 0.0f;
             }
         }
     }
@@ -374,13 +451,19 @@ public final class AudioPreprocessor {
      * zabezpieczając przed wzmacnianiem szumu własnego przetwornika ADC poniżej bramki 0.0003.
      */
     public static void checkAndBoostAudioInPlace(float[] waveform, float targetRms) {
-        if (waveform == null || waveform.length == 0) return;
+        if (waveform == null || waveform.length == 0 || !Float.isFinite(targetRms) || targetRms <= 0.0f) return;
+        for (int i = 0; i < waveform.length; i++) {
+            if (!Float.isFinite(waveform[i])) {
+                waveform[i] = 0.0f;
+            }
+        }
         float rms = computeRms(waveform);
         if (rms >= DspConstants.RMS_MIN_BOOSTABLE_THRESHOLD && rms < DspConstants.RMS_QUIET_BOOST_THRESHOLD) {
             float gain = targetRms / Math.max(rms, 1e-6f);
             gain = Math.min(gain, 40.0f); // Ograniczenie maksymalnego wzmocnienia do +32 dB
             for (int i = 0; i < waveform.length; i++) {
-                waveform[i] *= gain;
+                float boosted = waveform[i] * gain;
+                waveform[i] = Float.isFinite(boosted) ? boosted : 0.0f;
             }
         }
     }
@@ -399,7 +482,7 @@ public final class AudioPreprocessor {
      * który nie może być klasyfikowany jako mechaniczne klikanie głowicy HDD.
      */
     public static boolean isAerodynamicFanNoise(float[] waveform, float crestFactor, float[][] logMelSpectrogram) {
-        if (waveform == null || waveform.length < 1024) return false;
+        if (waveform == null || waveform.length < 1024 || !Float.isFinite(crestFactor)) return false;
 
         // 1. Warunek braku ostrych uderzeń mechanicznych (Click of Death ma CF > 3.5, typowo 6.0 - 15.0)
         if (crestFactor > 4.2f) {
@@ -408,13 +491,20 @@ public final class AudioPreprocessor {
 
         // 2. Kurtoza fali czasowej (gaussowski szum przepływu powietrza ma kurtozę ~3.0, a klikanie > 6.0)
         double sum = 0.0;
-        for (float s : waveform) sum += s;
+        for (float s : waveform) {
+            if (Float.isFinite(s)) {
+                sum += s;
+            }
+        }
         double mean = sum / waveform.length;
         double m2 = 0.0, m4 = 0.0;
         for (float s : waveform) {
-            double d = s - mean;
-            m2 += d * d;
-            m4 += d * d * d * d;
+            if (Float.isFinite(s)) {
+                double d = s - mean;
+                double d2 = d * d;
+                m2 += d2;
+                m4 += d2 * d2;
+            }
         }
         double variance = m2 / waveform.length;
         double kurtosis = variance > 1e-12 ? (m4 / waveform.length) / (variance * variance) : 3.0;
@@ -430,9 +520,12 @@ public final class AudioPreprocessor {
             // Pasmo niskie/średnie: filtry 5 - 35 (ok. 100 - 1500 Hz)
             for (int m = 5; m <= 35; m++) {
                 float[] mRow = logMelSpectrogram[m];
+                if (mRow == null) continue;
                 for (int t = 0; t < mRow.length; t++) {
-                    lowEnergySum += mRow[t];
-                    lowCount++;
+                    if (Float.isFinite(mRow[t])) {
+                        lowEnergySum += mRow[t];
+                        lowCount++;
+                    }
                 }
             }
             float avgLow = lowCount > 0 ? lowEnergySum / lowCount : 0.0f;
@@ -442,9 +535,12 @@ public final class AudioPreprocessor {
             // Pasmo wysokie: filtry 80 - 120 (ok. 4000 - 9000 Hz)
             for (int m = 80; m <= 120; m++) {
                 float[] mRow = logMelSpectrogram[m];
+                if (mRow == null) continue;
                 for (int t = 0; t < mRow.length; t++) {
-                    highEnergySum += mRow[t];
-                    highCount++;
+                    if (Float.isFinite(mRow[t])) {
+                        highEnergySum += mRow[t];
+                        highCount++;
+                    }
                 }
             }
             float avgHigh = highCount > 0 ? highEnergySum / highCount : 0.0f;

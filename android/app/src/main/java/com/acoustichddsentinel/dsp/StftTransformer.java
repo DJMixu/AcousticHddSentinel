@@ -1,9 +1,11 @@
 package com.acoustichddsentinel.dsp;
 
+import java.util.Arrays;
+
 /**
- * Dyskretna Transformata Fouriera w Krótkim Czasie (STFT) z oknem Hanna i dopełnieniem symetrycznym (reflect padding).
+ * Dyskretna Transformata Fouriera w Krótkim Czasie (STFT) z oknem Hanna i dopełnieniem zerowym (zero-padding).
  * Implementuje wydajny algorytm Cooley-Tukey Radix-2 FFT (N = 1024).
- * Błąd numeryczny modułu widma względem referencyjnego librosa.stft wynosi < 1e-5.
+ * Błąd numeryczny modułu widma względem referencyjnego librosa.stft (center=True, pad_mode='constant') wynosi < 1e-5.
  */
 public final class StftTransformer {
 
@@ -14,8 +16,8 @@ public final class StftTransformer {
 
     // Prealokowane bufory robocze eliminujące narzut Garbage Collectora (AUD-06)
     private final float[] preallocatedPadded;
-    private final float[] preallocatedReal;
-    private final float[] preallocatedImag;
+    private final double[] preallocatedReal;
+    private final double[] preallocatedImag;
     private final float[][] preallocatedPower;
 
     public StftTransformer(int nFft, int hopLength) {
@@ -31,8 +33,8 @@ public final class StftTransformer {
 
         int standardPaddedLen = DspConstants.CHUNK_SAMPLES + nFft;
         this.preallocatedPadded = new float[standardPaddedLen];
-        this.preallocatedReal = new float[nFft];
-        this.preallocatedImag = new float[nFft];
+        this.preallocatedReal = new double[nFft];
+        this.preallocatedImag = new double[nFft];
         this.preallocatedPower = new float[numFftBins][DspConstants.TIME_STEPS];
     }
 
@@ -48,51 +50,56 @@ public final class StftTransformer {
      * @param outPowerSpectrogram macierz docelowa o wymiarach co najmniej [numFftBins][numFrames]
      */
     public synchronized void computePowerSpectrogram(float[] signal, float[][] outPowerSpectrogram) {
+        if (outPowerSpectrogram == null || outPowerSpectrogram.length == 0) {
+            return;
+        }
+        if (signal == null || signal.length == 0) {
+            for (float[] row : outPowerSpectrogram) {
+                if (row != null) {
+                    Arrays.fill(row, 0.0f);
+                }
+            }
+            return;
+        }
+
         int pad = nFft / 2; // 512
         int signalLen = signal.length;
         int paddedLen = signalLen + 2 * pad;
         boolean usePrealloc = (signalLen == DspConstants.CHUNK_SAMPLES);
 
-        // Dopełnienie symetryczne (reflect padding) - zgodne z librosa center=True
+        // Dopełnienie zerowe (zero-padding, pad_mode='constant') - zgodne z librosa.stft center=True
         float[] padded = usePrealloc ? preallocatedPadded : new float[paddedLen];
-        // Środek
-        System.arraycopy(signal, 0, padded, pad, signalLen);
-        // Lewe odbicie (indeksy 1, 2, ... pad)
-        for (int i = 0; i < pad; i++) {
-            int srcIdx = pad - i;
-            if (srcIdx >= signalLen) {
-                srcIdx = signalLen - 1;
-            }
-            padded[i] = signal[srcIdx];
+        Arrays.fill(padded, 0, pad, 0.0f);
+        for (int i = 0; i < signalLen; i++) {
+            float sample = signal[i];
+            padded[pad + i] = Float.isFinite(sample) ? sample : 0.0f;
         }
-        // Prawe odbicie
-        for (int i = 0; i < pad; i++) {
-            int srcIdx = signalLen - 2 - i;
-            if (srcIdx < 0) {
-                srcIdx = 0;
-            }
-            padded[signalLen + pad + i] = signal[srcIdx];
-        }
+        Arrays.fill(padded, pad + signalLen, paddedLen, 0.0f);
 
         int numFrames = (paddedLen - nFft) / hopLength + 1; // 259 ramek dla 66150 próbek
-        float[] real = usePrealloc ? preallocatedReal : new float[nFft];
-        float[] imag = usePrealloc ? preallocatedImag : new float[nFft];
+        int binsToWrite = Math.min(numFftBins, outPowerSpectrogram.length);
+        double[] real = usePrealloc ? preallocatedReal : new double[nFft];
+        double[] imag = usePrealloc ? preallocatedImag : new double[nFft];
 
         for (int frameIdx = 0; frameIdx < numFrames; frameIdx++) {
             int offset = frameIdx * hopLength;
 
             // Okienkowanie próbki
             for (int i = 0; i < nFft; i++) {
-                real[i] = padded[offset + i] * hannWindow[i];
-                imag[i] = 0.0f;
+                real[i] = (double) padded[offset + i] * hannWindow[i];
+                imag[i] = 0.0;
             }
 
-            // Wykonanie FFT Radix-2
+            // Wykonanie FFT Radix-2 w precyzji double (minimalizacja dryfu na niskich poziomach -80 dB)
             fftRadix2(real, imag, nFft);
 
-            // Obliczenie mocy: |X(k)|^2 = real^2 + imag^2
-            for (int k = 0; k < numFftBins; k++) {
-                outPowerSpectrogram[k][frameIdx] = real[k] * real[k] + imag[k] * imag[k];
+            // Obliczenie mocy: |X(k)|^2 = real^2 + imag^2 z ochroną IEEE 754
+            for (int k = 0; k < binsToWrite; k++) {
+                float[] outRow = outPowerSpectrogram[k];
+                if (outRow != null && frameIdx < outRow.length) {
+                    float power = (float) (real[k] * real[k] + imag[k] * imag[k]);
+                    outRow[frameIdx] = Float.isFinite(power) ? power : 0.0f;
+                }
             }
         }
     }
@@ -104,6 +111,9 @@ public final class StftTransformer {
      * @return dwuwymiarowa macierz mocy [numFftBins][numFrames] (513 x 259)
      */
     public synchronized float[][] computePowerSpectrogram(float[] signal) {
+        if (signal == null || signal.length == 0) {
+            return new float[numFftBins][1];
+        }
         int pad = nFft / 2;
         int signalLen = signal.length;
         int paddedLen = signalLen + 2 * pad;
@@ -118,16 +128,16 @@ public final class StftTransformer {
     /**
      * Szybka transformata Fouriera Cooley-Tukey (in-place Radix-2 DIT FFT).
      */
-    private static void fftRadix2(float[] real, float[] imag, int n) {
+    private static void fftRadix2(double[] real, double[] imag, int n) {
         // Bit-reversal permutation
         int j = 0;
         for (int i = 0; i < n; i++) {
             if (i < j) {
-                float tr = real[i];
+                double tr = real[i];
                 real[i] = real[j];
                 real[j] = tr;
 
-                float ti = imag[i];
+                double ti = imag[i];
                 imag[i] = imag[j];
                 imag[j] = ti;
             }
@@ -154,11 +164,11 @@ public final class StftTransformer {
                     int pos = i + k;
                     int pair = pos + half;
 
-                    float vReal = (float) (real[pair] * wReal - imag[pair] * wImag);
-                    float vImag = (float) (real[pair] * wImag + imag[pair] * wReal);
+                    double vReal = real[pair] * wReal - imag[pair] * wImag;
+                    double vImag = real[pair] * wImag + imag[pair] * wReal;
 
-                    float uReal = real[pos];
-                    float uImag = imag[pos];
+                    double uReal = real[pos];
+                    double uImag = imag[pos];
 
                     real[pos] = uReal + vReal;
                     imag[pos] = uImag + vImag;

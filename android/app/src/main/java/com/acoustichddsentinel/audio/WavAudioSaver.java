@@ -92,14 +92,10 @@ public final class WavAudioSaver {
     }
 
     /**
-     * Zwraca katalog do przechowywania nagrań dźwiękowych (priorytet: ExternalFilesDir, fallback: FilesDir).
+     * Zwraca katalog do przechowywania nagrań dźwiękowych w prywatnej pamięci wewnętrznej aplikacji.
      */
     public static File getRecordingsDirectory(Context context) {
-        File baseDir = context.getExternalFilesDir(null);
-        if (baseDir == null) {
-            baseDir = context.getFilesDir();
-        }
-        return new File(baseDir, RECORDINGS_SUBDIR);
+        return new File(context.getFilesDir(), RECORDINGS_SUBDIR);
     }
 
     /**

@@ -1,5 +1,7 @@
 package com.acoustichddsentinel.ui;
 
+import androidx.recyclerview.widget.RecyclerView;
+
 import com.acoustichddsentinel.audio.AudioPlaybackHelper;
 import com.acoustichddsentinel.data.DiagnosticModel;
 
@@ -91,5 +93,27 @@ public class DiagnosticAdapterTest {
         adapter.setAudioPlaybackHelper(newHelper);
         assertNotNull("Adapter musi poprawnie przyjąć nowy helper", adapter);
         newHelper.release();
+    }
+
+    @Test
+    public void testFindPositionByAudioPathAndSpectrogramCache() {
+        List<DiagnosticModel> sampleList = new ArrayList<>();
+        sampleList.add(new DiagnosticModel(1L, "WDC WD10EZEX", 1700000000000L, false,
+                "/data/spec1.png", "normal", 0.98f,
+                "/data/rec1.wav", 0.01f, 0.01f, 0.98f, 0.0f,
+                4.5f, 0.02f, 3.0f, "Dysk sprawny"));
+        sampleList.add(new DiagnosticModel(2L, "Seagate Barracuda", 1700000010000L, true,
+                "/data/spec2.png", "clicking", 0.89f,
+                "/data/rec2.wav", 0.05f, 0.89f, 0.02f, 0.04f,
+                8.2f, 0.08f, 3.0f, "Natychmiast wykonaj kopię"));
+
+        adapter.submitList(sampleList);
+        assertEquals(0, adapter.findPositionByAudioPath("/data/rec1.wav"));
+        assertEquals(1, adapter.findPositionByAudioPath("/data/rec2.wav"));
+        assertEquals(RecyclerView.NO_POSITION, adapter.findPositionByAudioPath("/data/missing.wav"));
+        assertEquals(RecyclerView.NO_POSITION, adapter.findPositionByAudioPath(null));
+
+        assertNotNull("LruCache spektrogramów musi być zainicjalizowany", adapter.getSpectrogramCache());
+        assertTrue("LruCache musi mieć dodatni rozmiar >= 1024 KB", adapter.getSpectrogramCache().maxSize() >= 1024);
     }
 }

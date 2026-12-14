@@ -6,18 +6,16 @@ import android.animation.ObjectAnimator;
 import android.animation.ValueAnimator;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
-import android.graphics.BitmapFactory;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.view.View;
 import android.view.animation.DecelerateInterpolator;
-import android.widget.ImageView;
 import android.widget.Toast;
 
 import androidx.activity.OnBackPressedCallback;
 import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
-import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.content.ContextCompat;
 import androidx.core.view.GravityCompat;
@@ -34,14 +32,13 @@ import com.acoustichddsentinel.ml.ClassificationResult;
 import com.acoustichddsentinel.ml.ModelType;
 import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 
-import java.io.File;
 import java.util.Locale;
 import java.util.Map;
 
 /**
  * Główna aktywność aplikacji diagnostycznej (Widok w MVVM).
- * Obsługuje interakcję z użytkownikiem, uprawnienia systemowe RECORD_AUDIO,
- * suwak czasu nagrywania (5-30s), wizualizację spektrogramu oraz historię badań w SQLite.
+ * Obsługuje interakcję z użytkownikiem, uprawnienia systemowe RECORD_AUDIO i WRITE_EXTERNAL_STORAGE (SDK < Q),
+ * adaptacyjny nasłuch 3.0–9.0 s, wizualizację spektrogramu oraz historię badań w SQLite.
  */
 public class MainActivity extends AppCompatActivity {
 
@@ -51,13 +48,25 @@ public class MainActivity extends AppCompatActivity {
     private AudioPlaybackHelper playbackHelper;
 
     private final ActivityResultLauncher<String> requestPermissionLauncher =
-        registerForActivityResult(new ActivityResultContracts.RequestPermission(), isGranted -> {
-            if (isGranted) {
-                startRecordingFromUi();
-            } else {
-                Toast.makeText(this, "Uprawnienie do mikrofonu jest niezbędne do analizy dźwięku HDD.", Toast.LENGTH_LONG).show();
-            }
-        });
+            registerForActivityResult(new ActivityResultContracts.RequestPermission(), isGranted -> {
+                if (isGranted) {
+                    startRecordingFromUi();
+                } else {
+                    Toast.makeText(this, "Uprawnienie do mikrofonu jest niezbędne do analizy dźwięku HDD.", Toast.LENGTH_LONG).show();
+                }
+            });
+
+    private Runnable pendingGalleryExport;
+    private final ActivityResultLauncher<String> requestStoragePermissionLauncher =
+            registerForActivityResult(new ActivityResultContracts.RequestPermission(), isGranted -> {
+                Runnable action = pendingGalleryExport;
+                pendingGalleryExport = null;
+                if (isGranted && action != null) {
+                    action.run();
+                } else if (!isGranted) {
+                    Toast.makeText(this, "Uprawnienie do zapisu w pamięci jest wymagane, aby wyeksportować spektrogram do Galerii.", Toast.LENGTH_LONG).show();
+                }
+            });
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -84,13 +93,35 @@ public class MainActivity extends AppCompatActivity {
         adapter = new DiagnosticAdapter(new DiagnosticAdapter.OnItemActionListener() {
             @Override
             public void onDeleteClick(DiagnosticModel item) {
-                viewModel.deleteHistoryItem(item);
-                Toast.makeText(MainActivity.this, "Usunięto wpis diagnozy.", Toast.LENGTH_SHORT).show();
+                if (playbackHelper != null && playbackHelper.isPlaying(item.getAudioPath())) {
+                    playbackHelper.stop();
+                }
+                viewModel.deleteHistoryItem(item, () ->
+                        Toast.makeText(MainActivity.this, "Usunięto wpis diagnozy.", Toast.LENGTH_SHORT).show());
             }
 
             @Override
             public void onItemClick(DiagnosticModel item) {
                 // Kliknięcie elementu rozwija sekcję szczegółów wewnątrz ViewHolder
+            }
+
+            @Override
+            public void onExportSpectrogramClick(DiagnosticModel item) {
+                if (item == null || item.getSpectrogramPath() == null) {
+                    return;
+                }
+                runWithGalleryPermission(() -> {
+                    Uri uri = SpectrogramImageSaver.exportSpectrogramToGalleryFromPath(
+                            MainActivity.this,
+                            item.getSpectrogramPath(),
+                            "spec_" + item.getHddName() + "_" + item.getPredictedClass()
+                    );
+                    if (uri != null) {
+                        Toast.makeText(MainActivity.this, "Zapisano spektrogram w Galerii (Pictures/AcousticHddSentinel)", Toast.LENGTH_SHORT).show();
+                    } else {
+                        Toast.makeText(MainActivity.this, "Nie udało się zapisać spektrogramu w Galerii", Toast.LENGTH_SHORT).show();
+                    }
+                });
             }
         }, playbackHelper);
 
@@ -119,7 +150,7 @@ public class MainActivity extends AppCompatActivity {
                 return true;
             } else if (itemId == R.id.nav_archive) {
                 binding.nestedScrollView.post(() -> {
-                    int targetY = binding.rvHistory.getTop() - 80;
+                    int targetY = binding.layoutHistoryHeader.getTop() - 24;
                     binding.nestedScrollView.smoothScrollTo(0, Math.max(0, targetY));
                 });
                 return true;
@@ -173,6 +204,9 @@ public class MainActivity extends AppCompatActivity {
 
     private void handleHeroClick() {
         DiagnosticUiState currentState = viewModel.getUiState().getValue();
+        if (currentState != null && currentState.getStatus() == DiagnosticUiState.Status.PROCESSING) {
+            return;
+        }
         if (currentState != null && currentState.getStatus() == DiagnosticUiState.Status.RECORDING) {
             // Ponowne kliknięcie podczas słuchania zatrzymuje nagrywanie i natychmiast diagnozuje
             viewModel.stopRecording();
@@ -193,8 +227,8 @@ public class MainActivity extends AppCompatActivity {
 
     private void startRecordingFromUi() {
         String hddName = binding.etHddName.getText() != null
-            ? binding.etHddName.getText().toString().trim()
-            : "";
+                ? binding.etHddName.getText().toString().trim()
+                : "";
         // Adaptacyjny tryb akustyczny (Early Stopping po 3.0s lub do 9.0s z głosowaniem konsensusowym)
         viewModel.startDiagnosis(hddName);
     }
@@ -306,11 +340,7 @@ public class MainActivity extends AppCompatActivity {
                 int elapsedMs = state.getRecordingElapsedMs();
                 int totalMs = state.getRecordingTotalMs();
                 int progress = totalMs > 0 ? Math.min(100, (elapsedMs * 100) / totalMs) : 0;
-                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.N) {
-                    binding.progressBarAudio.setProgress(progress, true);
-                } else {
-                    binding.progressBarAudio.setProgress(progress);
-                }
+                binding.progressBarAudio.setProgress(progress, true);
 
                 // Czas badania
                 binding.tvProgressTime.setText(String.format(Locale.US, "Czas: %.1f s / %.1f s", elapsedMs / 1000.0f, totalMs / 1000.0f));
@@ -332,11 +362,7 @@ public class MainActivity extends AppCompatActivity {
                 // Poziom sygnału mikrofonu na żywo (VU Meter)
                 float rms = state.getRecordingRms();
                 int micPercent = (int) Math.min(100f, Math.max(0f, (float) (Math.sqrt(Math.max(0f, rms)) * 260.0f)));
-                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.N) {
-                    binding.progressBarMicLevel.setProgress(micPercent, true);
-                } else {
-                    binding.progressBarMicLevel.setProgress(micPercent);
-                }
+                binding.progressBarMicLevel.setProgress(micPercent, true);
 
                 if (rms < DspConstants.RMS_MIN_BOOSTABLE_THRESHOLD) {
                     binding.tvMicLevelLabel.setText("Zbyt cicho • zbliż telefon do HDD");
@@ -409,8 +435,8 @@ public class MainActivity extends AppCompatActivity {
             binding.tvResultBadge.setTextColor(ContextCompat.getColor(this, R.color.status_fault_text));
             binding.tvResultClass.setText(formatFaultClassName(model.getPredictedClass()));
             binding.tvResultConfidence.setText(String.format(Locale.US,
-                "Pewność: %.1f%% (czas inferencji: %d ms)",
-                model.getConfidence() * 100.0f, result.getInferenceTimeMs()));
+                    "Pewność: %.1f%% (czas inferencji: %d ms)",
+                    model.getConfidence() * 100.0f, result.getInferenceTimeMs()));
         } else if ("ambient".equalsIgnoreCase(model.getPredictedClass())) {
             binding.ivResultIcon.setImageResource(R.drawable.ic_info);
             binding.tvResultBadge.setText("BRAK OBECNOŚCI DYSKU");
@@ -426,8 +452,8 @@ public class MainActivity extends AppCompatActivity {
             String rpmInfo = result.getDetectedRpm() != null ? " (" + result.getDetectedRpm() + ")" : "";
             binding.tvResultClass.setText("PROFIL PRAWIDŁOWY" + rpmInfo);
             binding.tvResultConfidence.setText(String.format(Locale.US,
-                "Pewność: %.1f%% (czas inferencji: %d ms)",
-                model.getConfidence() * 100.0f, result.getInferenceTimeMs()));
+                    "Pewność: %.1f%% (czas inferencji: %d ms)",
+                    model.getConfidence() * 100.0f, result.getInferenceTimeMs()));
         }
 
         binding.tvResultRecommendation.setText(result.getRecommendation());
@@ -459,16 +485,15 @@ public class MainActivity extends AppCompatActivity {
             binding.tvSpectrogramPath.setText(model.getSpectrogramPath());
         }
 
-        View.OnClickListener exportSpecListener = v -> {
+        View.OnClickListener exportSpecListener = v -> runWithGalleryPermission(() -> {
             Bitmap bmp = state.getSpectrogramBitmap();
             Uri uri = null;
+            String title = "spec_" + model.getHddName() + "_" + model.getPredictedClass();
             if (bmp != null) {
-                uri = SpectrogramImageSaver.saveSpectrogramToGallery(
-                        MainActivity.this, bmp, "spec_" + model.getHddName() + "_" + model.getPredictedClass()
-                );
+                uri = SpectrogramImageSaver.saveSpectrogramToGallery(MainActivity.this, bmp, title);
             } else if (model.getSpectrogramPath() != null) {
                 uri = SpectrogramImageSaver.exportSpectrogramToGalleryFromPath(
-                        MainActivity.this, model.getSpectrogramPath(), "spec_" + model.getHddName() + "_" + model.getPredictedClass()
+                        MainActivity.this, model.getSpectrogramPath(), title
                 );
             }
             if (uri != null) {
@@ -476,109 +501,34 @@ public class MainActivity extends AppCompatActivity {
             } else {
                 Toast.makeText(MainActivity.this, "Nie udało się zapisać spektrogramu w Galerii", Toast.LENGTH_SHORT).show();
             }
-        };
+        });
 
         binding.btnExportResultSpectrogram.setOnClickListener(exportSpecListener);
         binding.ivSpectrogramPreview.setOnClickListener(exportSpecListener);
     }
 
-    private void showClearHistoryConfirmationDialog() {
-        new MaterialAlertDialogBuilder(this)
-            .setTitle("Wyczyścić historię badań?")
-            .setMessage("Spowoduje to trwałe usunięcie wszystkich wpisów z lokalnej bazy SQLite oraz powiązanych plików spektrogramów i nagrań audio.")
-            .setPositiveButton("Usuń wszystko", (dialog, which) -> {
-                if (playbackHelper != null) {
-                    playbackHelper.stop();
-                }
-                viewModel.clearAllHistory();
-            })
-            .setNegativeButton("Anuluj", null)
-            .show();
+    private void runWithGalleryPermission(Runnable exportAction) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                || ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED) {
+            exportAction.run();
+        } else {
+            pendingGalleryExport = exportAction;
+            requestStoragePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE);
+        }
     }
 
-    private void showHistoryItemDialog(DiagnosticModel item) {
-        String statusText;
-        if (item.hasAnomaly()) {
-            statusText = "WYKRYTO AWARIĘ";
-        } else if ("ambient".equalsIgnoreCase(item.getPredictedClass())) {
-            statusText = "SZUM TŁA / BRAK DYSKU";
-        } else {
-            statusText = "DYSK SPRAWNY";
-        }
-
-        String detailsMsg = String.format(Locale.US,
-            "Data badania: %s\nKlasa: %s\nPewność: %.1f%%\nStatus: %s\nCrest Factor: %.2f • Peak RMS: %.3f\nCzas skanowania: %.1f s\nPlik spektrogramu:\n%s%s",
-            item.getFormattedDate(),
-            item.getPredictedClass().toUpperCase(Locale.US),
-            item.getConfidence() * 100.0f,
-            statusText,
-            item.getCrestFactor(),
-            item.getPeakRms(),
-            item.getScanDurationS(),
-            item.getSpectrogramPath() != null ? item.getSpectrogramPath() : "Brak",
-            item.getAudioPath() != null ? "\nPlik audio: " + item.getAudioPath() : ""
-        );
-
-        MaterialAlertDialogBuilder builder = new MaterialAlertDialogBuilder(this)
-            .setTitle(item.getHddName())
-            .setMessage(detailsMsg);
-
-        if (item.getSpectrogramPath() != null) {
-            File imgFile = new File(item.getSpectrogramPath());
-            if (imgFile.exists()) {
-                Bitmap bmp = BitmapFactory.decodeFile(imgFile.getAbsolutePath());
-                if (bmp != null) {
-                    ImageView iv = new ImageView(this);
-                    iv.setPadding(32, 16, 32, 16);
-                    iv.setImageBitmap(bmp);
-                    iv.setScaleType(ImageView.ScaleType.FIT_XY);
-                    iv.setOnClickListener(v -> {
-                        Uri uri = SpectrogramImageSaver.exportSpectrogramToGalleryFromPath(
-                                MainActivity.this, item.getSpectrogramPath(), "spec_" + item.getHddName() + "_" + item.getPredictedClass()
-                        );
-                        if (uri != null) {
-                            Toast.makeText(MainActivity.this, "Zapisano spektrogram w Galerii (Pictures/AcousticHddSentinel)", Toast.LENGTH_SHORT).show();
-                        } else {
-                            Toast.makeText(MainActivity.this, "Błąd zapisu w Galerii", Toast.LENGTH_SHORT).show();
-                        }
-                    });
-                    builder.setView(iv);
-                }
-            }
-        }
-
-        if (item.getAudioPath() != null && !item.getAudioPath().trim().isEmpty() && new File(item.getAudioPath()).exists()) {
-            builder.setNeutralButton("Odsłuchaj audio", (dialog, which) -> {
-                if (playbackHelper != null) {
-                    playbackHelper.togglePlayback(item.getAudioPath(), new AudioPlaybackHelper.PlaybackEventListener() {
-                        @Override
-                        public void onPlaybackStarted(String filePath) {
-                            Toast.makeText(MainActivity.this, "Odtwarzanie nagrania dźwięku HDD...", Toast.LENGTH_SHORT).show();
-                        }
-
-                        @Override
-                        public void onPlaybackStopped(String filePath) {}
-
-                        @Override
-                        public void onPlaybackCompleted(String filePath) {}
-
-                        @Override
-                        public void onPlaybackError(String filePath, String errorMessage) {
-                            Toast.makeText(MainActivity.this, errorMessage, Toast.LENGTH_SHORT).show();
-                        }
-                    });
-                }
-            });
-        }
-
-        builder.setPositiveButton("Zamknij", null)
-            .setNegativeButton("Usuń wpis", (dialog, which) -> {
-                if (playbackHelper != null && playbackHelper.isPlaying(item.getAudioPath())) {
-                    playbackHelper.stop();
-                }
-                viewModel.deleteHistoryItem(item);
-            })
-            .show();
+    private void showClearHistoryConfirmationDialog() {
+        new MaterialAlertDialogBuilder(this)
+                .setTitle("Wyczyścić historię badań?")
+                .setMessage("Spowoduje to trwałe usunięcie wszystkich wpisów z lokalnej bazy SQLite oraz powiązanych plików spektrogramów i nagrań audio.")
+                .setPositiveButton("Usuń wszystko", (dialog, which) -> {
+                    if (playbackHelper != null) {
+                        playbackHelper.stop();
+                    }
+                    viewModel.clearAllHistory();
+                })
+                .setNegativeButton("Anuluj", null)
+                .show();
     }
 
     @Override
@@ -592,8 +542,9 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onStop() {
         super.onStop();
+        // C8: wyjście do tła anuluje sesję bez finalizeDiagnostic() i bez błędu ERROR
         if (viewModel != null) {
-            viewModel.stopRecording();
+            viewModel.cancelRecording();
         }
         if (playbackHelper != null) {
             playbackHelper.stop();
@@ -604,6 +555,7 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        pendingGalleryExport = null;
         stopPulseAnimation();
         if (pulseAnimatorSet != null) {
             pulseAnimatorSet.cancel();

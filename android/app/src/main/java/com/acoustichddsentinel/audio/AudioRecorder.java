@@ -13,8 +13,10 @@ import com.acoustichddsentinel.dsp.AudioPreprocessor;
 import com.acoustichddsentinel.dsp.DspConstants;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
@@ -25,7 +27,8 @@ import java.util.concurrent.locks.ReentrantLock;
  * 3. Opcjonalny tryb czystego toru RAW (AudioSource.UNPROCESSED + decymacja) omijający systemowe DSP.
  * 4. Odpinanie i wyłączanie sprzętowych filtrów systemowych (NoiseSuppressor, AcousticEchoCanceler, AGC)
  *    dla zachowania niskich harmonicznych rotacji silnika wrzeciona (5400/7200 RPM) oraz transjentów stukania.
- * 5. Odporność na race condition i blokady AudioFlinger (Mutex Lock + Retry & Fallback Handler).
+ * 5. Bezpieczny cykl życia poza wątkiem UI (inicjalizacja, ponawianie oraz wyłączne zwalnianie
+ *    AudioRecord/AudioFx w bloku finally wątku roboczego; brak blokującego join() w stopRecording()).
  *
  * Zgodność z ADR-001 i ADR-002 (Czysta Java 17, Zero Kotlin).
  */
@@ -33,6 +36,7 @@ public class AudioRecorder {
 
     private static final String TAG = "AudioRecorder";
     private static final int MAX_INIT_RETRIES = 3;
+    private static final long HAL_COOLDOWN_MS = 150L;
 
     // Współczynniki 2-sekcyjnego kaskadowego filtru Butterwortha 4. rzędu (fc = 9500 Hz przy fs = 44100 Hz)
     // Sekcja 1
@@ -174,6 +178,10 @@ public class AudioRecorder {
         void onError(String message);
     }
 
+    interface RecordInitializer {
+        InitResult initialize(int targetSr, int channelConfig, int audioFormat, boolean rawAudioMode) throws SecurityException;
+    }
+
     /**
      * Kontroler efektów sprzętowych audiofx (odpinanie filtrów mowy i AGC w trybie RAW).
      */
@@ -237,12 +245,29 @@ public class AudioRecorder {
     }
 
     private final AtomicBoolean isRecording = new AtomicBoolean(false);
+    // Serializuje kolejne sesje sprzętowe wyłącznie w wątkach tła (nigdy nie blokuje wątku UI)
     private final ReentrantLock recorderLock = new ReentrantLock();
+    // Lekki monitor wyłącznie do bezpiecznego wywołania stop() na aktywnym AudioRecord przed jego release()
+    private final Object stopLock = new Object();
     private final AudioFxController audioFxController = new AudioFxController();
+    private final RecordInitializer recordInitializer;
 
-    private Thread recordingThread;
-    private AudioRecord audioRecord;
+    private final AtomicLong sessionCounter = new AtomicLong(0);
+    private volatile long activeSessionId = 0L;
+    private volatile long stoppedSessionId = 0L;
     private volatile boolean rawAudioMode = AudioPreferences.DEFAULT_RAW_AUDIO_MODE;
+
+    private AudioRecord activeAudioRecord;
+    private boolean activeRecordReleased = true;
+    private boolean needsHalCooldown = false;
+
+    public AudioRecorder() {
+        this(AudioRecorder::tryInitializeAudioRecord);
+    }
+
+    AudioRecorder(RecordInitializer recordInitializer) {
+        this.recordInitializer = recordInitializer != null ? recordInitializer : AudioRecorder::tryInitializeAudioRecord;
+    }
 
     public boolean isRecording() {
         return isRecording.get();
@@ -265,297 +290,57 @@ public class AudioRecorder {
 
     /**
      * Uruchamia adaptacyjny nasłuch wielookienkowy (od 3.0s do maxSeconds z krokiem 1.5s).
+     * Nie blokuje wątku wywołującego (UI) — cała inicjalizacja, ponawianie oraz zwalnianie
+     * zasobów AudioRecord/AudioFx odbywają się w wątku tła.
      *
      * @param maxSeconds maksymalny czas nasłuchu (np. 9 sekund)
      * @param callback   interfejs zdarzeń dla kolejnych okien i zakończenia strumienia
      */
     @SuppressLint("MissingPermission")
     public void startAdaptiveListening(int maxSeconds, AdaptiveStreamCallback callback) {
-        recorderLock.lock();
-        try {
-            // 1. Zabezpieczenie przed wiszącą sesją lub niezwolnionym deskryptorem mikrofonu
-            if (isRecording.get() || (recordingThread != null && recordingThread.isAlive())) {
-                Log.w(TAG, "Wykryto aktywną sesję lub wątek - wymuszanie bezpiecznego resetu przed nowym badaniem.");
-                isRecording.set(false);
-                stopInternal();
-
-                if (recordingThread != null) {
-                    try {
-                        recordingThread.join(600);
-                    } catch (InterruptedException ignored) {}
-                    if (recordingThread.isAlive()) {
-                        recordingThread.interrupt();
-                    }
-                    recordingThread = null;
-                }
-
-                try {
-                    // Odczekanie 150 ms na zwolnienie sesji sprzętowej przez AudioFlinger / Android HAL
-                    Thread.sleep(150);
-                } catch (InterruptedException ignored) {}
-            }
-
-            int targetSr = DspConstants.SAMPLE_RATE; // 22050 Hz
-            int channelConfig = AudioFormat.CHANNEL_IN_MONO;
-            int audioFormat = AudioFormat.ENCODING_PCM_16BIT;
-
-            // 2. Automatyczny mechanizm próby ponownego podłączenia z uwzględnieniem trybu RAW
-            InitResult initResult = null;
-            for (int attempt = 1; attempt <= MAX_INIT_RETRIES; attempt++) {
-                initResult = tryInitializeAudioRecord(targetSr, channelConfig, audioFormat, this.rawAudioMode);
-                if (initResult != null && initResult.record != null) {
-                    break;
-                }
-                Log.w(TAG, "Próba inicjalizacji AudioRecord #" + attempt + " nie powiodła się. Ponawianie po pauzie...");
-                try {
-                    Thread.sleep(120L * attempt);
-                } catch (InterruptedException ignored) {}
-            }
-
-            if (initResult == null || initResult.record == null) {
-                callback.onError("Nie udało się uzyskać dostępu do mikrofonu po wielokrotnych próbach (błąd AudioFlinger HAL).");
-                return;
-            }
-
-            this.audioRecord = initResult.record;
-            final int finalHardwareSr = initResult.sampleRate;
-            final int bufferSize = initResult.bufferSize;
-            final int actualSource = initResult.audioSource;
-            // Dla UNPROCESSED lub trybu RAW bez systemowego AGC stosujemy kompensację czułości przetwornika ADC
-            final float sourcePreGain;
-            if (actualSource == MediaRecorder.AudioSource.UNPROCESSED) {
-                sourcePreGain = DspConstants.UNPROCESSED_HARDWARE_PREGAIN;
-            } else if (this.rawAudioMode) {
-                sourcePreGain = DspConstants.RAW_MIC_HARDWARE_PREGAIN;
-            } else {
-                sourcePreGain = 1.0f;
-            }
-
-            // W trybie RAW zdejmujemy filtry systemowe z sesji AudioRecord
-            if (this.rawAudioMode) {
-                audioFxController.attachAndDisable(this.audioRecord.getAudioSessionId());
-            }
-
-            isRecording.set(true);
-
-            recordingThread = new Thread(() -> {
-                try {
-                    audioRecord.startRecording();
-                    if (audioRecord.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING) {
-                        throw new IllegalStateException("AudioRecord nie przeszedł w stan RECORDSTATE_RECORDING");
-                    }
-                } catch (Exception e) {
-                    Log.e(TAG, "Błąd startu nagrywania: " + e.getMessage(), e);
-                    recorderLock.lock();
-                    try {
-                        isRecording.set(false);
-                        stopInternal();
-                    } finally {
-                        recorderLock.unlock();
-                    }
-                    callback.onError("Błąd startu mikrofonu sprzętowego: " + e.getMessage());
-                    return;
-                }
-
-                int windowSize = DspConstants.CHUNK_SAMPLES; // 66150 próbek (3.0s)
-                int step = windowSize / 2;                   // 33075 próbek (1.5s - 50% overlap)
-                int maxWindows = Math.max(1, (maxSeconds * 2) - 1);
-                int maxCapacity = maxSeconds * targetSr + 16384;
-
-                float[] sampleBuffer = new float[maxCapacity];
-                int sampleCount = 0;
-
-                short[] readBuffer = new short[bufferSize / 2];
-                long startTime = System.currentTimeMillis();
-                long maxDurationMs = maxSeconds * 1000L;
-
-                List<AudioChunk> evaluatedChunks = new ArrayList<>();
-                int nextWindowIndex = 0;
-                boolean stoppedEarly = false;
-                final ButterworthDecimator decimator = new ButterworthDecimator();
-
-                try {
-                    while (isRecording.get()) {
-                        long elapsedMs = System.currentTimeMillis() - startTime;
-                        if (elapsedMs >= maxDurationMs) {
-                            Log.i(TAG, "Osiągnięto limit czasu nagrywania (" + maxSeconds + "s). Zatrzymywanie nasłuchu.");
-                            break;
-                        }
-
-                        int readShorts = audioRecord.read(readBuffer, 0, readBuffer.length);
-                        if (readShorts <= 0) {
-                            if (readShorts == AudioRecord.ERROR_INVALID_OPERATION || readShorts == AudioRecord.ERROR_DEAD_OBJECT) {
-                                Log.e(TAG, "Krytyczny błąd odczytu z mikrofonu HAL: " + readShorts);
-                                break;
-                            }
-                            try {
-                                Thread.sleep(10);
-                            } catch (InterruptedException e) {
-                                break;
-                            }
-                            continue;
-                        }
-
-                        if (finalHardwareSr == 22050) {
-                            for (int i = 0; i < readShorts; i++) {
-                                if (sampleCount < maxCapacity) {
-                                    sampleBuffer[sampleCount++] = (readBuffer[i] / 32768.0f) * sourcePreGain;
-                                }
-                            }
-                        } else {
-                            sampleCount = decimator.decimateInto(
-                                    readBuffer, readShorts, sourcePreGain, sampleBuffer, sampleCount, maxCapacity
-                            );
-                        }
-
-                        // Raportowanie poziomu RMS
-                        if (sampleCount > 0) {
-                            int rmsWindow = Math.min(sampleCount, 2048);
-                            double sumSq = 0.0;
-                            for (int i = sampleCount - rmsWindow; i < sampleCount; i++) {
-                                sumSq += sampleBuffer[i] * sampleBuffer[i];
-                            }
-                            float currentRms = (float) Math.sqrt(sumSq / rmsWindow);
-                            callback.onProgress((int) elapsedMs, (int) maxDurationMs, currentRms);
-                        }
-
-                        // Wnioskowanie wielookienkowe (bez sztucznego boostowania ciszy)
-                        while (sampleCount >= (nextWindowIndex * step + windowSize) && nextWindowIndex < maxWindows) {
-                            int windowOffset = nextWindowIndex * step;
-                            float[] windowSamples = new float[windowSize];
-                            System.arraycopy(sampleBuffer, windowOffset, windowSamples, 0, windowSize);
-
-                            // Uczciwe RMS okna z automatycznym programowym wzmocnieniem cichych sygnałów
-                            float windowRms = AudioPreprocessor.computeRms(windowSamples);
-                            if (windowRms >= DspConstants.RMS_MIN_BOOSTABLE_THRESHOLD && windowRms < DspConstants.RMS_QUIET_BOOST_THRESHOLD) {
-                                AudioPreprocessor.checkAndBoostAudioInPlace(windowSamples, DspConstants.TARGET_BOOST_RMS);
-                                windowRms = AudioPreprocessor.computeRms(windowSamples);
-                            }
-                            AudioChunk chunk = new AudioChunk(
-                                    nextWindowIndex, windowSamples, targetSr, windowRms, System.currentTimeMillis()
-                            );
-                            evaluatedChunks.add(chunk);
-
-                            boolean shouldStop = callback.onWindowReady(nextWindowIndex, chunk);
-                            nextWindowIndex++;
-
-                            if (shouldStop) {
-                                stoppedEarly = true;
-                                isRecording.set(false);
-                                break;
-                            }
-                        }
-
-                        if (stoppedEarly || nextWindowIndex >= maxWindows) {
-                            break;
-                        }
-                    }
-                } finally {
-                    recorderLock.lock();
-                    try {
-                        stopInternal();
-                    } finally {
-                        recorderLock.unlock();
-                    }
-
-                    double totalSumSq = 0.0;
-                    for (int i = 0; i < sampleCount; i++) {
-                        totalSumSq += sampleBuffer[i] * sampleBuffer[i];
-                    }
-                    float rawOverallRms = sampleCount > 0 ? (float) Math.sqrt(totalSumSq / sampleCount) : 0.0f;
-                    float overallRms = rawOverallRms;
-                    if (!evaluatedChunks.isEmpty()) {
-                        float sumChunkRms = 0.0f;
-                        for (AudioChunk c : evaluatedChunks) {
-                            sumChunkRms += c.getRms();
-                        }
-                        overallRms = Math.max(rawOverallRms, sumChunkRms / evaluatedChunks.size());
-                    }
-
-                    callback.onStreamComplete(evaluatedChunks, overallRms, stoppedEarly);
-                }
-            }, "AdaptiveAudioRecorderThread");
-
-            recordingThread.start();
-
-        } finally {
-            recorderLock.unlock();
+        if (callback == null) {
+            return;
         }
-    }
+        long mySessionId = sessionCounter.incrementAndGet();
+        activeSessionId = mySessionId;
+        isRecording.set(true);
 
-    private static class InitResult {
-        final AudioRecord record;
-        final int sampleRate;
-        final int bufferSize;
-        final int audioSource;
+        // Nieblokujące przerwanie ewentualnej poprzedniej sesji, aby zwolniła recorderLock w tle
+        safeStopActiveRecord();
 
-        InitResult(AudioRecord record, int sampleRate, int bufferSize, int audioSource) {
-            this.record = record;
-            this.sampleRate = sampleRate;
-            this.bufferSize = bufferSize;
-            this.audioSource = audioSource;
-        }
-    }
-
-    private static class SourceSrPair {
-        final int source;
-        final int sampleRate;
-
-        SourceSrPair(int source, int sampleRate) {
-            this.source = source;
-            this.sampleRate = sampleRate;
-        }
+        Thread worker = new Thread(
+                new AdaptiveAudioRecorderThread(maxSeconds, callback, mySessionId),
+                "AdaptiveAudioRecorderThread-" + mySessionId
+        );
+        worker.start();
     }
 
     /**
-     * Próba utworzenia zainicjalizowanego obiektu AudioRecord z kaskadowym fallbackiem źródeł.
-     * W trybie RAW: priorytetyzuje VOICE_RECOGNITION (pełna nominalna czułość, ominięte filtry mowy/AEC),
-     * a w przypadku UNPROCESSED wspiera cyfrową kompensację czułości ADC.
+     * Zatrzymuje bieżącą rejestrację audio bez blokowania wątku UI (brak join() i brak release() na UI).
+     * Zwolnienie AudioRecord i AudioFx następuje wyłącznie w bloku finally wątku roboczego.
      */
-    @SuppressLint("MissingPermission")
-    private static InitResult tryInitializeAudioRecord(int targetSr, int channelConfig, int audioFormat, boolean rawAudioMode) {
-        List<SourceSrPair> candidates = new ArrayList<>();
+    public void stopRecording() {
+        stoppedSessionId = activeSessionId;
+        isRecording.set(false);
+        safeStopActiveRecord();
+    }
 
-        if (rawAudioMode) {
-            // Tryb czystego toru RAW: w pierwszej kolejności VOICE_RECOGNITION (nominalna czułość, ominięte filtry mowy/AEC)
-            candidates.add(new SourceSrPair(MediaRecorder.AudioSource.VOICE_RECOGNITION, targetSr));
-            candidates.add(new SourceSrPair(MediaRecorder.AudioSource.VOICE_RECOGNITION, DspConstants.FALLBACK_SAMPLE_RATE));
-            candidates.add(new SourceSrPair(MediaRecorder.AudioSource.UNPROCESSED, targetSr));
-            candidates.add(new SourceSrPair(MediaRecorder.AudioSource.UNPROCESSED, DspConstants.FALLBACK_SAMPLE_RATE));
-            candidates.add(new SourceSrPair(MediaRecorder.AudioSource.MIC, targetSr));
-            candidates.add(new SourceSrPair(MediaRecorder.AudioSource.MIC, DspConstants.FALLBACK_SAMPLE_RATE));
-        } else {
-            // Standardowy tryb kompatybilny
-            candidates.add(new SourceSrPair(MediaRecorder.AudioSource.MIC, targetSr));
-            candidates.add(new SourceSrPair(MediaRecorder.AudioSource.VOICE_RECOGNITION, targetSr));
-            candidates.add(new SourceSrPair(MediaRecorder.AudioSource.MIC, DspConstants.FALLBACK_SAMPLE_RATE));
-            candidates.add(new SourceSrPair(MediaRecorder.AudioSource.VOICE_RECOGNITION, DspConstants.FALLBACK_SAMPLE_RATE));
-            candidates.add(new SourceSrPair(MediaRecorder.AudioSource.UNPROCESSED, targetSr));
-            candidates.add(new SourceSrPair(MediaRecorder.AudioSource.UNPROCESSED, DspConstants.FALLBACK_SAMPLE_RATE));
-        }
-
-        for (SourceSrPair pair : candidates) {
-            int minBuf = AudioRecord.getMinBufferSize(pair.sampleRate, channelConfig, audioFormat);
-            if (minBuf <= 0) {
-                continue;
-            }
-            int bufferSize = Math.max(minBuf * 2, 4096);
-
-            try {
-                AudioRecord record = new AudioRecord(pair.source, pair.sampleRate, channelConfig, audioFormat, bufferSize);
-                if (record.getState() == AudioRecord.STATE_INITIALIZED) {
-                    Log.i(TAG, "AudioRecord pomyślnie zainicjalizowany ze źródłem: " +
-                            getSourceName(pair.source) + " (" + pair.sampleRate + " Hz, rawMode=" + rawAudioMode + ")");
-                    return new InitResult(record, pair.sampleRate, bufferSize, pair.source);
+    private void safeStopActiveRecord() {
+        synchronized (stopLock) {
+            if (activeAudioRecord != null && !activeRecordReleased) {
+                try {
+                    if (activeAudioRecord.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) {
+                        activeAudioRecord.stop();
+                    }
+                } catch (Exception e) {
+                    Log.w(TAG, "Błąd podczas bezpiecznego zatrzymywania AudioRecord: " + e.getMessage());
                 }
-                record.release();
-            } catch (Exception e) {
-                Log.w(TAG, "Inicjalizacja źródła " + getSourceName(pair.source) +
-                        " (" + pair.sampleRate + " Hz) nie powiodła się: " + e.getMessage());
             }
         }
+    }
 
-        return null;
+    private boolean isSessionCancelled(long mySessionId) {
+        return mySessionId != activeSessionId || stoppedSessionId >= mySessionId;
     }
 
     public void startRecording(int durationSeconds, RecordCallback callback) {
@@ -582,49 +367,433 @@ public class AudioRecorder {
         });
     }
 
-    /**
-     * Zatrzymuje bieżącą rejestrację audio z bezpiecznym zwolnieniem blokady wątku UI.
-     */
-    public void stopRecording() {
-        Thread threadToJoin = null;
-        recorderLock.lock();
-        try {
-            isRecording.set(false);
-            stopInternal();
-            if (recordingThread != null && recordingThread.isAlive()) {
-                threadToJoin = recordingThread;
-                recordingThread = null;
-            }
-        } finally {
-            recorderLock.unlock();
+    private class AdaptiveAudioRecorderThread implements Runnable {
+        private final int maxSeconds;
+        private final AdaptiveStreamCallback callback;
+        private final long mySessionId;
+
+        AdaptiveAudioRecorderThread(int maxSeconds, AdaptiveStreamCallback callback, long mySessionId) {
+            this.maxSeconds = maxSeconds;
+            this.callback = callback;
+            this.mySessionId = mySessionId;
         }
 
-        // join() wywołany poza sekcją krytyczną recorderLock (brak ryzyka deadlocka i laga w UI)
-        if (threadToJoin != null) {
+        @Override
+        public void run() {
+            SessionOutcome outcome = executeSession();
+            // Callbacki wywoływane PO zwolnieniu recorderLock (brak ryzyka deadlocka przy restarcie)
+            if (outcome.errorToReport != null) {
+                callback.onError(outcome.errorToReport);
+            } else if (outcome.shouldInvokeComplete) {
+                callback.onStreamComplete(
+                        outcome.evaluatedChunks.isEmpty() ? Collections.emptyList() : outcome.evaluatedChunks,
+                        outcome.overallRms,
+                        outcome.stoppedEarly
+                );
+            }
+        }
+
+        private SessionOutcome executeSession() {
+            List<AudioChunk> evaluatedChunks = new ArrayList<>();
+            float overallRms = 0.0f;
+            boolean stoppedEarly = false;
+            boolean shouldInvokeComplete = false;
+            String errorToReport = null;
+
+            AudioRecord localRecord = null;
+            boolean lockHeld = false;
+
+            recorderLock.lock();
+            lockHeld = true;
             try {
-                threadToJoin.join(450);
-            } catch (InterruptedException ignored) {}
-            if (threadToJoin.isAlive()) {
-                threadToJoin.interrupt();
+                if (isSessionCancelled(mySessionId)) {
+                    if (mySessionId == activeSessionId) {
+                        isRecording.set(false);
+                        shouldInvokeComplete = true;
+                    }
+                    return new SessionOutcome(evaluatedChunks, overallRms, stoppedEarly, shouldInvokeComplete, errorToReport);
+                }
+
+                // Jeśli poprzednia sesja dopiero zwolniła HAL, odczekaj w tle na AudioFlinger
+                if (needsHalCooldown) {
+                    try {
+                        Thread.sleep(HAL_COOLDOWN_MS);
+                    } catch (InterruptedException ignored) {
+                        Thread.currentThread().interrupt();
+                    }
+                    if (isSessionCancelled(mySessionId)) {
+                        if (mySessionId == activeSessionId) {
+                            isRecording.set(false);
+                            shouldInvokeComplete = true;
+                        }
+                        return new SessionOutcome(evaluatedChunks, overallRms, stoppedEarly, shouldInvokeComplete, errorToReport);
+                    }
+                }
+
+                final int targetSr = DspConstants.SAMPLE_RATE; // 22050 Hz
+                final int channelConfig = AudioFormat.CHANNEL_IN_MONO;
+                final int audioFormat = AudioFormat.ENCODING_PCM_16BIT;
+                final boolean sessionRawMode = rawAudioMode;
+
+                InitResult initResult = null;
+                for (int attempt = 1; attempt <= MAX_INIT_RETRIES; attempt++) {
+                    if (isSessionCancelled(mySessionId)) {
+                        if (mySessionId == activeSessionId) {
+                            isRecording.set(false);
+                            shouldInvokeComplete = true;
+                        }
+                        return new SessionOutcome(evaluatedChunks, overallRms, stoppedEarly, shouldInvokeComplete, errorToReport);
+                    }
+
+                    try {
+                        initResult = recordInitializer.initialize(targetSr, channelConfig, audioFormat, sessionRawMode);
+                        if (initResult != null && initResult.record != null) {
+                            break;
+                        }
+                    } catch (SecurityException se) {
+                        Log.e(TAG, "Brak uprawnień RECORD_AUDIO podczas inicjalizacji: " + se.getMessage(), se);
+                        if (mySessionId == activeSessionId) {
+                            isRecording.set(false);
+                            errorToReport = "Brak uprawnienia do mikrofonu (RECORD_AUDIO): " + se.getMessage();
+                        }
+                        return new SessionOutcome(evaluatedChunks, overallRms, stoppedEarly, shouldInvokeComplete, errorToReport);
+                    }
+
+                    // Jeśli sesja została zatrzymana w trakcie trwania próby inicjalizacji, przerwij natychmiast bez retry
+                    if (isSessionCancelled(mySessionId)) {
+                        if (mySessionId == activeSessionId) {
+                            isRecording.set(false);
+                            shouldInvokeComplete = true;
+                        }
+                        return new SessionOutcome(evaluatedChunks, overallRms, stoppedEarly, shouldInvokeComplete, errorToReport);
+                    }
+
+                    Log.w(TAG, "Próba inicjalizacji AudioRecord #" + attempt + " nie powiodła się. Ponawianie po pauzie...");
+                    if (attempt < MAX_INIT_RETRIES) {
+                        try {
+                            Thread.sleep(120L * attempt);
+                        } catch (InterruptedException ignored) {
+                            Thread.currentThread().interrupt();
+                            break;
+                        }
+                    }
+                }
+
+                if (initResult == null || initResult.record == null) {
+                    if (mySessionId == activeSessionId) {
+                        isRecording.set(false);
+                        if (isSessionCancelled(mySessionId)) {
+                            shouldInvokeComplete = true;
+                        } else {
+                            errorToReport = "Nie udało się uzyskać dostępu do mikrofonu po wielokrotnych próbach (błąd AudioFlinger HAL).";
+                        }
+                    }
+                    return new SessionOutcome(evaluatedChunks, overallRms, stoppedEarly, shouldInvokeComplete, errorToReport);
+                }
+
+                localRecord = initResult.record;
+
+                // Sprawdzenie, czy sesja nie została zatrzymana podczas inicjalizacji
+                if (isSessionCancelled(mySessionId)) {
+                    if (mySessionId == activeSessionId) {
+                        isRecording.set(false);
+                        shouldInvokeComplete = true;
+                    }
+                    return new SessionOutcome(evaluatedChunks, overallRms, stoppedEarly, shouldInvokeComplete, errorToReport);
+                }
+
+                final int finalHardwareSr = initResult.sampleRate;
+                final int bufferSize = initResult.bufferSize;
+                final int actualSource = initResult.audioSource;
+
+                final float sourcePreGain;
+                if (actualSource == MediaRecorder.AudioSource.UNPROCESSED) {
+                    sourcePreGain = DspConstants.UNPROCESSED_HARDWARE_PREGAIN;
+                } else if (sessionRawMode) {
+                    sourcePreGain = DspConstants.RAW_MIC_HARDWARE_PREGAIN;
+                } else {
+                    sourcePreGain = 1.0f;
+                }
+
+                if (sessionRawMode) {
+                    audioFxController.attachAndDisable(localRecord.getAudioSessionId());
+                }
+
+                synchronized (stopLock) {
+                    activeAudioRecord = localRecord;
+                    activeRecordReleased = false;
+                }
+
+                try {
+                    localRecord.startRecording();
+                    if (localRecord.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING) {
+                        throw new IllegalStateException("AudioRecord nie przeszedł w stan RECORDSTATE_RECORDING");
+                    }
+                } catch (SecurityException se) {
+                    Log.e(TAG, "Brak uprawnień RECORD_AUDIO przy starcie: " + se.getMessage(), se);
+                    if (mySessionId == activeSessionId) {
+                        isRecording.set(false);
+                        errorToReport = "Brak uprawnienia do mikrofonu (RECORD_AUDIO): " + se.getMessage();
+                    }
+                    return new SessionOutcome(evaluatedChunks, overallRms, stoppedEarly, shouldInvokeComplete, errorToReport);
+                } catch (Exception e) {
+                    Log.e(TAG, "Błąd startu nagrywania: " + e.getMessage(), e);
+                    if (mySessionId == activeSessionId) {
+                        isRecording.set(false);
+                        errorToReport = "Błąd startu mikrofonu sprzętowego: " + e.getMessage();
+                    }
+                    return new SessionOutcome(evaluatedChunks, overallRms, stoppedEarly, shouldInvokeComplete, errorToReport);
+                }
+
+                int windowSize = DspConstants.CHUNK_SAMPLES; // 66150 próbek (3.0s)
+                int step = windowSize / 2;                   // 33075 próbek (1.5s - 50% overlap)
+                int maxWindows = Math.max(1, (maxSeconds * 2) - 1);
+                int maxCapacity = maxSeconds * targetSr + 16384;
+
+                float[] sampleBuffer = new float[maxCapacity];
+                int sampleCount = 0;
+
+                short[] readBuffer = new short[Math.max(1, bufferSize / 2)];
+                long startTime = System.currentTimeMillis();
+                long maxDurationMs = maxSeconds * 1000L;
+
+                int nextWindowIndex = 0;
+                final ButterworthDecimator decimator = new ButterworthDecimator();
+
+                while (isRecording.get() && !isSessionCancelled(mySessionId)) {
+                    long elapsedMs = System.currentTimeMillis() - startTime;
+                    if (elapsedMs >= maxDurationMs) {
+                        Log.i(TAG, "Osiągnięto limit czasu nagrywania (" + maxSeconds + "s). Zatrzymywanie nasłuchu.");
+                        break;
+                    }
+
+                    int readShorts = localRecord.read(readBuffer, 0, readBuffer.length);
+                    if (readShorts <= 0) {
+                        if (readShorts == AudioRecord.ERROR_INVALID_OPERATION || readShorts == AudioRecord.ERROR_DEAD_OBJECT) {
+                            Log.e(TAG, "Krytyczny błąd odczytu z mikrofonu HAL: " + readShorts);
+                            break;
+                        }
+                        if (!isRecording.get() || isSessionCancelled(mySessionId)) {
+                            break;
+                        }
+                        try {
+                            Thread.sleep(10);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            break;
+                        }
+                        continue;
+                    }
+
+                    if (finalHardwareSr == 22050) {
+                        for (int i = 0; i < readShorts; i++) {
+                            if (sampleCount < maxCapacity) {
+                                sampleBuffer[sampleCount++] = (readBuffer[i] / 32768.0f) * sourcePreGain;
+                            }
+                        }
+                    } else {
+                        sampleCount = decimator.decimateInto(
+                                readBuffer, readShorts, sourcePreGain, sampleBuffer, sampleCount, maxCapacity
+                        );
+                    }
+
+                    // Raportowanie poziomu RMS
+                    if (sampleCount > 0) {
+                        int rmsWindow = Math.min(sampleCount, 2048);
+                        double sumSq = 0.0;
+                        for (int i = sampleCount - rmsWindow; i < sampleCount; i++) {
+                            sumSq += sampleBuffer[i] * sampleBuffer[i];
+                        }
+                        float currentRms = (float) Math.sqrt(sumSq / rmsWindow);
+                        callback.onProgress((int) elapsedMs, (int) maxDurationMs, currentRms);
+                    }
+
+                    // Wnioskowanie wielookienkowe (bez sztucznego boostowania ciszy)
+                    while (sampleCount >= (nextWindowIndex * step + windowSize) && nextWindowIndex < maxWindows) {
+                        int windowOffset = nextWindowIndex * step;
+                        float[] windowSamples = new float[windowSize];
+                        System.arraycopy(sampleBuffer, windowOffset, windowSamples, 0, windowSize);
+
+                        float windowRms = AudioPreprocessor.computeRms(windowSamples);
+                        if (windowRms >= DspConstants.RMS_MIN_BOOSTABLE_THRESHOLD && windowRms < DspConstants.RMS_QUIET_BOOST_THRESHOLD) {
+                            AudioPreprocessor.checkAndBoostAudioInPlace(windowSamples, DspConstants.TARGET_BOOST_RMS);
+                            windowRms = AudioPreprocessor.computeRms(windowSamples);
+                        }
+                        AudioChunk chunk = new AudioChunk(
+                                nextWindowIndex, windowSamples, targetSr, windowRms, System.currentTimeMillis()
+                        );
+                        evaluatedChunks.add(chunk);
+
+                        boolean shouldStop = callback.onWindowReady(nextWindowIndex, chunk);
+                        nextWindowIndex++;
+
+                        if (shouldStop) {
+                            stoppedEarly = true;
+                            if (mySessionId == activeSessionId) {
+                                isRecording.set(false);
+                            }
+                            break;
+                        }
+                    }
+
+                    if (stoppedEarly || nextWindowIndex >= maxWindows) {
+                        break;
+                    }
+                }
+
+                double totalSumSq = 0.0;
+                for (int i = 0; i < sampleCount; i++) {
+                    totalSumSq += sampleBuffer[i] * sampleBuffer[i];
+                }
+                float rawOverallRms = sampleCount > 0 ? (float) Math.sqrt(totalSumSq / sampleCount) : 0.0f;
+                overallRms = rawOverallRms;
+                if (!evaluatedChunks.isEmpty()) {
+                    float sumChunkRms = 0.0f;
+                    for (AudioChunk c : evaluatedChunks) {
+                        sumChunkRms += c.getRms();
+                    }
+                    overallRms = Math.max(rawOverallRms, sumChunkRms / evaluatedChunks.size());
+                }
+
+                if (mySessionId == activeSessionId) {
+                    isRecording.set(false);
+                    shouldInvokeComplete = true;
+                }
+                return new SessionOutcome(evaluatedChunks, overallRms, stoppedEarly, shouldInvokeComplete, errorToReport);
+            } finally {
+                // Wyłączne miejsce zwalniania AudioRecord i AudioFx (eliminuje wyścig / use-after-free C7)
+                releaseSessionResources(localRecord);
+                if (localRecord != null) {
+                    needsHalCooldown = true;
+                }
+                if (lockHeld) {
+                    recorderLock.unlock();
+                }
             }
         }
     }
 
-    private void stopInternal() {
-        isRecording.set(false);
-        audioFxController.release();
-        if (audioRecord != null) {
-            try {
-                if (audioRecord.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) {
-                    audioRecord.stop();
+    private static final class SessionOutcome {
+        final List<AudioChunk> evaluatedChunks;
+        final float overallRms;
+        final boolean stoppedEarly;
+        final boolean shouldInvokeComplete;
+        final String errorToReport;
+
+        SessionOutcome(List<AudioChunk> evaluatedChunks,
+                       float overallRms,
+                       boolean stoppedEarly,
+                       boolean shouldInvokeComplete,
+                       String errorToReport) {
+            this.evaluatedChunks = evaluatedChunks;
+            this.overallRms = overallRms;
+            this.stoppedEarly = stoppedEarly;
+            this.shouldInvokeComplete = shouldInvokeComplete;
+            this.errorToReport = errorToReport;
+        }
+    }
+
+    private void releaseSessionResources(AudioRecord localRecord) {
+        synchronized (stopLock) {
+            if (localRecord != null && activeAudioRecord == localRecord) {
+                activeRecordReleased = true;
+                activeAudioRecord = null;
+            }
+            if (localRecord != null) {
+                try {
+                    if (localRecord.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) {
+                        localRecord.stop();
+                    }
+                } catch (Exception e) {
+                    Log.w(TAG, "Błąd podczas zatrzymywania AudioRecord w finally: " + e.getMessage());
                 }
-                audioRecord.release();
-            } catch (Exception e) {
-                Log.e(TAG, "Błąd podczas zwalniania AudioRecord", e);
-            } finally {
-                audioRecord = null;
             }
         }
+
+        audioFxController.release();
+
+        if (localRecord != null) {
+            try {
+                localRecord.release();
+            } catch (Exception e) {
+                Log.e(TAG, "Błąd podczas zwalniania AudioRecord w finally", e);
+            }
+        }
+    }
+
+    static class InitResult {
+        final AudioRecord record;
+        final int sampleRate;
+        final int bufferSize;
+        final int audioSource;
+
+        InitResult(AudioRecord record, int sampleRate, int bufferSize, int audioSource) {
+            this.record = record;
+            this.sampleRate = sampleRate;
+            this.bufferSize = bufferSize;
+            this.audioSource = audioSource;
+        }
+    }
+
+    private static class SourceSrPair {
+        final int source;
+        final int sampleRate;
+
+        SourceSrPair(int source, int sampleRate) {
+            this.source = source;
+            this.sampleRate = sampleRate;
+        }
+    }
+
+    /**
+     * Próba utworzenia zainicjalizowanego obiektu AudioRecord z kaskadowym fallbackiem źródeł.
+     * SecurityException jest natychmiast propagowany dalej bez ponawiania prób.
+     */
+    @SuppressLint("MissingPermission")
+    private static InitResult tryInitializeAudioRecord(int targetSr, int channelConfig, int audioFormat, boolean rawAudioMode)
+            throws SecurityException {
+        List<SourceSrPair> candidates = new ArrayList<>();
+
+        if (rawAudioMode) {
+            candidates.add(new SourceSrPair(MediaRecorder.AudioSource.VOICE_RECOGNITION, targetSr));
+            candidates.add(new SourceSrPair(MediaRecorder.AudioSource.VOICE_RECOGNITION, DspConstants.FALLBACK_SAMPLE_RATE));
+            candidates.add(new SourceSrPair(MediaRecorder.AudioSource.UNPROCESSED, targetSr));
+            candidates.add(new SourceSrPair(MediaRecorder.AudioSource.UNPROCESSED, DspConstants.FALLBACK_SAMPLE_RATE));
+            candidates.add(new SourceSrPair(MediaRecorder.AudioSource.MIC, targetSr));
+            candidates.add(new SourceSrPair(MediaRecorder.AudioSource.MIC, DspConstants.FALLBACK_SAMPLE_RATE));
+        } else {
+            candidates.add(new SourceSrPair(MediaRecorder.AudioSource.MIC, targetSr));
+            candidates.add(new SourceSrPair(MediaRecorder.AudioSource.VOICE_RECOGNITION, targetSr));
+            candidates.add(new SourceSrPair(MediaRecorder.AudioSource.MIC, DspConstants.FALLBACK_SAMPLE_RATE));
+            candidates.add(new SourceSrPair(MediaRecorder.AudioSource.VOICE_RECOGNITION, DspConstants.FALLBACK_SAMPLE_RATE));
+            candidates.add(new SourceSrPair(MediaRecorder.AudioSource.UNPROCESSED, targetSr));
+            candidates.add(new SourceSrPair(MediaRecorder.AudioSource.UNPROCESSED, DspConstants.FALLBACK_SAMPLE_RATE));
+        }
+
+        for (SourceSrPair pair : candidates) {
+            int minBuf = AudioRecord.getMinBufferSize(pair.sampleRate, channelConfig, audioFormat);
+            if (minBuf <= 0) {
+                continue;
+            }
+            int bufferSize = Math.max(minBuf * 2, 4096);
+
+            try {
+                AudioRecord record = new AudioRecord(pair.source, pair.sampleRate, channelConfig, audioFormat, bufferSize);
+                if (record.getState() == AudioRecord.STATE_INITIALIZED) {
+                    Log.i(TAG, "AudioRecord pomyślnie zainicjalizowany ze źródłem: " +
+                            getSourceName(pair.source) + " (" + pair.sampleRate + " Hz, rawMode=" + rawAudioMode + ")");
+                    return new InitResult(record, pair.sampleRate, bufferSize, pair.source);
+                }
+                record.release();
+            } catch (SecurityException se) {
+                throw se;
+            } catch (Exception e) {
+                Log.w(TAG, "Inicjalizacja źródła " + getSourceName(pair.source) +
+                        " (" + pair.sampleRate + " Hz) nie powiodła się: " + e.getMessage());
+            }
+        }
+
+        return null;
     }
 
     private static String getSourceName(int source) {

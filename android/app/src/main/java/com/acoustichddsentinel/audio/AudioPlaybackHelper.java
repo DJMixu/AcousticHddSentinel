@@ -12,9 +12,9 @@ import java.io.IOException;
 /**
  * Bezpieczny pomocnik odtwarzania nagrań audio diagnostyki HDD (android.media.MediaPlayer).
  * Zapewnia:
- * 1. Prawidłowy cykl życia odtwarzacza (start, stop, pauza, zwolnienie zasobów w onDestroy/onPause).
- * 2. Unikanie wycieków AudioFlinger / pamięci natywnej Androida.
- * 3. Obsługę asynchronicznego zakończenia i błędów odtwarzacza.
+ * 1. Prawidłowy cykl życia odtwarzacza (start, stop, zwolnienie zasobów w onDestroy/onPause).
+ * 2. Odporność na wyścig podczas asynchronicznego prepareAsync() dzięki fladze isPreparing i tokenowi sesji.
+ * 3. Unikanie wycieków AudioFlinger / pamięci natywnej Androida.
  * 4. Płynne przełączanie między próbkami w liście historii.
  */
 public class AudioPlaybackHelper {
@@ -31,14 +31,16 @@ public class AudioPlaybackHelper {
     private MediaPlayer mediaPlayer;
     private String currentPlayingPath = null;
     private PlaybackEventListener currentListener = null;
+    private boolean isPreparing = false;
+    private long sessionToken = 0L;
 
     public AudioPlaybackHelper() {
     }
 
     /**
      * Odtwarza plik WAV/audio wskazany przez filePath.
-     * Jeśli inny plik był odtwarzany, zostaje on najpierw zatrzymany.
-     * Jeśli ten sam plik jest w trakcie odtwarzania, zostaje zatrzymany (toggle).
+     * Jeśli inny plik był odtwarzany lub przygotowywany, zostaje on najpierw zatrzymany.
+     * Jeśli ten sam plik jest w trakcie odtwarzania lub przygotowywania (prepareAsync), zostaje zatrzymany (toggle).
      */
     public synchronized void togglePlayback(String filePath, PlaybackEventListener listener) {
         if (filePath == null || filePath.trim().isEmpty()) {
@@ -56,62 +58,89 @@ public class AudioPlaybackHelper {
             return;
         }
 
-        if (isPlaying() && filePath.equals(currentPlayingPath)) {
-            // Ten sam plik - zatrzymujemy
+        if ((isPlaying() || isPreparing) && filePath.equals(currentPlayingPath)) {
+            // Ten sam plik (odtwarzany lub w trakcie prepareAsync) - zatrzymujemy
             stop();
             return;
         }
 
-        // Zatrzymujemy ewentualne poprzednie odtwarzanie
+        // Zatrzymujemy ewentualne poprzednie odtwarzanie (podbija sessionToken)
         stop();
 
+        final long myToken = ++sessionToken;
         this.currentPlayingPath = filePath;
         this.currentListener = listener;
+        this.isPreparing = true;
 
         try {
-            mediaPlayer = new MediaPlayer();
-            mediaPlayer.setAudioAttributes(
-                new AudioAttributes.Builder()
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .build()
-            );
+            final MediaPlayer mpInstance = new MediaPlayer();
+            this.mediaPlayer = mpInstance;
+            AudioAttributes.Builder attrBuilder = new AudioAttributes.Builder();
+            attrBuilder.setContentType(AudioAttributes.CONTENT_TYPE_SPEECH);
+            attrBuilder.setUsage(AudioAttributes.USAGE_MEDIA);
+            AudioAttributes audioAttributes = attrBuilder.build();
+            if (audioAttributes != null) {
+                mpInstance.setAudioAttributes(audioAttributes);
+            }
 
-            mediaPlayer.setDataSource(file.getAbsolutePath());
+            mpInstance.setDataSource(file.getAbsolutePath());
 
-            mediaPlayer.setOnPreparedListener(mp -> {
-                try {
-                    mp.start();
-                    if (currentListener != null) {
-                        currentListener.onPlaybackStarted(currentPlayingPath);
-                    }
-                } catch (IllegalStateException e) {
-                    Log.e(TAG, "Błąd startu odtwarzacza: " + e.getMessage(), e);
-                    handleError("Nie można uruchomić odtwarzania.");
-                }
-            });
+            mpInstance.setOnPreparedListener(mp -> handlePrepared(mp, myToken));
+            mpInstance.setOnCompletionListener(mp -> handleCompletion(mp, myToken));
+            mpInstance.setOnErrorListener((mp, what, extra) -> handlePlayerError(mp, myToken, what, extra));
 
-            mediaPlayer.setOnCompletionListener(mp -> {
-                String finishedPath = currentPlayingPath;
-                PlaybackEventListener cb = currentListener;
-                cleanupPlayer();
-                if (cb != null) {
-                    cb.onPlaybackCompleted(finishedPath);
-                }
-            });
-
-            mediaPlayer.setOnErrorListener((mp, what, extra) -> {
-                Log.e(TAG, "MediaPlayer błąd: what=" + what + ", extra=" + extra);
-                handleError("Błąd dekodera audio (" + what + ", " + extra + ")");
-                return true;
-            });
-
-            mediaPlayer.prepareAsync();
+            mpInstance.prepareAsync();
 
         } catch (IOException | IllegalStateException e) {
             Log.e(TAG, "Błąd konfiguracji MediaPlayer dla: " + filePath, e);
             handleError("Błąd wejścia/wyjścia podczas wczytywania audio: " + e.getMessage());
         }
+    }
+
+    synchronized void handlePrepared(MediaPlayer mp, long token) {
+        if (token != sessionToken || mediaPlayer != mp) {
+            // Spóźniony callback z unieważnionej sesji - nie dotykaj nowego odtwarzacza
+            if (mp != null && mp != mediaPlayer) {
+                try {
+                    mp.release();
+                } catch (Exception ignored) {
+                }
+            }
+            return;
+        }
+        isPreparing = false;
+        String startedPath = currentPlayingPath;
+        PlaybackEventListener cb = currentListener;
+        try {
+            mp.start();
+            if (cb != null) {
+                cb.onPlaybackStarted(startedPath);
+            }
+        } catch (IllegalStateException e) {
+            Log.e(TAG, "Błąd startu odtwarzacza: " + e.getMessage(), e);
+            handleError("Nie można uruchomić odtwarzania.");
+        }
+    }
+
+    synchronized void handleCompletion(MediaPlayer mp, long token) {
+        if (token != sessionToken || mediaPlayer != mp) {
+            return;
+        }
+        String finishedPath = currentPlayingPath;
+        PlaybackEventListener cb = currentListener;
+        cleanupPlayer();
+        if (cb != null) {
+            cb.onPlaybackCompleted(finishedPath);
+        }
+    }
+
+    synchronized boolean handlePlayerError(MediaPlayer mp, long token, int what, int extra) {
+        if (token != sessionToken || mediaPlayer != mp) {
+            return true;
+        }
+        Log.e(TAG, "MediaPlayer błąd: what=" + what + ", extra=" + extra);
+        handleError("Błąd dekodera audio (" + what + ", " + extra + ")");
+        return true;
     }
 
     private synchronized void handleError(String errorMessage) {
@@ -124,10 +153,10 @@ public class AudioPlaybackHelper {
     }
 
     /**
-     * Zatrzymuje bieżące odtwarzanie i powiadamia listener.
+     * Zatrzymuje bieżące odtwarzanie lub przygotowywanie (prepareAsync) i powiadamia listener.
      */
     public synchronized void stop() {
-        if (mediaPlayer != null) {
+        if (mediaPlayer != null || isPreparing) {
             String stoppedPath = currentPlayingPath;
             PlaybackEventListener cb = currentListener;
             cleanupPlayer();
@@ -135,6 +164,20 @@ public class AudioPlaybackHelper {
                 cb.onPlaybackStopped(stoppedPath);
             }
         }
+    }
+
+    /**
+     * Zwraca true jeśli odtwarzacz jest w trakcie asynchronicznego przygotowywania (prepareAsync).
+     */
+    public synchronized boolean isPreparing() {
+        return isPreparing;
+    }
+
+    /**
+     * Zwraca bieżący token sesji odtwarzacza (użyteczny w diagnostyce i testach).
+     */
+    synchronized long getSessionToken() {
+        return sessionToken;
     }
 
     /**
@@ -152,10 +195,10 @@ public class AudioPlaybackHelper {
     }
 
     /**
-     * Sprawdza czy dany plik jest aktualnie odtwarzany.
+     * Sprawdza czy dany plik jest aktualnie odtwarzany lub przygotowywany do odtwarzania.
      */
     public synchronized boolean isPlaying(String filePath) {
-        return isPlaying() && filePath != null && filePath.equals(currentPlayingPath);
+        return (isPlaying() || isPreparing) && filePath != null && filePath.equals(currentPlayingPath);
     }
 
     @Nullable
@@ -164,6 +207,8 @@ public class AudioPlaybackHelper {
     }
 
     private synchronized void cleanupPlayer() {
+        sessionToken++;
+        isPreparing = false;
         if (mediaPlayer != null) {
             try {
                 if (mediaPlayer.isPlaying()) {

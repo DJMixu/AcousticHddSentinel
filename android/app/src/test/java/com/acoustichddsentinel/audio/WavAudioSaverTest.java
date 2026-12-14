@@ -1,5 +1,8 @@
 package com.acoustichddsentinel.audio;
 
+import android.content.Context;
+import android.content.ContextWrapper;
+
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
@@ -13,6 +16,8 @@ import java.nio.charset.StandardCharsets;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotEquals;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
@@ -174,5 +179,30 @@ public class WavAudioSaverTest {
 
         assertNull("saveSamplesToWav z pustą tablicą próbek musi zwrócić null",
                 WavAudioSaver.saveSamplesToWav(null, new float[0], 22050, "normal"));
+    }
+
+    @Test
+    public void testGetRecordingsDirectoryUsesInternalFilesDir() throws IOException {
+        File privateDir = tempFolder.newFolder("internal_files");
+        File externalDir = tempFolder.newFolder("external_files");
+
+        Context fakeContext = new ContextWrapper(null) {
+            @Override
+            public File getFilesDir() {
+                return privateDir;
+            }
+
+            @Override
+            public File getExternalFilesDir(String type) {
+                return externalDir;
+            }
+        };
+
+        File recordingsDir = WavAudioSaver.getRecordingsDirectory(fakeContext);
+        assertNotNull("Katalog nagrań nie może być null", recordingsDir);
+        assertEquals("Nagrania WAV muszą trafiać wyłącznie do prywatnego getFilesDir()/recordings (H9)",
+                new File(privateDir, WavAudioSaver.RECORDINGS_SUBDIR), recordingsDir);
+        assertNotEquals("Nagrania WAV nie mogą trafiać do getExternalFilesDir()",
+                new File(externalDir, WavAudioSaver.RECORDINGS_SUBDIR), recordingsDir);
     }
 }

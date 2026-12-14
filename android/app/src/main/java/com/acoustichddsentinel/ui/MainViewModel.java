@@ -2,6 +2,7 @@ package com.acoustichddsentinel.ui;
 
 import android.app.Application;
 import android.graphics.Bitmap;
+import android.os.Looper;
 import android.util.Log;
 
 import androidx.annotation.NonNull;
@@ -19,9 +20,7 @@ import com.acoustichddsentinel.dsp.DspConstants;
 import com.acoustichddsentinel.dsp.DspPhysicalGuard;
 import com.acoustichddsentinel.dsp.RpmHarmonicsAnalyzer;
 import com.acoustichddsentinel.dsp.SpectrogramImageSaver;
-import com.acoustichddsentinel.ml.AcousticClassifier;
 import com.acoustichddsentinel.ml.ClassificationResult;
-import com.acoustichddsentinel.ml.DiskFailureDetector;
 import com.acoustichddsentinel.ml.ModelStrategyManager;
 import com.acoustichddsentinel.ml.ModelType;
 
@@ -31,6 +30,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Główny ViewModel aplikacji w architekturze MVVM.
@@ -39,6 +41,8 @@ import java.util.concurrent.Executors;
 public class MainViewModel extends AndroidViewModel {
 
     private static final String TAG = "MainViewModel";
+    static final String SHORT_SCAN_ANNOTATION =
+            " (Pomiar skrócony: ocena na podstawie 1 okna 3.0s — dla pełnej pewności zalecany pełny skan).";
 
     private final MutableLiveData<DiagnosticUiState> uiState = new MutableLiveData<>(DiagnosticUiState.idle());
     private final MutableLiveData<List<DiagnosticModel>> historyList = new MutableLiveData<>(new ArrayList<>());
@@ -54,6 +58,10 @@ public class MainViewModel extends AndroidViewModel {
     private final MutableLiveData<ModelType> selectedModelType;
     private final MutableLiveData<Boolean> rawAudioMode;
 
+    private final AtomicBoolean isCleared = new AtomicBoolean(false);
+    private final AtomicLong activeSessionId = new AtomicLong(0);
+    private final Object modelLock = new Object();
+
     public MainViewModel(@NonNull Application application) {
         super(application);
         this.audioRecorder = new AudioRecorder();
@@ -65,22 +73,48 @@ public class MainViewModel extends AndroidViewModel {
         this.rpmHarmonicsAnalyzer = new RpmHarmonicsAnalyzer();
         this.dspPhysicalGuard = new DspPhysicalGuard();
         this.repository = new DiagnosticRepository(application);
-        this.backgroundExecutor = Executors.newFixedThreadPool(2);
+        this.backgroundExecutor = Executors.newSingleThreadExecutor();
         this.modelStrategyManager = new ModelStrategyManager(application);
         this.selectedModelType = new MutableLiveData<>(modelStrategyManager.getActiveModelType());
 
         // Asynchroniczne załadowanie aktywnego modelu ONNX
-        backgroundExecutor.execute(() -> {
-            try {
-                modelStrategyManager.loadActiveModel();
-                Log.i(TAG, "Aktywny model (" + modelStrategyManager.getActiveModelType() + ") zainicjalizowany pomyślnie.");
-            } catch (Exception e) {
-                Log.e(TAG, "Błąd inicjalizacji modelu ONNX", e);
-                uiState.postValue(DiagnosticUiState.error("Błąd ładowania modelu ONNX: " + e.getMessage()));
+        submitBackgroundTask(() -> {
+            synchronized (modelLock) {
+                if (isCleared.get()) {
+                    return;
+                }
+                try {
+                    modelStrategyManager.loadActiveModel();
+                    Log.i(TAG, "Aktywny model (" + modelStrategyManager.getActiveModelType() + ") zainicjalizowany pomyślnie.");
+                } catch (Exception e) {
+                    Log.e(TAG, "Błąd inicjalizacji modelu ONNX", e);
+                    if (!isCleared.get()) {
+                        uiState.postValue(DiagnosticUiState.error("Błąd ładowania modelu ONNX: " + e.getMessage()));
+                    }
+                }
             }
         });
 
         loadHistory();
+    }
+
+    private void submitBackgroundTask(Runnable task) {
+        if (isCleared.get() || backgroundExecutor.isShutdown()) {
+            return;
+        }
+        try {
+            backgroundExecutor.execute(task);
+        } catch (RejectedExecutionException ignored) {
+            // ViewModel został już wyczyszczony
+        }
+    }
+
+    private void updateUiState(DiagnosticUiState newState) {
+        if (Looper.myLooper() != null && Looper.myLooper() == Looper.getMainLooper()) {
+            uiState.setValue(newState);
+        } else {
+            uiState.postValue(newState);
+        }
     }
 
     public LiveData<ModelType> getSelectedModelType() {
@@ -88,22 +122,40 @@ public class MainViewModel extends AndroidViewModel {
     }
 
     public ModelType getActiveModelType() {
-        return modelStrategyManager.getActiveModelType();
+        synchronized (modelLock) {
+            return modelStrategyManager.getActiveModelType();
+        }
     }
 
     public void setModelType(ModelType modelType) {
-        if (modelType == null || modelType == modelStrategyManager.getActiveModelType()) {
+        if (modelType == null || isCleared.get()) {
             return;
         }
-        backgroundExecutor.execute(() -> {
-            modelStrategyManager.setModelType(modelType);
-            selectedModelType.postValue(modelType);
-            try {
-                modelStrategyManager.loadActiveModel();
-                Log.i(TAG, "Załadowano nowy model po przełączeniu: " + modelType);
-            } catch (Exception e) {
-                Log.e(TAG, "Błąd ładowania modelu po przełączeniu: " + modelType, e);
-                uiState.postValue(DiagnosticUiState.error("Błąd ładowania wybranego modelu: " + e.getMessage()));
+        submitBackgroundTask(() -> {
+            synchronized (modelLock) {
+                if (isCleared.get()) {
+                    return;
+                }
+                ModelType previousType = modelStrategyManager.getActiveModelType();
+                if (modelType == previousType) {
+                    return;
+                }
+                try {
+                    modelStrategyManager.setModelType(modelType);
+                    modelStrategyManager.loadActiveModel();
+                    selectedModelType.postValue(modelType);
+                    Log.i(TAG, "Załadowano nowy model po przełączeniu: " + modelType);
+                } catch (Exception e) {
+                    Log.e(TAG, "Błąd ładowania modelu po przełączeniu: " + modelType, e);
+                    try {
+                        modelStrategyManager.setModelType(previousType);
+                    } catch (Exception ignored) {
+                    }
+                    if (!isCleared.get()) {
+                        selectedModelType.postValue(previousType);
+                        uiState.postValue(DiagnosticUiState.error("Błąd ładowania wybranego modelu: " + e.getMessage()));
+                    }
+                }
             }
         });
     }
@@ -140,7 +192,7 @@ public class MainViewModel extends AndroidViewModel {
      * - Strumieniowa rejestracja audio mikrofonem sprzętowym
      * - Wnioskowanie w locie co 1.5 sekundy (od t = 3.0s)
      * - Paradygmat binarny: P(fault) = P(beeping) + P(clicking) + P(scratching) >= 0.70
-     * - Werdykt USZKODZONY wyłącznie po >= 2 oknach z P(fault) >= 0.70 i przejściu fizycznego weta DSP
+     * - Werdykt USZKODZONY po >= 2 oknach z P(fault) >= 0.70 (lub z 1 okna przy ręcznym skróceniu 3.0-4.4s)
      * - Do 5 okien weryfikacyjnych (max ~9.0s) z głosowaniem konsensusowym
      *
      * @param hddName nazwa lub model badanego dysku HDD
@@ -156,16 +208,26 @@ public class MainViewModel extends AndroidViewModel {
      * @param maxSeconds maksymalny czas nasłuchu (np. 9 sekund dla 5 okien)
      */
     public void startDiagnosis(String hddName, int maxSeconds) {
-        final String effectiveHddName = (hddName == null || hddName.trim().isEmpty())
-            ? "HDD Generic"
-            : hddName.trim();
-
-        if (modelStrategyManager == null) {
-            uiState.setValue(DiagnosticUiState.error("Silnik AI (ONNX) nie jest jeszcze gotowy."));
+        if (isCleared.get() || audioRecorder.isRecording()) {
+            return;
+        }
+        DiagnosticUiState currentState = uiState.getValue();
+        if (currentState != null && (currentState.getStatus() == DiagnosticUiState.Status.RECORDING
+                || currentState.getStatus() == DiagnosticUiState.Status.PROCESSING)) {
             return;
         }
 
-        uiState.setValue(DiagnosticUiState.recording(0, maxSeconds * 1000, 0.0f, "Słucham dźwięków dysku... Zbliż telefon do HDD"));
+        final String effectiveHddName = (hddName == null || hddName.trim().isEmpty())
+                ? "HDD Generic"
+                : hddName.trim();
+
+        if (modelStrategyManager == null) {
+            updateUiState(DiagnosticUiState.error("Silnik AI (ONNX) nie jest jeszcze gotowy."));
+            return;
+        }
+
+        final long sessionId = activeSessionId.incrementAndGet();
+        updateUiState(DiagnosticUiState.recording(0, maxSeconds * 1000, 0.0f, "Słucham dźwięków dysku... Zbliż telefon do HDD"));
 
         List<ClassificationResult> windowResults = new ArrayList<>();
         List<AudioChunk> windowChunks = new ArrayList<>();
@@ -179,6 +241,9 @@ public class MainViewModel extends AndroidViewModel {
         audioRecorder.startAdaptiveListening(maxSeconds, new AudioRecorder.AdaptiveStreamCallback() {
             @Override
             public void onProgress(int elapsedMs, int maxMs, float currentRms) {
+                if (isCleared.get() || activeSessionId.get() != sessionId) {
+                    return;
+                }
                 if (elapsedMs < 3000) {
                     activeStatusMessage[0] = "Rejestracja wycinka bazowego (min. 3.0s)...";
                 }
@@ -187,6 +252,9 @@ public class MainViewModel extends AndroidViewModel {
 
             @Override
             public boolean onWindowReady(int windowIndex, AudioChunk chunk) {
+                if (isCleared.get() || activeSessionId.get() != sessionId) {
+                    return true;
+                }
                 try {
                     float[] samples = chunk.getSamples();
                     RpmHarmonicsAnalyzer.RpmResult rpmRes = rpmHarmonicsAnalyzer.analyzeChunk(samples);
@@ -194,21 +262,27 @@ public class MainViewModel extends AndroidViewModel {
                         detectedRpmContainer[0] = rpmRes.nominalRpm + " RPM";
                     }
 
-                    float[][] logMelRaw = audioPreprocessor.extractLogMelForVisualization(samples);
+                    // M1: usunięto zbędne extractLogMelForVisualization(samples) - parametr zNormLogMel jest nieużywany
                     float[] flatTensor = audioPreprocessor.processAudioChunkToFlatTensor(samples);
-                    ClassificationResult res = modelStrategyManager.classifyChunk(flatTensor);
+                    ClassificationResult res;
+                    synchronized (modelLock) {
+                        if (isCleared.get() || activeSessionId.get() != sessionId) {
+                            return true;
+                        }
+                        res = modelStrategyManager.classifyChunk(flatTensor);
+                    }
 
                     // Pobranie surowych prawdopodobieństw z modelu ONNX
                     float[] rawProbs = new float[]{
-                        res.getProbabilities().getOrDefault("beeping", 0f),
-                        res.getProbabilities().getOrDefault("clicking", 0f),
-                        res.getProbabilities().getOrDefault("normal", 0f),
-                        res.getProbabilities().getOrDefault("scratching", 0f)
+                            res.getProbabilities().getOrDefault("beeping", 0f),
+                            res.getProbabilities().getOrDefault("clicking", 0f),
+                            res.getProbabilities().getOrDefault("normal", 0f),
+                            res.getProbabilities().getOrDefault("scratching", 0f)
                     };
 
                     // Zastosowanie fizycznego strażnika DSP (twarde weta dla szumów wentylatorów, clippingu itp.)
                     DspPhysicalGuard.SanitizationResult guardResult = dspPhysicalGuard.sanitizeProbabilities(
-                        rawProbs, samples, logMelRaw, rpmRes
+                            rawProbs, samples, null, rpmRes
                     );
                     float[] sanProbs = guardResult.sanitizedProbs;
                     Map<String, Float> sanProbsMap = new HashMap<>();
@@ -239,8 +313,8 @@ public class MainViewModel extends AndroidViewModel {
                     }
 
                     ClassificationResult sanitizedRes = new ClassificationResult(
-                        dominantClass, confidence, sanProbsMap, isFaultWindow,
-                        res.getInferenceTimeMs(), detectedRpmContainer[0], null
+                            dominantClass, confidence, sanProbsMap, isFaultWindow,
+                            res.getInferenceTimeMs(), detectedRpmContainer[0], null
                     );
 
                     windowResults.add(sanitizedRes);
@@ -258,11 +332,7 @@ public class MainViewModel extends AndroidViewModel {
                         }
                     }
 
-                    // ===============================================================
-                    // LOGIKA EARLY STOPPING (Adaptacyjny nasłuch strumieniowy z twardym wymogiem min. 2 okien dla awarii):
-                    // ===============================================================
-
-                    // 1. Zatrzymanie przy awarii WYŁĄCZNIE po potwierdzeniu w co najmniej 2 oknach!
+                    // 1. Zatrzymanie przy awarii po potwierdzeniu w co najmniej 2 oknach
                     if (faultWindowCountContainer[0] >= 2) {
                         Log.i(TAG, "Early Stopping: Potwierdzono awarię w co najmniej 2 oknach (okno " + windowIndex + ", faultProb=" + (faultProbability * 100) + "%)");
                         return true;
@@ -284,14 +354,13 @@ public class MainViewModel extends AndroidViewModel {
                         }
                     }
 
-                    // Jeśli wynik wciąż niejednoznaczny (np. szum tła) i są kolejne okna:
-                    if (windowIndex < 4) {
+                    if (windowIndex < 4 && !isCleared.get() && activeSessionId.get() == sessionId) {
                         int nextWindow = windowIndex + 2;
                         activeStatusMessage[0] = "Słucham dalej dla potwierdzenia... (okno " + nextWindow + "/5)";
                         int elapsedMs = (windowIndex + 1) * 1500 + 1500;
                         uiState.postValue(DiagnosticUiState.recording(
-                            elapsedMs, maxSeconds * 1000, chunk.getRms(),
-                            activeStatusMessage[0]
+                                elapsedMs, maxSeconds * 1000, chunk.getRms(),
+                                activeStatusMessage[0]
                         ));
                     }
 
@@ -304,6 +373,9 @@ public class MainViewModel extends AndroidViewModel {
 
             @Override
             public void onStreamComplete(List<AudioChunk> evaluatedChunks, float overallRms, boolean stoppedEarly) {
+                if (isCleared.get() || activeSessionId.get() != sessionId) {
+                    return;
+                }
                 if (evaluatedChunks == null || evaluatedChunks.isEmpty()) {
                     uiState.postValue(DiagnosticUiState.error("Nie zarejestrowano wystarczającej ilości danych audio."));
                     return;
@@ -312,39 +384,48 @@ public class MainViewModel extends AndroidViewModel {
                 // Odrzucenie bezwzględnej ciszy cyfrowej / braku kontaktu z mikrofonem
                 if (overallRms < DspConstants.RMS_MIN_BOOSTABLE_THRESHOLD) {
                     uiState.postValue(DiagnosticUiState.error(
-                        String.format(java.util.Locale.US,
-                            "Brak sygnału mikrofonu (RMS: %.5f < %.4f). Upewnij się, że mikrofon nie jest zasłonięty i przyłóż telefon do obudowy HDD.",
-                            overallRms, DspConstants.RMS_MIN_BOOSTABLE_THRESHOLD)
+                            String.format(java.util.Locale.US,
+                                    "Brak sygnału mikrofonu (RMS: %.5f < %.4f). Upewnij się, że mikrofon nie jest zasłonięty i przyłóż telefon do obudowy HDD.",
+                                    overallRms, DspConstants.RMS_MIN_BOOSTABLE_THRESHOLD)
                     ));
                     return;
                 }
 
                 String procMsg = stoppedEarly
-                    ? "Potwierdzono stan dysku (Early Stopping) • Finalizowanie raportu..."
-                    : "Zakończono pełny nasłuch 9.0s • Generowanie raportu...";
+                        ? "Potwierdzono stan dysku (Early Stopping) • Finalizowanie raportu..."
+                        : (windowResults.size() == 1
+                        ? "Zakończono pomiar skrócony (1 okno 3.0s) • Finalizowanie raportu..."
+                        : "Zakończono pełny nasłuch 9.0s • Generowanie raportu...");
                 uiState.postValue(DiagnosticUiState.processing(procMsg));
-                finalizeDiagnostic(effectiveHddName, windowResults, windowChunks, repChunkContainer[0],
-                    hasAnomalyContainer[0], bestAnomalyContainer[0], detectedRpmContainer[0]);
+                finalizeDiagnostic(sessionId, effectiveHddName, windowResults, windowChunks, repChunkContainer[0],
+                        hasAnomalyContainer[0], bestAnomalyContainer[0], detectedRpmContainer[0]);
             }
 
             @Override
             public void onError(String message) {
+                if (isCleared.get() || activeSessionId.get() != sessionId) {
+                    return;
+                }
                 uiState.postValue(DiagnosticUiState.error(message));
             }
         });
     }
 
     /**
-     * Finalizuje badanie: agreguje prawdopodobieństwa, zapisuje spektrogram oraz wynik do bazy SQLite.
+     * Finalizuje badanie: agreguje prawdopodobieństwa, zapisuje prywatny spektrogram oraz wynik do bazy SQLite.
      */
-    private void finalizeDiagnostic(String hddName,
+    private void finalizeDiagnostic(long sessionId,
+                                    String hddName,
                                     List<ClassificationResult> windowResults,
                                     List<AudioChunk> windowChunks,
                                     AudioChunk representativeChunk,
                                     boolean hasMechanicalAnomaly,
                                     ClassificationResult bestAnomalyResult,
                                     String detectedRpmOverall) {
-        backgroundExecutor.execute(() -> {
+        submitBackgroundTask(() -> {
+            if (isCleared.get() || activeSessionId.get() != sessionId) {
+                return;
+            }
             try {
                 if (windowResults.isEmpty() || representativeChunk == null) {
                     uiState.postValue(DiagnosticUiState.error("Brak danych analitycznych do wystawienia diagnozy."));
@@ -352,65 +433,21 @@ public class MainViewModel extends AndroidViewModel {
                 }
 
                 int numWindows = windowResults.size();
-                Map<String, Float> avgProbs = new HashMap<>();
-                long totalInfTime = 0;
-                int faultWindowsCount = 0;
+                FinalVerdict verdict = computeFinalVerdict(windowResults, bestAnomalyResult, detectedRpmOverall);
 
-                for (ClassificationResult wr : windowResults) {
-                    totalInfTime += wr.getInferenceTimeMs();
-                    float faultP = wr.getProbabilities().getOrDefault("beeping", 0f)
-                            + wr.getProbabilities().getOrDefault("clicking", 0f)
-                            + wr.getProbabilities().getOrDefault("scratching", 0f);
-                    if (faultP >= 0.70f) {
-                        faultWindowsCount++;
-                    }
-                    for (Map.Entry<String, Float> e : wr.getProbabilities().entrySet()) {
-                        avgProbs.put(e.getKey(), avgProbs.getOrDefault(e.getKey(), 0.0f) + e.getValue() / numWindows);
-                    }
+                if (isCleared.get() || activeSessionId.get() != sessionId) {
+                    return;
                 }
 
-                // Twardy wymóg: Werdykt "USZKODZONY" WYŁĄCZNIE po potwierdzeniu w co najmniej 2 oknach
-                boolean isFinalFault = (faultWindowsCount >= 2 && bestAnomalyResult != null);
-
-                String finalDominantClass;
-                float finalConfidence;
-                String customRecommendation;
-
-                if (isFinalFault) {
-                    finalDominantClass = bestAnomalyResult.getDominantClass();
-                    float avgFaultProb = avgProbs.getOrDefault("beeping", 0f)
-                            + avgProbs.getOrDefault("clicking", 0f)
-                            + avgProbs.getOrDefault("scratching", 0f);
-                    finalConfidence = Math.max(bestAnomalyResult.getConfidence(), avgFaultProb);
-                    customRecommendation = "Wykryto wyraźne uszkodzenie mechaniczne dysku twardego (pewność: "
-                            + (int) (finalConfidence * 100) + "%). Zalecana natychmiastowa kopia zapasowa.";
-                } else {
-                    if (detectedRpmOverall != null) {
-                        // Stan 2: SPRAWNY (potwierdzona rotacja RPM wrzeciona)
-                        finalDominantClass = "normal";
-                        finalConfidence = avgProbs.getOrDefault("normal", 0.90f);
-                        customRecommendation = "Dysk sprawny (wykryto stabilną rotację " + detectedRpmOverall
-                                + ", brak sygnatur uszkodzeń mechanicznych).";
-                    } else {
-                        // Stan 3: NIE WIADOMO / BRAK WYKRYTEJ AWARII (szum otoczenia, wentylatory, oczyszczacz)
-                        finalDominantClass = "ambient";
-                        finalConfidence = avgProbs.getOrDefault("normal", 0.85f);
-                        customRecommendation = "Nie wiadomo — brak wyraźnych oznak awarii HDD (zarejestrowano szum tła, wentylatory lub inne urządzenie).";
-                    }
-                }
-
-                // Generowanie spektrogramu Mel dla reprezentatywnego okna
+                // Generowanie spektrogramu Mel dla reprezentatywnego okna (zapis WYŁĄCZNIE prywatny - H10)
                 float[][] logMel = audioPreprocessor.extractLogMelForVisualization(representativeChunk.getSamples());
                 Bitmap specBitmap = SpectrogramImageSaver.createSpectrogramBitmap(logMel);
-                String specPath = SpectrogramImageSaver.saveSpectrogramPng(getApplication(), specBitmap, "spec_" + finalDominantClass);
+                String specPath = SpectrogramImageSaver.saveSpectrogramPng(getApplication(), specBitmap, "spec_" + verdict.finalDominantClass);
 
-                // Zapisanie spektrogramu również bezpośrednio do publicznej Galerii (Pictures/AcousticHddSentinel)
-                SpectrogramImageSaver.saveSpectrogramToGallery(getApplication(), specBitmap, "spec_" + hddName + "_" + finalDominantClass);
+                // Zapis reprezentatywnego wycinka audio do pliku WAV (prywatny katalog recordings - H9)
+                String audioPath = WavAudioSaver.saveAudioChunkToWav(getApplication(), representativeChunk, verdict.finalDominantClass);
 
-                // Zapis reprezentatywnego wycinka audio do pliku WAV
-                String audioPath = WavAudioSaver.saveAudioChunkToWav(getApplication(), representativeChunk, finalDominantClass);
-
-                // Obliczenie metryk telemetrycznych i prawdopodobieństw
+                Map<String, Float> avgProbs = verdict.avgProbs;
                 float probBeeping = avgProbs.getOrDefault("beeping", 0.0f);
                 float probClicking = avgProbs.getOrDefault("clicking", 0.0f);
                 float probNormal = avgProbs.getOrDefault("normal", 0.0f);
@@ -441,32 +478,36 @@ public class MainViewModel extends AndroidViewModel {
                         : representativeChunk.getDurationSeconds();
 
                 ClassificationResult overallResult = new ClassificationResult(
-                    finalDominantClass,
-                    finalConfidence,
-                    avgProbs,
-                    isFinalFault,
-                    totalInfTime / numWindows,
-                    detectedRpmOverall,
-                    customRecommendation
+                        verdict.finalDominantClass,
+                        verdict.finalConfidence,
+                        avgProbs,
+                        verdict.isFinalFault,
+                        verdict.avgInferenceTimeMs,
+                        detectedRpmOverall,
+                        verdict.customRecommendation
                 );
 
                 DiagnosticModel diagnosticModel = new DiagnosticModel(
-                    hddName,
-                    System.currentTimeMillis(),
-                    isFinalFault,
-                    specPath,
-                    finalDominantClass,
-                    finalConfidence,
-                    audioPath,
-                    probBeeping,
-                    probClicking,
-                    probNormal,
-                    probScratching,
-                    crestFactor,
-                    peakRms,
-                    scanDurationS,
-                    customRecommendation
+                        hddName,
+                        System.currentTimeMillis(),
+                        verdict.isFinalFault,
+                        specPath,
+                        verdict.finalDominantClass,
+                        verdict.finalConfidence,
+                        audioPath,
+                        probBeeping,
+                        probClicking,
+                        probNormal,
+                        probScratching,
+                        crestFactor,
+                        peakRms,
+                        scanDurationS,
+                        verdict.customRecommendation
                 );
+
+                if (isCleared.get() || activeSessionId.get() != sessionId) {
+                    return;
+                }
 
                 // Zapis do relacyjnej bazy SQLite
                 repository.insert(diagnosticModel, id -> {
@@ -478,9 +519,97 @@ public class MainViewModel extends AndroidViewModel {
 
             } catch (Exception e) {
                 Log.e(TAG, "Błąd podczas finalizowania diagnozy", e);
-                uiState.postValue(DiagnosticUiState.error("Błąd diagnozy: " + e.getMessage()));
+                if (!isCleared.get() && activeSessionId.get() == sessionId) {
+                    uiState.postValue(DiagnosticUiState.error("Błąd diagnozy: " + e.getMessage()));
+                }
             }
         });
+    }
+
+    /**
+     * Oblicza końcowy werdykt diagnostyczny na podstawie zebranych okien (C8).
+     * Dla numWindows >= 2 wymaga potwierdzenia awarii w co najmniej 2 oknach;
+     * dla ręcznie skróconego pomiaru (numWindows == 1, 3.0-4.4s) dopuszcza werdykt z 1 okna z adnotacją.
+     */
+    static FinalVerdict computeFinalVerdict(List<ClassificationResult> windowResults,
+                                            ClassificationResult bestAnomalyResult,
+                                            String detectedRpmOverall) {
+        int numWindows = windowResults.size();
+        Map<String, Float> avgProbs = new HashMap<>();
+        long totalInfTime = 0L;
+        int faultWindowsCount = 0;
+
+        for (ClassificationResult wr : windowResults) {
+            totalInfTime += wr.getInferenceTimeMs();
+            float faultP = wr.getProbabilities().getOrDefault("beeping", 0f)
+                    + wr.getProbabilities().getOrDefault("clicking", 0f)
+                    + wr.getProbabilities().getOrDefault("scratching", 0f);
+            if (faultP >= 0.70f) {
+                faultWindowsCount++;
+            }
+            for (Map.Entry<String, Float> e : wr.getProbabilities().entrySet()) {
+                avgProbs.put(e.getKey(), avgProbs.getOrDefault(e.getKey(), 0.0f) + e.getValue() / numWindows);
+            }
+        }
+
+        boolean isSingleWindowShortScan = (numWindows == 1);
+        boolean isFinalFault = (bestAnomalyResult != null)
+                && (faultWindowsCount >= 2 || (isSingleWindowShortScan && faultWindowsCount >= 1));
+
+        String finalDominantClass;
+        float finalConfidence;
+        String customRecommendation;
+
+        if (isFinalFault) {
+            finalDominantClass = bestAnomalyResult.getDominantClass();
+            float avgFaultProb = avgProbs.getOrDefault("beeping", 0f)
+                    + avgProbs.getOrDefault("clicking", 0f)
+                    + avgProbs.getOrDefault("scratching", 0f);
+            finalConfidence = Math.max(bestAnomalyResult.getConfidence(), avgFaultProb);
+            customRecommendation = "Wykryto wyraźne uszkodzenie mechaniczne dysku twardego (pewność: "
+                    + (int) (finalConfidence * 100) + "%). Zalecana natychmiastowa kopia zapasowa.";
+        } else {
+            if (detectedRpmOverall != null) {
+                finalDominantClass = "normal";
+                finalConfidence = avgProbs.getOrDefault("normal", 0.90f);
+                customRecommendation = "Dysk sprawny (wykryto stabilną rotację " + detectedRpmOverall
+                        + ", brak sygnatur uszkodzeń mechanicznych).";
+            } else {
+                finalDominantClass = "ambient";
+                finalConfidence = avgProbs.getOrDefault("normal", 0.85f);
+                customRecommendation = "Nie wiadomo — brak wyraźnych oznak awarii HDD (zarejestrowano szum tła, wentylatory lub inne urządzenie).";
+            }
+        }
+
+        if (isSingleWindowShortScan) {
+            customRecommendation = customRecommendation + SHORT_SCAN_ANNOTATION;
+        }
+
+        long avgInfTimeMs = numWindows > 0 ? (totalInfTime / numWindows) : 0L;
+        return new FinalVerdict(finalDominantClass, finalConfidence, isFinalFault, customRecommendation, avgProbs, avgInfTimeMs);
+    }
+
+    static final class FinalVerdict {
+        final String finalDominantClass;
+        final float finalConfidence;
+        final boolean isFinalFault;
+        final String customRecommendation;
+        final Map<String, Float> avgProbs;
+        final long avgInferenceTimeMs;
+
+        FinalVerdict(String finalDominantClass,
+                     float finalConfidence,
+                     boolean isFinalFault,
+                     String customRecommendation,
+                     Map<String, Float> avgProbs,
+                     long avgInferenceTimeMs) {
+            this.finalDominantClass = finalDominantClass;
+            this.finalConfidence = finalConfidence;
+            this.isFinalFault = isFinalFault;
+            this.customRecommendation = customRecommendation;
+            this.avgProbs = avgProbs;
+            this.avgInferenceTimeMs = avgInferenceTimeMs;
+        }
     }
 
     public void stopRecording() {
@@ -489,33 +618,93 @@ public class MainViewModel extends AndroidViewModel {
         }
     }
 
+    /**
+     * Anuluje aktywną sesję diagnostyczną (np. przy onStop() aktywności) bez wywoływania
+     * finalizeDiagnostic() i bez przechodzenia w stan ERROR (C8).
+     */
     public void cancelRecording() {
-        if (audioRecorder.isRecording()) {
-            audioRecorder.stopRecording();
-            uiState.setValue(DiagnosticUiState.idle());
+        if (isCleared.get()) {
+            return;
+        }
+        DiagnosticUiState currentState = uiState.getValue();
+        boolean isUiActive = currentState != null
+                && (currentState.getStatus() == DiagnosticUiState.Status.RECORDING
+                || currentState.getStatus() == DiagnosticUiState.Status.PROCESSING);
+
+        if (!audioRecorder.isRecording() && !isUiActive) {
+            return;
+        }
+
+        activeSessionId.incrementAndGet();
+        audioRecorder.stopRecording();
+        if (isUiActive) {
+            updateUiState(DiagnosticUiState.idle());
         }
     }
 
     public void loadHistory() {
+        if (isCleared.get()) {
+            return;
+        }
         repository.getAll(historyList::postValue);
     }
 
     public void deleteHistoryItem(DiagnosticModel item) {
-        repository.deleteById(item.getId(), success -> loadHistory());
+        deleteHistoryItem(item, null);
+    }
+
+    public void deleteHistoryItem(DiagnosticModel item, Runnable onDeletedCallback) {
+        if (isCleared.get() || item == null) {
+            return;
+        }
+        repository.deleteById(item.getId(), success -> {
+            if (isCleared.get()) {
+                return;
+            }
+            loadHistory();
+            if (Boolean.TRUE.equals(success) && onDeletedCallback != null) {
+                onDeletedCallback.run();
+            }
+        });
     }
 
     public void clearAllHistory() {
-        repository.clearAll(success -> loadHistory());
+        if (isCleared.get()) {
+            return;
+        }
+        repository.clearAll(success -> {
+            if (!isCleared.get()) {
+                loadHistory();
+            }
+        });
     }
 
     @Override
     protected void onCleared() {
         super.onCleared();
+        isCleared.set(true);
+        activeSessionId.incrementAndGet();
+
         if (audioRecorder != null) {
             audioRecorder.stopRecording();
         }
-        if (modelStrategyManager != null) {
-            modelStrategyManager.close();
+        if (repository != null) {
+            repository.close();
+        }
+        try {
+            backgroundExecutor.execute(() -> {
+                synchronized (modelLock) {
+                    if (modelStrategyManager != null) {
+                        modelStrategyManager.close();
+                    }
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            synchronized (modelLock) {
+                if (modelStrategyManager != null) {
+                    modelStrategyManager.close();
+                }
+            }
         }
         backgroundExecutor.shutdown();
     }

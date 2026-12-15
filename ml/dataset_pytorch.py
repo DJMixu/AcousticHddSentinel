@@ -7,12 +7,13 @@ wygenerowanych przez hdd_audio_encoder.py w dataset_encoded/{train,validate,test
 Zawiera implementację SpecAugment (Time & Frequency Masking) oraz ważenie klas.
 """
 
+import re
 from pathlib import Path
 from typing import List, Tuple, Dict, Optional, Union, Callable
 import numpy as np
 import torch
 import torch.nn.functional as F
-from torch.utils.data import Dataset, DataLoader
+from torch.utils.data import Dataset, DataLoader, WeightedRandomSampler
 from sklearn.utils.class_weight import compute_class_weight
 
 # Stałe wejściowe zgodne z ADR-001
@@ -20,33 +21,65 @@ INPUT_SHAPE_TF = (128, 259, 3)   # Na dysku .npy
 INPUT_SHAPE_PT = (3, 128, 259)   # Channel-First w pamięci PyTorch
 
 
+def extract_recording_key_from_npy(path: Path) -> str:
+    """
+    Wyodrębnia kanoniczny klucz nagrania źródłowego z nazwy pliku .npy,
+    usuwając sufiksy segmentacji (_chunk\\d+) oraz augmentacji (_v\\d+, _aug\\d+, _pitch\\d+).
+    """
+    stem = Path(path).stem
+    stem = re.sub(r"_chunk\d+$", "", stem)
+    stem = re.sub(r"_(?:v|aug|pitch)\d+$", "", stem)
+    return stem
+
+
 class SpecAugmentPyTorch:
     """
-    Augmentacja SpecAugment w locie (Frequency Masking & Time Masking)
-    dla tensora PyTorch (3, 128, 259) lub (128, 259, 3).
+    Augmentacja SpecAugment w locie (Frequency Masking, Time Masking, szum Gaussa i losowy gain)
+    dla tensora PyTorch (3, 128, 259). Aktywna wyłącznie w treningu.
     """
-    def __init__(self, max_freq_mask: int = 16, max_time_mask: int = 24):
+    def __init__(
+        self,
+        max_freq_mask: int = 18,
+        max_time_mask: int = 32,
+        num_freq_masks: int = 2,
+        num_time_masks: int = 2,
+        noise_std: float = 0.03,
+        gain_range: Tuple[float, float] = (0.85, 1.15),
+    ):
         self.max_freq_mask = max_freq_mask
         self.max_time_mask = max_time_mask
+        self.num_freq_masks = num_freq_masks
+        self.num_time_masks = num_time_masks
+        self.noise_std = noise_std
+        self.gain_range = gain_range
 
     def __call__(self, tensor: torch.Tensor) -> torch.Tensor:
         # Oczekuje tensora (C, H, W) = (3, 128, 259)
         c, h, w = tensor.shape
         augmented = tensor.clone()
 
-        # Frequency Masking
-        if self.max_freq_mask > 0:
-            f_len = int(torch.randint(0, self.max_freq_mask + 1, (1,)).item())
-            if f_len > 0 and f_len < h:
-                f0 = int(torch.randint(0, h - f_len, (1,)).item())
-                augmented[:, f0:f0 + f_len, :] = 0.0
+        # Frequency Masking (wielokrotne pasma)
+        if self.max_freq_mask > 0 and self.num_freq_masks > 0:
+            for _ in range(self.num_freq_masks):
+                f_len = int(torch.randint(0, self.max_freq_mask + 1, (1,)).item())
+                if 0 < f_len < h:
+                    f0 = int(torch.randint(0, h - f_len, (1,)).item())
+                    augmented[:, f0:f0 + f_len, :] = 0.0
 
-        # Time Masking
-        if self.max_time_mask > 0:
-            t_len = int(torch.randint(0, self.max_time_mask + 1, (1,)).item())
-            if t_len > 0 and t_len < w:
-                t0 = int(torch.randint(0, w - t_len, (1,)).item())
-                augmented[:, :, t0:t0 + t_len] = 0.0
+        # Time Masking (wielokrotne okna)
+        if self.max_time_mask > 0 and self.num_time_masks > 0:
+            for _ in range(self.num_time_masks):
+                t_len = int(torch.randint(0, self.max_time_mask + 1, (1,)).item())
+                if 0 < t_len < w:
+                    t0 = int(torch.randint(0, w - t_len, (1,)).item())
+                    augmented[:, :, t0:t0 + t_len] = 0.0
+
+        # Lekki szum Gaussa + losowe skalowanie wzmocnienia (gain)
+        if self.noise_std > 0.0:
+            augmented = augmented + torch.randn_like(augmented) * self.noise_std
+        if self.gain_range is not None and self.gain_range[1] > self.gain_range[0]:
+            gain = float(torch.empty(1).uniform_(self.gain_range[0], self.gain_range[1]).item())
+            augmented = augmented * gain
 
         return augmented
 
@@ -62,15 +95,30 @@ class HddNpyDataset(Dataset):
         labels: List[int],
         is_training: bool = False,
         augment: bool = False,
-        max_freq_mask: int = 16,
-        max_time_mask: int = 24,
+        max_freq_mask: int = 18,
+        max_time_mask: int = 32,
+        num_freq_masks: int = 2,
+        num_time_masks: int = 2,
+        noise_std: float = 0.03,
+        gain_range: Tuple[float, float] = (0.85, 1.15),
         preload: bool = True
     ):
         self.file_paths = [Path(p) for p in file_paths]
         self.labels = labels
         self.is_training = is_training
         self.augment = augment and is_training
-        self.spec_augment = SpecAugmentPyTorch(max_freq_mask, max_time_mask) if self.augment else None
+        self.spec_augment = (
+            SpecAugmentPyTorch(
+                max_freq_mask=max_freq_mask,
+                max_time_mask=max_time_mask,
+                num_freq_masks=num_freq_masks,
+                num_time_masks=num_time_masks,
+                noise_std=noise_std,
+                gain_range=gain_range,
+            )
+            if self.augment
+            else None
+        )
         self.preload = preload
 
         if self.preload:
@@ -158,28 +206,39 @@ def compute_balanced_class_weights(
     labels: List[int],
     num_classes: int,
     use_sqrt_smoothing: bool = True,
-    classes: Optional[List[str]] = None
+    classes: Optional[List[str]] = None,
+    normal_weight_cap: Optional[float] = None
 ) -> torch.Tensor:
     """
-    Oblicza zrównoważone wagi klas pod kątem eliminacji fałszywych alarmów:
-    - Ogranicza wagi klas uszkodzeń (beeping, clicking, scratching) do przedziału [0.7, 1.5]
-    - Klasie 'normal' nadaje priorytetową wagę 1.5, wymuszając konserwatywne zgłaszanie awarii.
+    Oblicza zrównoważone wagi klas:
+    - Domyślnie (normal_weight_cap=None): zachowuje wagę 1.5 dla 'normal' (kompatybilność wsteczna).
+    - Przy równoważeniu nagrań (np. normal_weight_cap=1.05): ogranicza wagi do łagodnego zakresu [0.85, normal_weight_cap],
+      unikając podwójnego przeważenia klasy 'normal'.
     """
+    if not labels:
+        return torch.ones(num_classes, dtype=torch.float32)
+
     unique_present = np.unique(labels)
     computed = compute_class_weight(class_weight="balanced", classes=unique_present, y=labels)
     weight_dict = dict(zip(unique_present, computed))
+
+    low_clip = 0.85 if normal_weight_cap is not None else 0.7
+    high_clip = float(normal_weight_cap) if normal_weight_cap is not None else 1.5
 
     weights = []
     for i in range(num_classes):
         w = weight_dict.get(i, 1.0)
         if use_sqrt_smoothing:
-            w = float(np.clip(np.sqrt(w), 0.7, 1.5))
+            w = float(np.clip(np.sqrt(w), low_clip, high_clip))
         else:
-            w = float(np.clip(w, 0.7, 1.5))
+            w = float(np.clip(w, low_clip, high_clip))
 
         c_name = classes[i] if (classes and i < len(classes)) else None
         if c_name == "normal" or (classes is None and i == 2):
-            w = 1.5
+            if normal_weight_cap is not None:
+                w = min(w, float(normal_weight_cap))
+            else:
+                w = 1.5
         weights.append(w)
 
     return torch.tensor(weights, dtype=torch.float32)
@@ -190,10 +249,14 @@ def create_pytorch_dataloaders(
     batch_size: int = 32,
     num_workers: int = 0,
     augment_train: bool = True,
-    preload: bool = True
+    preload: bool = True,
+    balance_by_recording: bool = True,
+    recording_power: float = 0.85
 ) -> Tuple[DataLoader, DataLoader, DataLoader, List[str], torch.Tensor]:
     """
     Tworzy kompletne DataLoader'y dla train, validate i test.
+    Gdy balance_by_recording=True, stosuje WeightedRandomSampler równoważący wpływ nagrań
+    niezależnie od długości pliku (waga ~ 1 / (class_num_recordings * (recording_window_count ** recording_power))).
     """
     dataset_path = Path(dataset_dir)
     train_dir = dataset_path / "train"
@@ -204,7 +267,33 @@ def create_pytorch_dataloaders(
     _, val_files, val_labels = discover_classes_and_files(val_dir, expected_classes=classes)
     _, test_files, test_labels = discover_classes_and_files(test_dir, expected_classes=classes)
 
-    class_weights = compute_balanced_class_weights(train_labels, num_classes=len(classes), classes=classes)
+    train_sampler: Optional[WeightedRandomSampler] = None
+    if balance_by_recording and train_files:
+        recording_keys = [extract_recording_key_from_npy(f) for f in train_files]
+        recording_window_count: Dict[Tuple[int, str], int] = {}
+        class_recordings: Dict[int, set] = {c: set() for c in range(len(classes))}
+        for lbl, rkey in zip(train_labels, recording_keys):
+            recording_window_count[(lbl, rkey)] = recording_window_count.get((lbl, rkey), 0) + 1
+            class_recordings.setdefault(lbl, set()).add(rkey)
+
+        sample_weights = []
+        for lbl, rkey in zip(train_labels, recording_keys):
+            n_rec = max(1, len(class_recordings.get(lbl, ())))
+            n_win = max(1, recording_window_count.get((lbl, rkey), 1))
+            sample_weights.append(1.0 / (n_rec * (n_win ** recording_power)))
+
+        train_sampler = WeightedRandomSampler(
+            weights=torch.DoubleTensor(sample_weights),
+            num_samples=len(train_labels),
+            replacement=True,
+        )
+        class_weights = compute_balanced_class_weights(
+            train_labels, num_classes=len(classes), classes=classes, normal_weight_cap=1.05
+        )
+    else:
+        class_weights = compute_balanced_class_weights(
+            train_labels, num_classes=len(classes), classes=classes
+        )
 
     train_ds = HddNpyDataset(train_files, train_labels, is_training=True, augment=augment_train, preload=preload)
     val_ds = HddNpyDataset(val_files, val_labels, is_training=False, augment=False, preload=preload)
@@ -212,7 +301,12 @@ def create_pytorch_dataloaders(
 
     pin_mem = torch.cuda.is_available()
     train_loader = DataLoader(
-        train_ds, batch_size=batch_size, shuffle=True, num_workers=num_workers, pin_memory=pin_mem
+        train_ds,
+        batch_size=batch_size,
+        sampler=train_sampler,
+        shuffle=(train_sampler is None),
+        num_workers=num_workers,
+        pin_memory=pin_mem,
     )
     val_loader = DataLoader(
         val_ds, batch_size=batch_size, shuffle=False, num_workers=num_workers, pin_memory=pin_mem

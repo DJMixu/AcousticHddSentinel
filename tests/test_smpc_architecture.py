@@ -64,7 +64,12 @@ if str(PROJECT_ROOT / "ml") not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT / "ml"))
 
 from ml.model_cnn import build_hdd_cnn_model, AcousticHddSentinelCNN
-from ml.dataset_pytorch import calibrate_open_set_prototypes
+from ml.dataset_pytorch import (
+    calibrate_open_set_prototypes,
+    extract_recording_key_from_npy,
+    create_pytorch_dataloaders,
+    SpecAugmentPyTorch,
+)
 from ml.train_cnn import (
     SubCenterArcMarginLoss,
     compute_orthogonality_loss,
@@ -322,6 +327,44 @@ class TestSmpcArchitecture(unittest.TestCase):
             self.assertEqual(len(groups_by_split["train"] & groups_by_split["validate"]), 0)
             self.assertEqual(len(groups_by_split["train"] & groups_by_split["test"]), 0)
             self.assertEqual(len(groups_by_split["validate"] & groups_by_split["test"]), 0)
+
+    def test_recording_balanced_sampler_and_specaugment(self):
+        """Weryfikuje extract_recording_key_from_npy, WeightedRandomSampler oraz wzmocniony SpecAugment."""
+        self.assertEqual(
+            extract_recording_key_from_npy(Path("freesound_840484_Hard_Disk_Drive_chunk012.npy")),
+            "freesound_840484_Hard_Disk_Drive",
+        )
+        self.assertEqual(
+            extract_recording_key_from_npy(Path("sample_v1_chunk003.npy")),
+            "sample",
+        )
+
+        spec = SpecAugmentPyTorch()
+        t_in = torch.ones((3, 128, 259), dtype=torch.float32)
+        t_out = spec(t_in)
+        self.assertEqual(t_out.shape, (3, 128, 259))
+        self.assertFalse(torch.allclose(t_in, t_out))
+
+        classes = ["beeping", "clicking", "normal", "scratching"]
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            ds_dir = Path(tmp_dir) / "dataset_encoded"
+            rng = np.random.default_rng(11)
+            for split in ("train", "validate", "test"):
+                for cls in classes:
+                    cdir = ds_dir / split / cls
+                    cdir.mkdir(parents=True, exist_ok=True)
+                    # Jedno długie nagranie (6 okien) vs jedno krótkie nagranie (1 okno)
+                    n_long = 6 if split == "train" else 2
+                    for i in range(n_long):
+                        np.save(cdir / f"long_rec_chunk{i:03d}.npy", rng.normal(0.0, 1.0, (128, 259, 3)).astype(np.float32))
+                    np.save(cdir / "short_rec_chunk000.npy", rng.normal(0.0, 1.0, (128, 259, 3)).astype(np.float32))
+
+            tr_loader, _, _, cls_out, weights = create_pytorch_dataloaders(
+                ds_dir, batch_size=4, balance_by_recording=True, recording_power=0.85
+            )
+            self.assertEqual(cls_out, classes)
+            self.assertIsNotNone(tr_loader.sampler)
+            self.assertLessEqual(float(weights[classes.index("normal")].item()), 1.05 + 1e-6)
 
 
 if __name__ == "__main__":

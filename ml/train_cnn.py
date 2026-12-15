@@ -23,7 +23,7 @@ import numpy as np
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-from sklearn.metrics import confusion_matrix, classification_report
+from sklearn.metrics import confusion_matrix, classification_report, f1_score
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -233,7 +233,8 @@ def train_one_epoch(
     optimizer,
     device: torch.device,
     ortho_lambda: float = 0.10,
-    ortho_threshold: float = 0.30
+    ortho_threshold: float = 0.30,
+    mixup_alpha: float = 0.0
 ) -> Tuple[float, float]:
     model.train()
     running_loss = 0.0
@@ -246,21 +247,31 @@ def train_one_epoch(
         y_batch = y_batch.to(device, non_blocking=True)
 
         optimizer.zero_grad()
-        logits = model(x_batch, return_logits=True)
         if is_smpc_loss and getattr(model, "use_smpc_head", None) is not None and bool(model.use_smpc_head.item()):
+            logits = model(x_batch, return_logits=True)
             scale = torch.clamp(model.smpc_scale, min=1e-6)
             margin_loss = criterion(logits / scale, y_batch)
             ortho_loss = compute_orthogonality_loss(model.smpc_prototypes, threshold=ortho_threshold)
             loss = margin_loss + ortho_lambda * ortho_loss
+            acc_targets = y_batch
+        elif mixup_alpha > 0.0 and x_batch.size(0) > 1:
+            lam = float(np.random.beta(mixup_alpha, mixup_alpha))
+            perm = torch.randperm(x_batch.size(0), device=device)
+            mixed_x = lam * x_batch + (1.0 - lam) * x_batch[perm]
+            logits = model(mixed_x, return_logits=True)
+            loss = lam * criterion(logits, y_batch) + (1.0 - lam) * criterion(logits, y_batch[perm])
+            acc_targets = y_batch if lam >= 0.5 else y_batch[perm]
         else:
+            logits = model(x_batch, return_logits=True)
             loss = criterion(logits, y_batch)
+            acc_targets = y_batch
 
         loss.backward()
         optimizer.step()
 
         running_loss += loss.item() * x_batch.size(0)
         preds = torch.argmax(logits, dim=-1)
-        correct += (preds == y_batch).sum().item()
+        correct += (preds == acc_targets).sum().item()
         total += x_batch.size(0)
 
     return running_loss / max(total, 1), correct / max(total, 1)
@@ -306,18 +317,21 @@ def evaluate_epoch(
 def run_training(
     dataset_dir: Path,
     output_dir: Path,
-    epochs: int = 30,
+    epochs: int = 45,
     batch_size: int = 32,
     lr: float = 1e-3,
-    weight_decay: float = 1e-4,
-    patience: int = 8,
+    weight_decay: float = 5e-4,
+    patience: int = 12,
     device_name: Optional[str] = None,
     use_smpc: bool = False,
     smpc_subcenters: int = 3,
     smpc_margin: float = 0.25,
     smpc_scale: float = 16.0,
     smpc_ortho_lambda: float = 0.10,
-    smpc_ortho_threshold: float = 0.30
+    smpc_ortho_threshold: float = 0.30,
+    mixup_alpha: float = 0.2,
+    dropout_rate: float = 0.4,
+    balance_by_recording: bool = True
 ):
     torch.manual_seed(777)
     np.random.seed(777)
@@ -345,21 +359,22 @@ def run_training(
     else:
         print(f"[1/6] Urządzenie obliczeniowe: {device}")
 
-    print(f"[2/6] Przygotowywanie DataLoaderów z: {dataset_dir}")
+    print(f"[2/6] Przygotowywanie DataLoaderów z: {dataset_dir} (balance_by_recording={balance_by_recording})")
     train_loader, val_loader, test_loader, classes, class_weights = create_pytorch_dataloaders(
         dataset_dir=dataset_dir,
         batch_size=batch_size,
         num_workers=2,
-        augment_train=True
+        augment_train=True,
+        balance_by_recording=balance_by_recording,
     )
     num_classes = len(classes)
     print(f"      Wykryto {num_classes} klas: {classes}")
     print(f"      Zbalansowane wagi klas: {class_weights.tolist()}")
 
-    print(f"[3/6] Inicjalizacja architektury AcousticHddSentinelCNN...")
+    print(f"[3/6] Inicjalizacja architektury AcousticHddSentinelCNN (dropout={dropout_rate}, weight_decay={weight_decay})...")
     model = build_hdd_cnn_model(
         num_classes=num_classes,
-        dropout_rate=0.3,
+        dropout_rate=dropout_rate,
         use_smpc_head=use_smpc,
         smpc_subcenters=smpc_subcenters,
         smpc_scale=smpc_scale,
@@ -387,51 +402,62 @@ def run_training(
         criterion = nn.CrossEntropyLoss(weight=weights_tensor, label_smoothing=0.03)
         optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
 
-    scheduler = ReduceLROnPlateau(optimizer, mode="min", factor=0.5, patience=3)
+    scheduler = ReduceLROnPlateau(optimizer, mode="max", factor=0.5, patience=4)
 
     history = {
         "train_loss": [],
         "train_acc": [],
         "val_loss": [],
         "val_acc": [],
+        "val_macro_f1": [],
         "lr": []
     }
 
+    best_val_macro_f1 = -1.0
     best_val_loss = float("inf")
     patience_counter = 0
     best_model_path = output_dir / "best_hdd_cnn_model.pt"
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    print(f"[4/6] Rozpoczęcie pętli treningowej ({epochs} epok)...")
+    eff_mixup = 0.0 if use_smpc else float(mixup_alpha)
+    print(f"[4/6] Rozpoczęcie pętli treningowej ({epochs} epok, mixup_alpha={eff_mixup})...")
     start_time = time.time()
 
     for epoch in range(1, epochs + 1):
         t0 = time.time()
         train_loss, train_acc = train_one_epoch(
             model, train_loader, criterion, optimizer, device,
-            ortho_lambda=smpc_ortho_lambda, ortho_threshold=smpc_ortho_threshold
+            ortho_lambda=smpc_ortho_lambda, ortho_threshold=smpc_ortho_threshold,
+            mixup_alpha=eff_mixup,
         )
-        val_loss, val_acc, _, _ = evaluate_epoch(
+        val_loss, val_acc, val_targets, val_preds = evaluate_epoch(
             model, val_loader, criterion, device
         )
+        val_macro_f1 = float(f1_score(val_targets, val_preds, average="macro", zero_division=0))
         curr_lr = optimizer.param_groups[0]["lr"]
 
-        scheduler.step(val_loss)
+        scheduler.step(val_macro_f1)
 
         history["train_loss"].append(train_loss)
         history["train_acc"].append(train_acc)
         history["val_loss"].append(val_loss)
         history["val_acc"].append(val_acc)
+        history["val_macro_f1"].append(val_macro_f1)
         history["lr"].append(curr_lr)
 
         elapsed = time.time() - t0
         print(
             f"Epoka {epoch:2d}/{epochs:2d} [{elapsed:.1f}s] - "
             f"loss: {train_loss:.4f} - acc: {train_acc:.4f} - "
-            f"val_loss: {val_loss:.4f} - val_acc: {val_acc:.4f} - lr: {curr_lr:.2e}"
+            f"val_loss: {val_loss:.4f} - val_acc: {val_acc:.4f} - "
+            f"val_macro_f1: {val_macro_f1:.4f} - lr: {curr_lr:.2e}"
         )
 
-        if val_loss < best_val_loss:
+        improved = (val_macro_f1 > best_val_macro_f1 + 1e-6) or (
+            abs(val_macro_f1 - best_val_macro_f1) <= 1e-6 and val_loss < best_val_loss
+        )
+        if improved:
+            best_val_macro_f1 = val_macro_f1
             best_val_loss = val_loss
             patience_counter = 0
             checkpoint = {
@@ -439,6 +465,7 @@ def run_training(
                 "state_dict": model.state_dict(),
                 "val_loss": val_loss,
                 "val_acc": val_acc,
+                "val_macro_f1": val_macro_f1,
                 "classes": classes,
                 "num_classes": num_classes,
                 "use_smpc": use_smpc
@@ -446,11 +473,14 @@ def run_training(
             if use_smpc:
                 checkpoint["smpc_prototypes"] = model.smpc_prototypes.data.cpu()
             torch.save(checkpoint, best_model_path)
-            print(f"      -> Zapisano nowy najlepszy checkpoint: {best_model_path} (val_loss: {val_loss:.4f})")
+            print(
+                f"      -> Zapisano nowy najlepszy checkpoint: {best_model_path} "
+                f"(val_macro_f1: {val_macro_f1:.4f}, val_loss: {val_loss:.4f})"
+            )
         else:
             patience_counter += 1
             if patience_counter >= patience:
-                print(f"      [EarlyStopping] Brak poprawy przez {patience} epok. Zatrzymanie treningu.")
+                print(f"      [EarlyStopping] Brak poprawy val_macro_f1 przez {patience} epok. Zatrzymanie treningu.")
                 break
 
     total_time = time.time() - start_time
@@ -531,12 +561,16 @@ def run_training(
 
 def main():
     parser = argparse.ArgumentParser(description="Trening modelu 2D CNN w PyTorch dla Acoustic HDD Sentinel.")
-    parser.add_argument("--epochs", type=int, default=30, help="Maksymalna liczba epok")
+    parser.add_argument("--epochs", type=int, default=45, help="Maksymalna liczba epok")
     parser.add_argument("--batch-size", type=int, default=32, help="Rozmiar batcha")
     parser.add_argument("--lr", type=float, default=1e-3, help="Współczynnik uczenia")
+    parser.add_argument("--weight-decay", type=float, default=5e-4, help="Współczynnik weight decay (AdamW)")
+    parser.add_argument("--dropout", type=float, default=0.4, help="Współczynnik dropout")
+    parser.add_argument("--mixup-alpha", type=float, default=0.2, help="Parametr alpha dla Mixup (wyłączony dla --use-smpc lub <= 0)")
+    parser.add_argument("--no-recording-balance", action="store_true", default=False, help="Wyłącz WeightedRandomSampler równoważący nagrania")
     parser.add_argument("--dataset-dir", type=str, default="dataset_encoded", help="Ścieżka do dataset_encoded")
     parser.add_argument("--output-dir", type=str, default="training_output", help="Katalog wyjściowy")
-    parser.add_argument("--patience", type=int, default=8, help="Cierpliwość EarlyStopping")
+    parser.add_argument("--patience", type=int, default=12, help="Cierpliwość EarlyStopping (wg val_macro_f1)")
     parser.add_argument("--use-smpc", action="store_true", default=False, help="Włącz architekturę Sub-Center Multi-Prototype Cosine (SMPC)")
     parser.add_argument("--smpc-subcenters", type=int, default=3, help="Liczba podcentrów na klasę uszkodzenia (M)")
     parser.add_argument("--smpc-margin", type=float, default=0.25, help="Margines kątowy ArcFace m (w radianach)")
@@ -556,13 +590,17 @@ def main():
         epochs=args.epochs,
         batch_size=args.batch_size,
         lr=args.lr,
+        weight_decay=args.weight_decay,
         patience=args.patience,
         use_smpc=args.use_smpc,
         smpc_subcenters=args.smpc_subcenters,
         smpc_margin=args.smpc_margin,
         smpc_scale=args.smpc_scale,
         smpc_ortho_lambda=args.smpc_ortho_lambda,
-        smpc_ortho_threshold=args.smpc_ortho_threshold
+        smpc_ortho_threshold=args.smpc_ortho_threshold,
+        mixup_alpha=args.mixup_alpha,
+        dropout_rate=args.dropout,
+        balance_by_recording=not args.no_recording_balance,
     )
 
 

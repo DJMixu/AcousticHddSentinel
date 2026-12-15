@@ -488,9 +488,22 @@ class DSPAdversarialGuard:
 
         # 5. Neutralizacja Szumu Miasta / Ruchu Ulicznego (dominacja pasma < 300 Hz)
         if is_city:
-            crest_val = float(np.max(np.abs(waveform))) / max(float(np.sqrt(np.mean(waveform ** 2))), 1e-12) if waveform is not None else 0.0
+            if waveform is not None and len(waveform) > 0:
+                w_arr = np.asarray(waveform, dtype=np.float32)
+                w_rms = max(float(np.sqrt(np.mean(w_arr ** 2))), 1e-12)
+                crest_val = float(np.max(np.abs(w_arr))) / w_rms
+                kurt_val = float(scipy.stats.kurtosis(w_arr, fisher=False))
+                fft_c = np.abs(np.fft.rfft(w_arr))
+                freqs_c = np.fft.rfftfreq(len(w_arr), 1.0 / TARGET_SR)
+                over4k_val = float(np.sum(fft_c[freqs_c > 4000] ** 2) / (np.sum(fft_c ** 2) + 1e-12))
+            else:
+                crest_val = 0.0
+                kurt_val = 0.0
+                over4k_val = 0.0
             veto_scratching = (p[scratching_idx] > 0.15) and (p[scratching_idx] < 0.40)
-            veto_clicking = (p[clicking_idx] > 0.15) and (crest_val < 4.0)
+            veto_clicking = (p[clicking_idx] > 0.15) and (
+                crest_val < 4.0 or (crest_val < 5.0 and kurt_val < 4.5 and over4k_val < 0.005)
+            )
             veto_beeping = (not has_stall_tone) and (p[beeping_idx] > 0.15)
             if veto_scratching or veto_clicking or veto_beeping:
                 new_p = np.copy(p)

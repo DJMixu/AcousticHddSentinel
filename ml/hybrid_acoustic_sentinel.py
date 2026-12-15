@@ -16,6 +16,7 @@ import librosa
 from ml.rpm_harmonics_analyzer import analyze_frequency_peaks, TARGET_SR
 from ml.hdd_audio_encoder import encode_audio_chunk
 from ml.model_cnn import AcousticHddSentinelCNN
+from ml.dsp_adversarial_guard import DSPAdversarialGuard
 
 class HybridAcousticSentinel:
     def __init__(
@@ -46,6 +47,7 @@ class HybridAcousticSentinel:
                 raise RuntimeError(f"Failed to load model weights: {e}")
         self.cnn_model.to(self.device)
         self.cnn_model.eval()
+        self.dsp_guard = DSPAdversarialGuard()
 
     def diagnose_chunk(self, y_chunk: np.ndarray) -> Dict[str, Any]:
         """
@@ -89,6 +91,29 @@ class HybridAcousticSentinel:
         crest_factor = peak_val / (rms + 1e-9)
         # Klikanie głowicy HDD ma wysoki Crest Factor (> 4.5) oraz ostre impulsy w Delta
         has_mechanical_clicks = (crest_factor > 4.5 and cnn_probs[clicking_idx] > 0.40)
+
+        # Weryfikacja strażnikiem fizycznym DSP przed gałęzią B (tylko przy braku potwierdzonej rotacji RPM)
+        if not peak_analysis["has_rotation"]:
+            sanitized_probs, guard_triggered, guard_reason = self.dsp_guard.protect_and_sanitize_predictions(
+                cnn_probs, tensor, waveform=y_chunk, rpm_result=peak_analysis
+            )
+            if guard_triggered:
+                cnn_probs = sanitized_probs
+                cnn_top_idx = int(np.argmax(cnn_probs))
+                cnn_top_class = self.classes[cnn_top_idx]
+                cnn_top_prob = float(cnn_probs[cnn_top_idx])
+                has_mechanical_clicks = False
+                if not peak_analysis["has_stall_beep"] and cnn_probs[normal_idx] >= 0.50:
+                    return {
+                        "decision": "normal",
+                        "is_anomaly": False,
+                        "confidence": float(cnn_probs[normal_idx]),
+                        "rpm_detected": None,
+                        "mechanism": f"Odrzucono zakłócenie otoczenia/wentylatora ({guard_reason}).",
+                        "cnn_probabilities": {self.classes[i]: float(cnn_probs[i]) for i in range(len(self.classes))},
+                        "crest_factor": round(crest_factor, 2),
+                        "rms": round(rms, 5),
+                    }
 
         # 4. Fuzja decyzyjna:
         # A. Jeśli wykryto stabilną rotację silnika 5400 RPM lub 7200 RPM,

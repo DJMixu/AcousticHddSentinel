@@ -360,11 +360,18 @@ class TestSmpcArchitecture(unittest.TestCase):
                     np.save(cdir / "short_rec_chunk000.npy", rng.normal(0.0, 1.0, (128, 259, 3)).astype(np.float32))
 
             tr_loader, _, _, cls_out, weights = create_pytorch_dataloaders(
-                ds_dir, batch_size=4, balance_by_recording=True, recording_power=0.85
+                ds_dir, batch_size=4, balance_by_recording=True, recording_power=0.85, normal_target_share=0.38
             )
             self.assertEqual(cls_out, classes)
             self.assertIsNotNone(tr_loader.sampler)
-            self.assertLessEqual(float(weights[classes.index("normal")].item()), 1.05 + 1e-6)
+            self.assertTrue(torch.allclose(weights, torch.ones(len(classes), dtype=torch.float32)))
+
+            sampler_weights = tr_loader.sampler.weights
+            train_labels = tr_loader.dataset.labels
+            for c_idx, c_name in enumerate(cls_out):
+                cls_sum = float(sum(float(sampler_weights[i].item()) for i, lbl in enumerate(train_labels) if lbl == c_idx))
+                expected = 0.38 if c_name == "normal" else (1.0 - 0.38) / (len(cls_out) - 1)
+                self.assertAlmostEqual(cls_sum, expected, places=5)
 
 
 if __name__ == "__main__":

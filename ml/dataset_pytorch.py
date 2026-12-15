@@ -39,12 +39,12 @@ class SpecAugmentPyTorch:
     """
     def __init__(
         self,
-        max_freq_mask: int = 18,
-        max_time_mask: int = 32,
+        max_freq_mask: int = 12,
+        max_time_mask: int = 24,
         num_freq_masks: int = 2,
         num_time_masks: int = 2,
-        noise_std: float = 0.03,
-        gain_range: Tuple[float, float] = (0.85, 1.15),
+        noise_std: float = 0.015,
+        gain_range: Tuple[float, float] = (0.90, 1.10),
     ):
         self.max_freq_mask = max_freq_mask
         self.max_time_mask = max_time_mask
@@ -95,12 +95,12 @@ class HddNpyDataset(Dataset):
         labels: List[int],
         is_training: bool = False,
         augment: bool = False,
-        max_freq_mask: int = 18,
-        max_time_mask: int = 32,
+        max_freq_mask: int = 12,
+        max_time_mask: int = 24,
         num_freq_masks: int = 2,
         num_time_masks: int = 2,
-        noise_std: float = 0.03,
-        gain_range: Tuple[float, float] = (0.85, 1.15),
+        noise_std: float = 0.015,
+        gain_range: Tuple[float, float] = (0.90, 1.10),
         preload: bool = True
     ):
         self.file_paths = [Path(p) for p in file_paths]
@@ -251,12 +251,15 @@ def create_pytorch_dataloaders(
     augment_train: bool = True,
     preload: bool = True,
     balance_by_recording: bool = True,
-    recording_power: float = 0.85
+    recording_power: float = 0.85,
+    normal_target_share: float = 0.38
 ) -> Tuple[DataLoader, DataLoader, DataLoader, List[str], torch.Tensor]:
     """
     Tworzy kompletne DataLoader'y dla train, validate i test.
     Gdy balance_by_recording=True, stosuje WeightedRandomSampler równoważący wpływ nagrań
-    niezależnie od długości pliku (waga ~ 1 / (class_num_recordings * (recording_window_count ** recording_power))).
+    niezależnie od długości pliku (n_win_r ** (-recording_power)), normalizując łączną masę
+    prawdopodobieństwa tak, aby klasa 'normal' otrzymała normal_target_share (0.38), a pozostałe
+    (1 - normal_target_share) zostało rozdzielone równo między klasy awarii; loss dostaje wagi 1.0.
     """
     dataset_path = Path(dataset_dir)
     train_dir = dataset_path / "train"
@@ -271,25 +274,37 @@ def create_pytorch_dataloaders(
     if balance_by_recording and train_files:
         recording_keys = [extract_recording_key_from_npy(f) for f in train_files]
         recording_window_count: Dict[Tuple[int, str], int] = {}
-        class_recordings: Dict[int, set] = {c: set() for c in range(len(classes))}
         for lbl, rkey in zip(train_labels, recording_keys):
             recording_window_count[(lbl, rkey)] = recording_window_count.get((lbl, rkey), 0) + 1
-            class_recordings.setdefault(lbl, set()).add(rkey)
+
+        num_classes = len(classes)
+        if "normal" in classes and num_classes > 1:
+            normal_idx = classes.index("normal")
+            fault_share = (1.0 - normal_target_share) / (num_classes - 1)
+            target_share = [
+                normal_target_share if c == normal_idx else fault_share
+                for c in range(num_classes)
+            ]
+        else:
+            target_share = [1.0 / max(1, num_classes)] * num_classes
+
+        # raw_mass[c] = suma po unikalnych nagraniach r w klasie c: n_win_r ** (1 - recording_power)
+        raw_mass = [0.0] * num_classes
+        for (lbl, _), n_win_r in recording_window_count.items():
+            raw_mass[lbl] += float(n_win_r) ** (1.0 - recording_power)
 
         sample_weights = []
         for lbl, rkey in zip(train_labels, recording_keys):
-            n_rec = max(1, len(class_recordings.get(lbl, ())))
-            n_win = max(1, recording_window_count.get((lbl, rkey), 1))
-            sample_weights.append(1.0 / (n_rec * (n_win ** recording_power)))
+            n_win_r = max(1, recording_window_count.get((lbl, rkey), 1))
+            denom = raw_mass[lbl] if raw_mass[lbl] > 0.0 else 1.0
+            sample_weights.append((target_share[lbl] / denom) * (float(n_win_r) ** (-recording_power)))
 
         train_sampler = WeightedRandomSampler(
             weights=torch.DoubleTensor(sample_weights),
             num_samples=len(train_labels),
             replacement=True,
         )
-        class_weights = compute_balanced_class_weights(
-            train_labels, num_classes=len(classes), classes=classes, normal_weight_cap=1.05
-        )
+        class_weights = torch.ones(num_classes, dtype=torch.float32)
     else:
         class_weights = compute_balanced_class_weights(
             train_labels, num_classes=len(classes), classes=classes

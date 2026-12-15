@@ -320,7 +320,7 @@ def run_training(
     epochs: int = 45,
     batch_size: int = 32,
     lr: float = 1e-3,
-    weight_decay: float = 5e-4,
+    weight_decay: float = 3e-4,
     patience: int = 12,
     device_name: Optional[str] = None,
     use_smpc: bool = False,
@@ -329,8 +329,8 @@ def run_training(
     smpc_scale: float = 16.0,
     smpc_ortho_lambda: float = 0.10,
     smpc_ortho_threshold: float = 0.30,
-    mixup_alpha: float = 0.2,
-    dropout_rate: float = 0.4,
+    mixup_alpha: float = 0.0,
+    dropout_rate: float = 0.35,
     balance_by_recording: bool = True
 ):
     torch.manual_seed(777)
@@ -564,9 +564,9 @@ def main():
     parser.add_argument("--epochs", type=int, default=45, help="Maksymalna liczba epok")
     parser.add_argument("--batch-size", type=int, default=32, help="Rozmiar batcha")
     parser.add_argument("--lr", type=float, default=1e-3, help="Współczynnik uczenia")
-    parser.add_argument("--weight-decay", type=float, default=5e-4, help="Współczynnik weight decay (AdamW)")
-    parser.add_argument("--dropout", type=float, default=0.4, help="Współczynnik dropout")
-    parser.add_argument("--mixup-alpha", type=float, default=0.2, help="Parametr alpha dla Mixup (wyłączony dla --use-smpc lub <= 0)")
+    parser.add_argument("--weight-decay", type=float, default=3e-4, help="Współczynnik weight decay (AdamW)")
+    parser.add_argument("--dropout", type=float, default=0.35, help="Współczynnik dropout")
+    parser.add_argument("--mixup-alpha", type=float, default=0.0, help="Parametr alpha dla Mixup (wyłączony domyślnie lub dla --use-smpc)")
     parser.add_argument("--no-recording-balance", action="store_true", default=False, help="Wyłącz WeightedRandomSampler równoważący nagrania")
     parser.add_argument("--dataset-dir", type=str, default="dataset_encoded", help="Ścieżka do dataset_encoded")
     parser.add_argument("--output-dir", type=str, default="training_output", help="Katalog wyjściowy")

@@ -30,7 +30,6 @@ import torch.nn.functional as F
 from torch.optim.lr_scheduler import ReduceLROnPlateau
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-os.chdir(PROJECT_ROOT)
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 current_dir = Path(__file__).resolve().parent
@@ -38,7 +37,7 @@ if str(current_dir) not in sys.path:
     sys.path.insert(0, str(current_dir))
 
 from model_cnn import build_hdd_cnn_model, AcousticHddSentinelCNN, INPUT_SHAPE
-from dataset_pytorch import resolve_dataset_dir, create_pytorch_dataloaders
+from dataset_pytorch import resolve_dataset_dir, create_pytorch_dataloaders, calibrate_open_set_prototypes
 
 
 class SubCenterArcMarginLoss(nn.Module):
@@ -233,8 +232,6 @@ def train_one_epoch(
     criterion,
     optimizer,
     device: torch.device,
-    prototypes_param: Optional[nn.Parameter] = None,
-    smpc_scale: float = 16.0,
     ortho_lambda: float = 0.10,
     ortho_threshold: float = 0.30
 ) -> Tuple[float, float]:
@@ -243,27 +240,19 @@ def train_one_epoch(
     correct = 0
     total = 0
 
+    is_smpc_loss = isinstance(criterion, SubCenterArcMarginLoss)
     for x_batch, y_batch in loader:
         x_batch = x_batch.to(device, non_blocking=True)
         y_batch = y_batch.to(device, non_blocking=True)
 
         optimizer.zero_grad()
-        if prototypes_param is not None:
-            dense_feat = model.extract_features(x_batch)
-            z_norm = F.normalize(dense_feat, p=2, dim=-1)
-            K, M, D = prototypes_param.shape
-            w_norm = F.normalize(prototypes_param, p=2, dim=-1)
-            w_flat = w_norm.view(K * M, D)
-            sims_flat = torch.matmul(z_norm, w_flat.t())
-            sims = sims_flat.view(-1, K, M)
-            max_sims, _ = torch.max(sims, dim=-1)
-
-            margin_loss = criterion(max_sims, y_batch)
-            ortho_loss = compute_orthogonality_loss(prototypes_param, threshold=ortho_threshold)
+        logits = model(x_batch, return_logits=True)
+        if is_smpc_loss and getattr(model, "use_smpc_head", None) is not None and bool(model.use_smpc_head.item()):
+            scale = torch.clamp(model.smpc_scale, min=1e-6)
+            margin_loss = criterion(logits / scale, y_batch)
+            ortho_loss = compute_orthogonality_loss(model.smpc_prototypes, threshold=ortho_threshold)
             loss = margin_loss + ortho_lambda * ortho_loss
-            logits = smpc_scale * max_sims
         else:
-            logits = model(x_batch, return_logits=True)
             loss = criterion(logits, y_batch)
 
         loss.backward()
@@ -282,9 +271,7 @@ def evaluate_epoch(
     model: nn.Module,
     loader,
     criterion,
-    device: torch.device,
-    prototypes_param: Optional[nn.Parameter] = None,
-    smpc_scale: float = 16.0
+    device: torch.device
 ) -> Tuple[float, float, np.ndarray, np.ndarray]:
     model.eval()
     running_loss = 0.0
@@ -293,23 +280,16 @@ def evaluate_epoch(
     all_preds = []
     all_targets = []
 
+    is_smpc_loss = isinstance(criterion, SubCenterArcMarginLoss)
     for x_batch, y_batch in loader:
         x_batch = x_batch.to(device, non_blocking=True)
         y_batch = y_batch.to(device, non_blocking=True)
 
-        if prototypes_param is not None:
-            dense_feat = model.extract_features(x_batch)
-            z_norm = F.normalize(dense_feat, p=2, dim=-1)
-            K, M, D = prototypes_param.shape
-            w_norm = F.normalize(prototypes_param, p=2, dim=-1)
-            w_flat = w_norm.view(K * M, D)
-            sims_flat = torch.matmul(z_norm, w_flat.t())
-            sims = sims_flat.view(-1, K, M)
-            max_sims, _ = torch.max(sims, dim=-1)
-            loss = criterion(max_sims, y_batch)
-            logits = smpc_scale * max_sims
+        logits = model(x_batch, return_logits=True)
+        if is_smpc_loss and getattr(model, "use_smpc_head", None) is not None and bool(model.use_smpc_head.item()):
+            scale = torch.clamp(model.smpc_scale, min=1e-6)
+            loss = criterion(logits / scale, y_batch)
         else:
-            logits = model(x_batch, return_logits=True)
             loss = criterion(logits, y_batch)
 
         running_loss += loss.item() * x_batch.size(0)
@@ -377,29 +357,33 @@ def run_training(
     print(f"      Zbalansowane wagi klas: {class_weights.tolist()}")
 
     print(f"[3/6] Inicjalizacja architektury AcousticHddSentinelCNN...")
-    model = build_hdd_cnn_model(num_classes=num_classes, dropout_rate=0.3)
+    model = build_hdd_cnn_model(
+        num_classes=num_classes,
+        dropout_rate=0.3,
+        use_smpc_head=use_smpc,
+        smpc_subcenters=smpc_subcenters,
+        smpc_scale=smpc_scale,
+    )
     model = model.to(device)
 
     weights_tensor = class_weights.to(device)
 
     if use_smpc:
-        prototypes_param = nn.Parameter(torch.randn(num_classes, smpc_subcenters, 128, device=device))
-        for k in range(num_classes):
-            q, _ = torch.linalg.qr(torch.randn(128, smpc_subcenters, device=device))
-            prototypes_param.data[k] = q.t()
-
         criterion = SubCenterArcMarginLoss(
             scale=smpc_scale,
             margin=smpc_margin,
             class_weights=weights_tensor,
             label_smoothing=0.03
         )
+        backbone_params = [
+            p for name, p in model.named_parameters()
+            if p.requires_grad and name != "smpc_prototypes"
+        ]
         optimizer = torch.optim.AdamW([
-            {"params": model.parameters(), "lr": lr, "weight_decay": weight_decay},
-            {"params": [prototypes_param], "lr": lr, "weight_decay": 0.0}
+            {"params": backbone_params, "lr": lr, "weight_decay": weight_decay},
+            {"params": [model.smpc_prototypes], "lr": lr, "weight_decay": 0.0}
         ])
     else:
-        prototypes_param = None
         criterion = nn.CrossEntropyLoss(weight=weights_tensor, label_smoothing=0.03)
         optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
 
@@ -425,12 +409,10 @@ def run_training(
         t0 = time.time()
         train_loss, train_acc = train_one_epoch(
             model, train_loader, criterion, optimizer, device,
-            prototypes_param=prototypes_param, smpc_scale=smpc_scale,
             ortho_lambda=smpc_ortho_lambda, ortho_threshold=smpc_ortho_threshold
         )
         val_loss, val_acc, _, _ = evaluate_epoch(
-            model, val_loader, criterion, device,
-            prototypes_param=prototypes_param, smpc_scale=smpc_scale
+            model, val_loader, criterion, device
         )
         curr_lr = optimizer.param_groups[0]["lr"]
 
@@ -461,8 +443,8 @@ def run_training(
                 "num_classes": num_classes,
                 "use_smpc": use_smpc
             }
-            if use_smpc and prototypes_param is not None:
-                checkpoint["smpc_prototypes"] = prototypes_param.data.cpu()
+            if use_smpc:
+                checkpoint["smpc_prototypes"] = model.smpc_prototypes.data.cpu()
             torch.save(checkpoint, best_model_path)
             print(f"      -> Zapisano nowy najlepszy checkpoint: {best_model_path} (val_loss: {val_loss:.4f})")
         else:
@@ -475,69 +457,25 @@ def run_training(
     print(f"\nTrening zakończony w {total_time:.1f} s.")
 
     print(f"[5/6] Wczytywanie najlepszego modelu do ewaluacji testowej...")
-    best_checkpoint = torch.load(best_model_path, weights_only=True)
+    best_checkpoint = torch.load(best_model_path, map_location=device, weights_only=True)
     model.load_state_dict(best_checkpoint["state_dict"])
 
-    print(f"[5.5/6] Kalibracja prototypów Open-Set OOD dla uszkodzeń HDD...")
-    model.eval()
-    all_features = []
-    all_targets = []
-    with torch.no_grad():
-        for x_b, y_b in train_loader:
-            x_b = x_b.to(device)
-            f_b = model.extract_features(x_b)
-            all_features.append(f_b.cpu())
-            all_targets.append(y_b.cpu())
-
-    all_f = torch.cat(all_features, dim=0)
-    all_t = torch.cat(all_targets, dim=0)
-
-    # Indeksy klas uszkodzeń: beeping (0), clicking (1), scratching (3)
-    fault_indices = [0, 1, 3]
-
-    if use_smpc:
-        M = smpc_subcenters
-        prototypes = torch.zeros((3, M, 128), dtype=torch.float32)
-        thresholds = torch.zeros(3, dtype=torch.float32)
-        for i, f_idx in enumerate(fault_indices):
-            mask = (all_t == f_idx)
-            class_f = all_f[mask]
-            class_f_norm = F.normalize(class_f, p=2, dim=1)
-
-            if prototypes_param is not None:
-                sub_centers = F.normalize(prototypes_param.data[f_idx].cpu(), p=2, dim=-1)
-            else:
-                sub_centers = spherical_kmeans(class_f_norm, k=M)
-
-            prototypes[i] = sub_centers
-
-            # Oblicz podobieństwo do najbliższego sub-centru
-            sims_m = torch.matmul(class_f_norm, sub_centers.t())
-            sims, _ = torch.max(sims_m, dim=-1)
-            thresh = torch.quantile(sims, 0.05).item()
-            thresh = max(0.35, min(0.65, thresh - 0.05))
-            thresholds[i] = thresh
-            cls_name = classes[f_idx]
-            print(f"  - Prototyp SMPC (M={M}) {cls_name:12s}: obliczono z {len(class_f)} tensorów, próg: {thresh:.3f}")
-    else:
-        prototypes = torch.zeros((3, 128), dtype=torch.float32)
-        thresholds = torch.zeros(3, dtype=torch.float32)
-        for i, f_idx in enumerate(fault_indices):
-            mask = (all_t == f_idx)
-            class_f = all_f[mask]
-            class_f_norm = F.normalize(class_f, p=2, dim=1)
-            centroid = class_f_norm.mean(dim=0)
-            centroid = F.normalize(centroid.unsqueeze(0), p=2, dim=1).squeeze(0)
-            prototypes[i] = centroid
-
-            sims = torch.matmul(class_f_norm, centroid)
-            thresh = torch.quantile(sims, 0.05).item()
-            thresh = max(0.35, min(0.65, thresh - 0.05))
-            thresholds[i] = thresh
-            cls_name = classes[f_idx]
-            print(f"  - Prototyp {cls_name:12s}: obliczono z {len(class_f)} tensorów, próg cosinusowy: {thresh:.3f}")
-
-    model.set_fault_prototypes(prototypes.to(device), thresholds.to(device), gamma=12.0)
+    print(f"[5.5/6] Kalibracja prototypów Open-Set OOD bez SpecAugment...")
+    calibrate_open_set_prototypes(
+        model=model,
+        dataset_dir=dataset_dir,
+        classes=classes,
+        batch_size=batch_size,
+        num_workers=2,
+        device=device,
+        percentile=5.0,
+        threshold_min=0.35,
+        threshold_max=0.65,
+        gamma=12.0,
+        use_smpc=use_smpc,
+        smpc_subcenters=smpc_subcenters,
+        spherical_kmeans_fn=spherical_kmeans,
+    )
 
     # Aktualizacja zapisanego checkpointu o skalibrowane prototypy OOD
     best_checkpoint["state_dict"] = model.state_dict()
@@ -547,9 +485,7 @@ def run_training(
 
     print(f"[6/6] Finalna ewaluacja na zbiorze testowym...")
     test_loss, test_acc, y_true, y_pred = evaluate_epoch(
-        model, test_loader, criterion, device,
-        prototypes_param=prototypes_param if use_smpc else None,
-        smpc_scale=smpc_scale
+        model, test_loader, criterion, device
     )
 
     print(f"\nWyniki na zbiorze testowym:")
@@ -611,6 +547,8 @@ def main():
 
     ds_dir = resolve_dataset_dir(args.dataset_dir)
     out_dir = Path(args.output_dir)
+    if not out_dir.is_absolute():
+        out_dir = PROJECT_ROOT / out_dir
 
     run_training(
         dataset_dir=ds_dir,

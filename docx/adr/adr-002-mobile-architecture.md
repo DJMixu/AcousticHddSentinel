@@ -31,12 +31,11 @@ Wymagania inżynieryjne i wyzwania:
 - **Opcja A2: TensorFlow Lite (`.tflite`).**
   - *Zalety:* Popularny na platformie Android, lekki runtime (~2–4 MB).
   - *Wady:* Wymagałby konwersji pośredniej `PyTorch -> ONNX -> TF SavedModel -> TFLite`, co przy niestandardowych operacjach (np. `SpatialDropout2D`, adaptacyjny pooling) stwarza wysokie ryzyko błędów numerycznych i dryfu wag.
-- **Opcja A3 (Wybrana): ONNX Runtime Mobile (`.onnx`) z dynamiczną kwantyzacją INT8.**
+- **Opcja A3 (Wybrana): ONNX Runtime Mobile (`.onnx`) ze statyczną kwantyzacją QDQ INT8.**
   - *Zalety:* 
-    - Bezpośredni, oficjalnie wspierany eksport `torch.onnx.export` (opset 16).
-    - Rozmiar skwantyzowanego modelu INT8 wynosi zaledwie **1.17 MB** (redukcja o 74.6% z 4.61 MB FP32).
-    - Oficjalna biblioteka `com.microsoft.onnxruntime:onnxruntime-android` jest zoptymalizowana pod instrukcje ARM NEON i NNAPI.
-    - Zmierzona różnica numeryczna wyjść Softmax względem PyTorch wynosi $< 10^{-8}$ (parzystość perfekcyjna).
+    - Bezpośredni, oficjalnie wspierany eksport `torch.onnx.export` (opset 16) oraz statyczna kwantyzacja QDQ INT8 (`QuantFormat.QDQ`, bez operatora `ConvInteger(10)`).
+    - Rozmiar skwantyzowanego modelu INT8 wynosi ~1.18 MB (redukcja o ~74% z 4.61 MB FP32).
+    - Oficjalna biblioteka `com.microsoft.onnxruntime:onnxruntime-android` (1.17.1) jest zoptymalizowana pod instrukcje ARM NEON i zarządzana przez `ModelStrategyManager` (z bezpiecznym fallbackiem do FP32 w razie błędu ładowania).
 
 ---
 
@@ -46,11 +45,11 @@ Wymagania inżynieryjne i wyzwania:
   - *Wady:* Przestarzały model programowania na Androidzie, podatność na `NullPointerException`, brak wsparcia dla nowoczesnych przepływów reaktywnych (brak `Coroutines` / `Flow`).
 - **Opcja B2: Multiplatformowy Flutter / React Native.**
   - *Wady:* Wysoki narzut narzutu mostu (bridge) dla surowego strumienia audio PCM 22050 Hz oraz konieczność pisania natywnych modułów C++/JNI dla przetwarzania FFT.
-- **Opcja B3 (Wybrana): Natywny Kotlin + MVVM z Repository Pattern i StateFlow.**
+- **Opcja B3 (Wybrana): Natywna Java 17 + MVVM z Repository Pattern, LiveData oraz ExecutorService/Handler.**
   - *Zalety:*
-    - Nowoczesny standard Google dla platformy Android.
-    - Pełna kontrola nad pamięcią i czasem wykonania dzięki `Kotlin Coroutines` (`Dispatchers.IO` dla audio, `Dispatchers.Default` dla DSP i inferencji, `Dispatchers.Main` dla UI).
-    - Czysty podział odpowiedzialności: View (Activity/XML) -> ViewModel -> Repository -> Room / ONNX / AudioRecord.
+    - 100% czystej Javy 17 (zero kodu Kotlin) — prosta konserwacja, pełne wsparcie narzędziowe i brak narzutu runtime Kotlina.
+    - Pełna kontrola nad pamięcią i wielowątkowością dzięki dedykowanym pulom `ExecutorService` (dla nagrywania audio, DSP/inferencji ONNX oraz SQLite) oraz bezpiecznej komunikacji z wątkiem głównym przez `Handler(Looper.getMainLooper())` i `LiveData`.
+    - Czysty podział odpowiedzialności: View (`MainActivity`/XML) -> `MainViewModel` (`LiveData`) -> `DiagnosticRepository` -> `SQLiteOpenHelper` / `ModelStrategyManager` / `AudioRecord`.
 
 ---
 
@@ -61,7 +60,7 @@ Wymagania inżynieryjne i wyzwania:
 - **Opcja C2: Natywny kod C++ przez JNI / NDK.**
   - *Zalety:* Maksymalna wydajność obliczeniowa FFT.
   - *Wady:* Skomplikowany proces kompilacji krzyżowej pod różne architektury ABI (`arm64-v8a`, `armeabi-v7a`, `x86_64`), trudniejsze testowanie i debugowanie.
-- **Opcja C3 (Wybrana): Dedykowany, bezalokacyjny moduł DSP w czystym Kotlinie (`com.acoustichddsentinel.dsp`).**
+- **Opcja C3 (Wybrana): Dedykowany, bezalokacyjny moduł DSP w czystej Javie 17 (`com.acoustichddsentinel.dsp`).**
   - *Zalety:*
     - 100% determinizmu i zgodności z formułami matematycznymi z `ml/hdd_audio_encoder.py` (ADR-001).
     - Implementacja FFT Cooley-Tukey Radix-2 z oknem Hanna dla $N=1024$ i $HOP=256$.
@@ -111,7 +110,7 @@ android/
 │       │   │   ├── audio/           # AudioRecorder (AudioRecord 22050/44100 Hz), AudioChunk
 │       │   │   ├── data/            # DiagnosticDbHelper (SQLite), DiagnosticModel, DiagnosticRepository
 │       │   │   ├── dsp/             # AudioPreprocessor, MelFilterBank, StftTransformer, SpectrogramImageSaver, DspConstants
-│       │   │   ├── ml/              # AcousticClassifier (ONNX INT8), ClassificationResult
+│       │   │   ├── ml/              # ModelStrategyManager, LegacyCnnDetector, AlternativeCnnDetector, DiskFailureDetector, ClassificationResult (QDQ INT8 / FP32)
 │       │   │   └── ui/              # MainActivity, MainViewModel, DiagnosticAdapter, DiagnosticUiState
 │       │   └── res/                 # Layouty XML, stringi, kolory Material 3, rysunki XML
 │       └── test/                    # Testy jednostkowe AudioPreprocessorTest.java
@@ -119,7 +118,7 @@ android/
 ```
 
 ### 3.1. Niezmienniki techniczne aplikacji mobilnej
-1. **Model inferencyjny:** `best_hdd_cnn_model_int8.onnx` ładowany z `assets/` do sesji `OrtSession` z 2 wątkami roboczymi CPU.
+1. **Model inferencyjny:** `ModelStrategyManager` zarządzający detektorami (`LegacyCnnDetector` / `AlternativeCnnDetector`), ładujący `best_hdd_cnn_model_int8.onnx` (QDQ INT8, z fallbackiem do FP32) z `assets/` do sesji `OrtSession` z 2 wątkami roboczymi CPU.
 2. **Wejście modelu:** Tensor `(1, 3, 128, 259)` typu `float32` Channel-First:
    - Kanał 0: Log-Mel Spectrogram (dB),
    - Kanał 1: Delta (1. pochodna),
@@ -157,22 +156,22 @@ CREATE TABLE Diagnostics (
 ```mermaid
 flowchart TD
     subgraph UI ["Warstwa Prezentacji (UI & MVVM)"]
-        Activity["MainActivity (ViewBinding / Material 3)"]
-        ViewModel["MainViewModel (StateFlow & Coroutines)"]
-        Adapter["DiagnosticHistoryAdapter (RecyclerView)"]
+        Activity["MainActivity (Java 17 / Material 3)"]
+        ViewModel["MainViewModel (LiveData & ExecutorService/Handler)"]
+        Adapter["DiagnosticAdapter (RecyclerView)"]
         Activity --> ViewModel
-        ViewModel --> Activity
+        ViewModel -->|LiveData| Activity
         Activity --> Adapter
     end
 
     subgraph Domain ["Warstwa Biznesowa i Koordynacja"]
-        Repo["DiagnosticRepository"]
+        Repo["DiagnosticRepository (ExecutorService & Handler)"]
         ViewModel --> Repo
     end
 
     subgraph Hardware ["Komponent Hardware"]
         Mic["Mikrofon telefonu (AudioRecord)"]
-        Recorder["AudioRecorder (22050 Hz Mono, bufor 3s)"]
+        Recorder["AudioRecorder (22050/44100 Hz Mono, bufor 3s)"]
         Mic --> Recorder
         Recorder -->|66150 próbek PCM| ViewModel
     end
@@ -188,23 +187,23 @@ flowchart TD
     end
 
     subgraph ML ["Warstwa AI/ML (Urządzenie Brzegowe)"]
-        Classifier["AcousticClassifier (ONNX Runtime Mobile)"]
-        ModelAsset["Model INT8 w Assets: best_hdd_cnn_model_int8.onnx (1.17 MB)"]
-        ModelAsset -.-> Classifier
-        ZScore -->|Tensor (1, 3, 128, 259)| Classifier
-        Classifier -->|Klasa + Prawdopodobieństwa| ViewModel
+        Strategy["ModelStrategyManager (LegacyCnnDetector / AlternativeCnnDetector)"]
+        ModelAsset["Model QDQ INT8 w Assets: best_hdd_cnn_model_int8.onnx (+ fallback FP32)"]
+        ModelAsset -.-> Strategy
+        ZScore -->|Tensor (1, 3, 128, 259)| Strategy
+        Strategy -->|Klasa + Prawdopodobieństwa| ViewModel
     end
 
     subgraph Data ["Warstwa Trwałości Danych (Lokalna Persystencja)"]
-        RoomDB["AppDatabase (SQLite)"]
-        DAO["DiagnosticDao"]
-        Entity["Tabela: diagnostics"]
+        DbHelper["DiagnosticDbHelper (SQLiteOpenHelper)"]
+        Model["DiagnosticModel"]
+        Entity["Tabela: Diagnostics"]
 
-        Repo --> DAO
-        DAO --> RoomDB
-        RoomDB --> Entity
-        DAO -->|Flow List DiagnosticEntity| Repo
-        Repo -->|Flow List DiagnosticEntity| ViewModel
+        Repo --> DbHelper
+        DbHelper --> DbModel["SQLiteDatabase"]
+        DbModel --> Entity
+        DbHelper -->|List DiagnosticModel| Repo
+        Repo -->|RepositoryCallback via Handler| ViewModel
     end
 ```
 
@@ -236,12 +235,12 @@ Dokumentacja i kod aplikacji spełniają w 100% formalne wytyczne przedmiotu **A
 
 | Kryterium w karcie projektu | Wymaganie formalne | Realizacja w Acoustic HDD Sentinel | Status |
 | :--- | :--- | :--- | :---: |
-| **Język i środowisko** | Android Studio, Kotlin | Android Studio, Kotlin 1.9.23, Gradle 8.4, Java 17 | **SPEŁNIONE** |
+| **Język i środowisko** | Android Studio, Java / Kotlin (JVM) | Android Studio, Java 17 (100% czysta Java, 0 Kotlina), Gradle 8.4 | **SPEŁNIONE** |
 | **Minimalna wersja SDK** | Minimum API 26 | `minSdk = 26` (Android 8.0 Oreo), `targetSdk = 34` | **SPEŁNIONE** |
-| **Wzorzec architektoniczny** | MVVM lub równoważna | Czyste MVVM: Activity -> ViewModel (StateFlow) -> Repository | **SPEŁNIONE** |
-| **Komponent Hardware** | Co najmniej jeden (mikrofon/kamera) | Mikrofon urządzenia przez `AudioRecord` (22050 Hz 16-bit PCM Mono) | **SPEŁNIONE** |
-| **Trwałe dane** | SQLite | Android Jetpack Room (SQLite ORM) z tabelą `diagnostics` | **SPEŁNIONE** |
-| **AI / Machine Learning** | Obowiązkowy moduł AI rozwiązujący problem | Własna sieć 2D CNN w ONNX Runtime Mobile (INT8, F1 = 84.6%) | **SPEŁNIONE** |
+| **Wzorzec architektoniczny** | MVVM lub równoważna | Czyste MVVM: `MainActivity` -> `MainViewModel` (`LiveData`, `ExecutorService`/`Handler`) -> `DiagnosticRepository` | **SPEŁNIONE** |
+| **Komponent Hardware** | Co najmniej jeden (mikrofon/kamera) | Mikrofon urządzenia przez `AudioRecord` (22050/44100 Hz 16-bit PCM Mono) | **SPEŁNIONE** |
+| **Trwałe dane** | SQLite | Natywny `SQLiteOpenHelper` (`DiagnosticDbHelper`) z tabelą `Diagnostics` | **SPEŁNIONE** |
+| **AI / Machine Learning** | Obowiązkowy moduł AI rozwiązujący problem | Własna sieć 2D CNN w ONNX Runtime Mobile (`ModelStrategyManager`, QDQ INT8, F1 = 84.6%) | **SPEŁNIONE** |
 | **Tryb OFFLINE** | Bezpieczeństwo i niezawodność | 100% offline, brak uprawnień `INTERNET` w `AndroidManifest.xml` | **SPEŁNIONE** |
 | **Etap M2 Workflow** | Architektura + ADR + Plan | ADR-001 (DSP) oraz ADR-002 (Aplikacja mobilna) w katalogu `docx/adr/` | **SPEŁNIONE** |
 
@@ -252,7 +251,7 @@ Dokumentacja i kod aplikacji spełniają w 100% formalne wytyczne przedmiotu **A
 ### Pozytywne (+)
 - **Błyskawiczna inferencja:** Czas pełnego badania (3s nagrania + ~18ms DSP + ~12ms inferencji ONNX INT8) wynosi poniżej 35 ms od zakończenia nagrywania.
 - **Niezawodność w warunkach polowych:** Aplikacja działa bez konieczności połączenia z Internetem, Wi-Fi czy stacją bazową GSM.
-- **Zgodność matematyczna z ADR-001:** Dedykowany preprocessor w Kotlinie generuje tensory identyczne z tymi, na których trenowano model produkcyjny w PyTorch.
+- **Zgodność matematyczna z ADR-001:** Dedykowany preprocessor w czystej Javie 17 generuje tensory identyczne z tymi, na których trenowano model produkcyjny w PyTorch.
 - **Lekka dystrybucja APK:** Cała aplikacja wraz z modelem i zasobami mieści się w pliku APK poniżej 15 MB.
 
 ### Ryzyka (-) i Mitygacja

@@ -18,9 +18,11 @@ Zgodność z ADR-001:
 """
 
 import os
+import re
 import sys
 import random
 import shutil
+import argparse
 from pathlib import Path
 from typing import Tuple, List, Dict, Callable, Optional
 import numpy as np
@@ -30,7 +32,6 @@ from tqdm import tqdm
 import warnings
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-os.chdir(PROJECT_ROOT)
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 if str(PROJECT_ROOT / "ml") not in sys.path:
@@ -41,8 +42,8 @@ warnings.filterwarnings("ignore")
 # =====================================================================
 # 1. KONFIGURACJA PIPELINE'U
 # =====================================================================
-INPUT_DIR = Path("dataset_categorized")
-OUTPUT_DIR = Path("dataset_encoded")
+INPUT_DIR = PROJECT_ROOT / "dataset_categorized"
+OUTPUT_DIR = PROJECT_ROOT / "dataset_encoded"
 
 # Proporcje podziału plików źródłowych (Zero Data Leakage)
 SPLIT_RATIOS = (0.68, 0.14, 0.18)     # (train, validate, test)
@@ -56,7 +57,6 @@ HOP_LENGTH = 256
 N_MELS = 128
 FMIN = 50.0
 FMAX = 10000.0
-TRIM_DB = 30.0
 
 AUDIO_EXTENSIONS = {".wav", ".mp3", ".flac", ".ogg"}
 
@@ -234,10 +234,33 @@ def slice_waveform(
     return chunks
 
 
-def split_files(input_dir: Path, ratios: Tuple[float, float, float] = SPLIT_RATIOS, seed: int = RANDOM_SEED) -> Dict[str, List[Tuple[Path, str]]]:
-    """Dzieli zbiór na poziomie całych plików źródłowych (Zero Data Leakage)."""
-    random.seed(seed)
-    np.random.seed(seed)
+def extract_recording_group_key(path: Path) -> str:
+    """
+    Wyodrębnia kanoniczny klucz grupy fizycznego nagrania/źródła (np. Freesound ID lub bazę nazwy
+    bez przyrostków _partN / _loadN / _loop_N / _vN / _chunkN), aby wszystkie fragmenty
+    tego samego nagrania trafiały wyłącznie do jednego splitu (Zero Data Leakage).
+    """
+    stem = path.stem.lower()
+    fs_match = re.search(r"freesound_(\d+)", stem)
+    if fs_match:
+        return f"freesound_{fs_match.group(1)}"
+
+    # Usunięcie typowych sufiksów segmentacji jednego nagrania lub augmentacji
+    base = re.sub(r"(_part\d+|_load\d+|_loop_?\d+|_loop|_v\d+|_chunk\d+)$", "", stem)
+    base = re.sub(r"(_mp3|_m4a)$", "", base)
+    return base
+
+
+def split_files(
+    input_dir: Path,
+    ratios: Tuple[float, float, float] = SPLIT_RATIOS,
+    seed: int = RANDOM_SEED
+) -> Dict[str, List[Tuple[Path, str]]]:
+    """
+    Dzieli zbiór na poziomie grup fizycznych nagrań źródłowych (Group Split — Zero Data Leakage).
+    Gwarantuje rozłączność kluczy grup między train, validate i test.
+    """
+    rng = random.Random(seed)
 
     classes = [d.name for d in input_dir.iterdir() if d.is_dir()]
     classes.sort()
@@ -246,29 +269,46 @@ def split_files(input_dir: Path, ratios: Tuple[float, float, float] = SPLIT_RATI
 
     for cls in classes:
         cls_dir = input_dir / cls
-        files = [p for p in cls_dir.iterdir() if p.suffix.lower() in AUDIO_EXTENSIONS]
+        files = [p for p in cls_dir.rglob("*") if p.is_file() and p.suffix.lower() in AUDIO_EXTENSIONS]
         files.sort()
-        random.shuffle(files)
 
-        n = len(files)
-        n_train = int(n * ratios[0])
-        n_val = int(n * ratios[1])
+        groups: Dict[str, List[Path]] = {}
+        for f in files:
+            gkey = extract_recording_group_key(f)
+            groups.setdefault(gkey, []).append(f)
 
-        # Gwarancja reprezentacji rzadkich klas w zbiorze testowym
-        if n >= 3 and (n - (n_train + n_val)) == 0:
-            if n_train > 1:
+        group_keys = sorted(groups.keys())
+        rng.shuffle(group_keys)
+
+        n_groups = len(group_keys)
+        n_train = int(n_groups * ratios[0])
+        n_val = int(n_groups * ratios[1])
+
+        # Gwarancja reprezentacji rzadkich klas w zbiorze testowym i walidacyjnym
+        if n_groups >= 3:
+            if (n_groups - (n_train + n_val)) == 0 and n_train > 1:
+                n_train -= 1
+            if n_val == 0 and n_train > 1:
+                n_val = 1
                 n_train -= 1
 
-        train_files = files[:n_train]
-        val_files = files[n_train:n_train + n_val]
-        test_files = files[n_train + n_val:]
+        train_keys = group_keys[:n_train]
+        val_keys = group_keys[n_train:n_train + n_val]
+        test_keys = group_keys[n_train + n_val:]
 
-        for f in train_files:
-            splits["train"].append((f, cls))
-        for f in val_files:
-            splits["validate"].append((f, cls))
-        for f in test_files:
-            splits["test"].append((f, cls))
+        assert not (set(train_keys) & set(val_keys))
+        assert not (set(train_keys) & set(test_keys))
+        assert not (set(val_keys) & set(test_keys))
+
+        for k in train_keys:
+            for f in groups[k]:
+                splits["train"].append((f, cls))
+        for k in val_keys:
+            for f in groups[k]:
+                splits["validate"].append((f, cls))
+        for k in test_keys:
+            for f in groups[k]:
+                splits["test"].append((f, cls))
 
     return splits
 
@@ -339,4 +379,9 @@ def process_dataset(
 
 
 if __name__ == "__main__":
-    process_dataset()
+    parser = argparse.ArgumentParser(description="Enkoder audio do tensorów .npy (ADR-001).")
+    parser.add_argument("--input-dir", type=str, default=str(INPUT_DIR), help="Katalog wejściowy dataset_categorized")
+    parser.add_argument("--output-dir", type=str, default=str(OUTPUT_DIR), help="Katalog wyjściowy dataset_encoded")
+    args = parser.parse_args()
+
+    process_dataset(input_dir=Path(args.input_dir), output_dir=Path(args.output_dir))

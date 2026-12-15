@@ -15,32 +15,65 @@ Weryfikuje:
 
 import os
 import sys
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
+
+def _find_git_common_root(base_dir: Path) -> Path:
+    try:
+        res = subprocess.run(
+            ["git", "rev-parse", "--git-common-dir"],
+            cwd=str(base_dir),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        common_dir = Path(res.stdout.strip())
+        if not common_dir.is_absolute():
+            common_dir = (base_dir / common_dir).resolve()
+        return common_dir.parent
+    except Exception:
+        return base_dir
+
+
 # Auto-dispatch to project virtualenv if running in system Python lacking dependencies
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
+_COMMON_ROOT = _find_git_common_root(_PROJECT_ROOT)
 _VENV_PYTHON = _PROJECT_ROOT / ".venv" / "bin" / "python"
+if not _VENV_PYTHON.exists():
+    _VENV_PYTHON = _COMMON_ROOT / ".venv" / "bin" / "python"
 if _VENV_PYTHON.exists() and Path(sys.executable).resolve() != _VENV_PYTHON.resolve():
     try:
         import numpy
+        import torch
     except ImportError:
-        import subprocess
         sys.exit(subprocess.call([str(_VENV_PYTHON)] + sys.argv))
 
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.data import TensorDataset, DataLoader
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(PROJECT_ROOT))
-sys.path.insert(0, str(PROJECT_ROOT / "ml"))
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+if str(PROJECT_ROOT / "ml") not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT / "ml"))
 
 from ml.model_cnn import build_hdd_cnn_model, AcousticHddSentinelCNN
-from ml.train_cnn import SubCenterArcMarginLoss, compute_orthogonality_loss, spherical_kmeans
+from ml.dataset_pytorch import calibrate_open_set_prototypes
+from ml.train_cnn import (
+    SubCenterArcMarginLoss,
+    compute_orthogonality_loss,
+    spherical_kmeans,
+    train_one_epoch,
+    evaluate_epoch,
+)
 from ml.hybrid_acoustic_sentinel import HybridAcousticSentinel
-from ml.hdd_audio_encoder import TARGET_SR
+from ml.hdd_audio_encoder import TARGET_SR, split_files, extract_recording_group_key
 
 
 class TestSmpcArchitecture(unittest.TestCase):
@@ -168,7 +201,9 @@ class TestSmpcArchitecture(unittest.TestCase):
     def test_hybrid_sentinel_scratching_smpc_validation(self):
         """Weryfikuje, że Gałąź D w HybridAcousticSentinel prawidłowo waliduje cechy scratching."""
         weights_path = PROJECT_ROOT / "training_output" / "best_hdd_cnn_model.pt"
-        sentinel = HybridAcousticSentinel(model_weights_path=str(weights_path))
+        if not weights_path.exists():
+            weights_path = _COMMON_ROOT / "training_output" / "best_hdd_cnn_model.pt"
+        sentinel = HybridAcousticSentinel(model_weights_path=str(weights_path) if weights_path.exists() else None)
 
         # 1. Czysty szum o szerokim spektrum (np. wentylator) nie może być oznaczony jako scratching
         np.random.seed(42)
@@ -176,6 +211,117 @@ class TestSmpcArchitecture(unittest.TestCase):
         res_noise = sentinel.diagnose_chunk(white_noise)
         self.assertFalse(res_noise["is_anomaly"])
         self.assertIn(res_noise["decision"], ["ambient_pc", "normal"])
+
+    def test_smpc_embedded_head_forward_and_training_loop(self):
+        """Weryfikuje wbudowaną głowicę SMPC (4, M, 128) w forward(), przepływ gradientów oraz train/eval."""
+        torch.manual_seed(123)
+        smpc_model = build_hdd_cnn_model(
+            num_classes=4,
+            dropout_rate=0.2,
+            use_smpc_head=True,
+            smpc_subcenters=3,
+            smpc_scale=16.0,
+        ).to(self.device)
+        self.assertTrue(bool(smpc_model.use_smpc_head.item()))
+        self.assertEqual(smpc_model.smpc_prototypes.shape, (4, 3, 128))
+
+        x = torch.randn(4, 3, 128, 259)
+        y = torch.tensor([0, 1, 2, 3], dtype=torch.long)
+
+        criterion = SubCenterArcMarginLoss(scale=16.0, margin=0.25, label_smoothing=0.03)
+        optimizer = torch.optim.AdamW([
+            {"params": [p for n, p in smpc_model.named_parameters() if p.requires_grad and n != "smpc_prototypes"], "lr": 1e-3},
+            {"params": [smpc_model.smpc_prototypes], "lr": 1e-2, "weight_decay": 0.0},
+        ])
+
+        before_protos = smpc_model.smpc_prototypes.detach().clone()
+        loader = DataLoader(TensorDataset(x, y), batch_size=4, shuffle=False)
+        loss, acc = train_one_epoch(smpc_model, loader, criterion, optimizer, self.device)
+        self.assertTrue(np.isfinite(loss))
+        self.assertGreaterEqual(acc, 0.0)
+        self.assertFalse(torch.allclose(before_protos, smpc_model.smpc_prototypes.detach()))
+        self.assertIsNone(smpc_model.predictions.weight.grad)
+
+        val_loss, val_acc, y_true, y_pred = evaluate_epoch(smpc_model, loader, criterion, self.device)
+        self.assertTrue(np.isfinite(val_loss))
+        self.assertEqual(y_true.shape, (4,))
+        self.assertEqual(y_pred.shape, (4,))
+
+    def test_smpc_checkpoint_backward_compatibility(self):
+        """Weryfikuje ładowanie starych checkpointów bez SMPC oraz checkpointów SMPC przez model bazowy."""
+        legacy_state = {
+            k: v for k, v in self.model.state_dict().items()
+            if k not in ("use_smpc_head", "smpc_scale", "smpc_prototypes")
+        }
+        reloaded_legacy = build_hdd_cnn_model(num_classes=4)
+        reloaded_legacy.load_state_dict(legacy_state, strict=True)
+        self.assertFalse(bool(reloaded_legacy.use_smpc_head.item()))
+
+        smpc_model = build_hdd_cnn_model(num_classes=4, use_smpc_head=True, smpc_subcenters=4, smpc_scale=16.0)
+        smpc_model.eval()
+        # Symulacja eksportu w export_model.py: bazowy AcousticHddSentinelCNN + load_state_dict(strict=False)
+        export_target = AcousticHddSentinelCNN(num_classes=4)
+        export_target.load_state_dict(smpc_model.state_dict(), strict=False)
+        export_target.eval()
+        self.assertTrue(bool(export_target.use_smpc_head.item()))
+        self.assertEqual(export_target.smpc_prototypes.shape, (4, 4, 128))
+
+        dummy = torch.randn(2, 3, 128, 259)
+        with torch.no_grad():
+            self.assertTrue(torch.allclose(smpc_model(dummy), export_target(dummy), atol=1e-6))
+
+    def test_ood_calibration_without_specaugment_and_group_split(self):
+        """Weryfikuje kalibrację OOD bez SpecAugment oraz grupowy podział split_files (0 przecieku)."""
+        classes = ["beeping", "clicking", "normal", "scratching"]
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            ds_dir = tmp_path / "dataset_encoded"
+            rng = np.random.default_rng(7)
+            for split in ("train", "validate"):
+                for cls in classes:
+                    cls_dir = ds_dir / split / cls
+                    cls_dir.mkdir(parents=True, exist_ok=True)
+                    for i in range(3):
+                        arr = rng.normal(0.0, 1.0, size=(128, 259, 3)).astype(np.float32)
+                        np.save(cls_dir / f"sample_{i}.npy", arr)
+
+            smpc_model = build_hdd_cnn_model(num_classes=4, use_smpc_head=True, smpc_subcenters=2)
+            calib_res = calibrate_open_set_prototypes(
+                model=smpc_model,
+                dataset_dir=ds_dir,
+                classes=classes,
+                batch_size=4,
+                device="cpu",
+                use_smpc=True,
+                smpc_subcenters=2,
+                spherical_kmeans_fn=spherical_kmeans,
+            )
+            self.assertFalse(calib_res["train_augment"])
+            self.assertFalse(calib_res["val_augment"])
+            self.assertTrue(bool(smpc_model.use_open_set.item()))
+            self.assertAlmostEqual(float(smpc_model.gamma.item()), 12.0, places=5)
+            self.assertGreaterEqual(float(smpc_model.fault_thresholds.min().item()), 0.35 - 1e-6)
+            self.assertLessEqual(float(smpc_model.fault_thresholds.max().item()), 0.65 + 1e-6)
+
+            # Test grupowania split_files po kluczu fizycznego nagrania
+            cat_dir = tmp_path / "dataset_categorized"
+            for cls in classes:
+                (cat_dir / cls).mkdir(parents=True, exist_ok=True)
+                (cat_dir / cls / "freesound_99999_copyA.wav").write_bytes(b"RIFF")
+                (cat_dir / cls / "freesound_99999_copyB.wav").write_bytes(b"RIFF")
+                (cat_dir / cls / "study_HGST_idle_part1.wav").write_bytes(b"RIFF")
+                (cat_dir / cls / "study_HGST_idle_part2.wav").write_bytes(b"RIFF")
+                (cat_dir / cls / "independent_drive_a.wav").write_bytes(b"RIFF")
+                (cat_dir / cls / "independent_drive_b.wav").write_bytes(b"RIFF")
+
+            splits = split_files(cat_dir)
+            groups_by_split = {
+                s: {f"{lbl}:{extract_recording_group_key(p)}" for p, lbl in flist}
+                for s, flist in splits.items()
+            }
+            self.assertEqual(len(groups_by_split["train"] & groups_by_split["validate"]), 0)
+            self.assertEqual(len(groups_by_split["train"] & groups_by_split["test"]), 0)
+            self.assertEqual(len(groups_by_split["validate"] & groups_by_split["test"]), 0)
 
 
 if __name__ == "__main__":

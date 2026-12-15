@@ -8,9 +8,10 @@ Zawiera implementację SpecAugment (Time & Frequency Masking) oraz ważenie klas
 """
 
 from pathlib import Path
-from typing import List, Tuple, Dict, Optional, Union
+from typing import List, Tuple, Dict, Optional, Union, Callable
 import numpy as np
 import torch
+import torch.nn.functional as F
 from torch.utils.data import Dataset, DataLoader
 from sklearn.utils.class_weight import compute_class_weight
 
@@ -221,6 +222,192 @@ def create_pytorch_dataloaders(
     )
 
     return train_loader, val_loader, test_loader, classes, class_weights
+
+
+def _extract_features_by_class(
+    model: torch.nn.Module,
+    loader: DataLoader,
+    device: torch.device,
+    fault_indices: List[int]
+) -> Dict[int, torch.Tensor]:
+    """Ekstrahuje wektory cech 128-d dla zadanych klas bez gradientów i bez augmentacji."""
+    features_by_cls: Dict[int, List[torch.Tensor]] = {idx: [] for idx in fault_indices}
+    with torch.no_grad():
+        for x_b, y_b in loader:
+            x_b = x_b.to(device, non_blocking=True)
+            f_b = model.extract_features(x_b).detach().cpu()
+            for i in range(f_b.shape[0]):
+                lbl = int(y_b[i].item())
+                if lbl in features_by_cls:
+                    features_by_cls[lbl].append(f_b[i])
+    return {
+        idx: (torch.stack(feats, dim=0) if feats else torch.empty((0, 128), dtype=torch.float32))
+        for idx, feats in features_by_cls.items()
+    }
+
+
+def calibrate_open_set_prototypes(
+    model: torch.nn.Module,
+    dataset_dir: Optional[Union[str, Path]] = None,
+    train_files: Optional[List[Path]] = None,
+    train_labels: Optional[List[int]] = None,
+    val_files: Optional[List[Path]] = None,
+    val_labels: Optional[List[int]] = None,
+    classes: Optional[List[str]] = None,
+    batch_size: int = 32,
+    num_workers: int = 0,
+    device: Optional[Union[str, torch.device]] = None,
+    percentile: float = 5.0,
+    threshold_min: float = 0.35,
+    threshold_max: float = 0.65,
+    gamma: float = 12.0,
+    use_smpc: Optional[bool] = None,
+    smpc_subcenters: Optional[int] = None,
+    spherical_kmeans_fn: Optional[Callable[[torch.Tensor, int], torch.Tensor]] = None,
+) -> Dict[str, object]:
+    """
+    Wspólna funkcja kalibracji OOD (Open-Set Prototype Rejection) dla modelu klasycznego i SMPC:
+    - Używa osobnego loadera train BEZ SpecAugment (is_training=False, augment=False) do centroidów.
+    - Używa czystego loadera validate (is_training=False, augment=False) do wyznaczenia progów OOD.
+    - Stosuje jedną spójną formułę clampowania progów [0.35, 0.65] oraz gamma=12.0.
+    """
+    if device is None:
+        resolved_device = next(model.parameters()).device if any(True for _ in model.parameters()) else torch.device("cpu")
+    else:
+        resolved_device = torch.device(device)
+
+    if train_files is None or train_labels is None or val_files is None or val_labels is None:
+        if dataset_dir is None:
+            raise ValueError("Wymagane dataset_dir lub jawne listy train_files/val_files do kalibracji OOD.")
+        ds_path = Path(dataset_dir)
+        discovered_classes, t_files, t_labels = discover_classes_and_files(ds_path / "train", expected_classes=classes)
+        if classes is None:
+            classes = discovered_classes
+        _, v_files, v_labels = discover_classes_and_files(ds_path / "validate", expected_classes=classes)
+        train_files = t_files if train_files is None else train_files
+        train_labels = t_labels if train_labels is None else train_labels
+        val_files = v_files if val_files is None else val_files
+        val_labels = v_labels if val_labels is None else val_labels
+
+    if classes is None:
+        classes = ["beeping", "clicking", "normal", "scratching"]
+
+    # Osobne loadery kalibracyjne BEZ SpecAugment
+    train_clean_ds = HddNpyDataset(train_files, train_labels, is_training=False, augment=False, preload=True)
+    val_clean_ds = HddNpyDataset(val_files, val_labels, is_training=False, augment=False, preload=True)
+    assert not train_clean_ds.augment and not val_clean_ds.augment
+
+    pin_mem = torch.cuda.is_available() and resolved_device.type == "cuda"
+    train_clean_loader = DataLoader(
+        train_clean_ds, batch_size=batch_size, shuffle=False, num_workers=num_workers, pin_memory=pin_mem
+    )
+    val_clean_loader = DataLoader(
+        val_clean_ds, batch_size=batch_size, shuffle=False, num_workers=num_workers, pin_memory=pin_mem
+    )
+
+    was_training = model.training
+    model.eval()
+    model.to(resolved_device)
+
+    fault_names = ("beeping", "clicking", "scratching")
+    fault_indices = [classes.index(c) for c in fault_names if c in classes]
+    if len(fault_indices) != 3:
+        fault_indices = [0, 1, 3]
+
+    train_feats = _extract_features_by_class(model, train_clean_loader, resolved_device, fault_indices)
+    val_feats = _extract_features_by_class(model, val_clean_loader, resolved_device, fault_indices)
+
+    if use_smpc is None:
+        is_smpc = bool(hasattr(model, "use_smpc_head") and bool(model.use_smpc_head.item()))
+    else:
+        is_smpc = bool(use_smpc)
+
+    if smpc_subcenters is None:
+        smpc_subcenters = int(getattr(model, "smpc_subcenters", 3))
+
+    q = max(0.0, min(1.0, float(percentile) / 100.0))
+
+    if is_smpc:
+        prototypes = torch.zeros((len(fault_indices), smpc_subcenters, 128), dtype=torch.float32)
+        thresholds = torch.zeros(len(fault_indices), dtype=torch.float32)
+        for i, f_idx in enumerate(fault_indices):
+            t_f = train_feats[f_idx]
+            v_f = val_feats[f_idx]
+            has_trained_smpc = (
+                hasattr(model, "smpc_prototypes")
+                and model.smpc_prototypes.ndim == 3
+                and model.smpc_prototypes.shape[0] > f_idx
+                and model.smpc_prototypes.shape[1] == smpc_subcenters
+                and model.smpc_prototypes.data[f_idx].abs().sum().item() > 0
+            )
+            if has_trained_smpc:
+                sub_centers = F.normalize(model.smpc_prototypes.data[f_idx].detach().cpu(), p=2, dim=-1)
+            elif t_f.shape[0] > 0 and spherical_kmeans_fn is not None:
+                sub_centers = F.normalize(
+                    spherical_kmeans_fn(F.normalize(t_f, p=2, dim=1), smpc_subcenters),
+                    p=2,
+                    dim=-1,
+                )
+            else:
+                sub_centers = torch.zeros((smpc_subcenters, 128), dtype=torch.float32)
+
+            prototypes[i] = sub_centers
+            eval_f = v_f if v_f.shape[0] > 0 else t_f
+            if eval_f.shape[0] > 0 and sub_centers.abs().sum().item() > 0:
+                eval_norm = F.normalize(eval_f, p=2, dim=1)
+                sims_m = torch.matmul(eval_norm, sub_centers.t())
+                sims, _ = torch.max(sims_m, dim=-1)
+                raw_thresh = float(torch.quantile(sims, q).item()) - 0.05
+                thresh = max(threshold_min, min(threshold_max, raw_thresh))
+            else:
+                thresh = threshold_min
+            thresholds[i] = thresh
+            cls_name = classes[f_idx] if f_idx < len(classes) else f"class_{f_idx}"
+            print(
+                f"  - Prototyp SMPC (M={smpc_subcenters}) {cls_name:12s}: "
+                f"train={t_f.shape[0]}, val={v_f.shape[0]}, próg: {thresh:.3f}"
+            )
+    else:
+        prototypes = torch.zeros((len(fault_indices), 128), dtype=torch.float32)
+        thresholds = torch.zeros(len(fault_indices), dtype=torch.float32)
+        for i, f_idx in enumerate(fault_indices):
+            t_f = train_feats[f_idx]
+            v_f = val_feats[f_idx]
+            if t_f.shape[0] > 0:
+                t_norm = F.normalize(t_f, p=2, dim=1)
+                centroid = F.normalize(t_norm.mean(dim=0, keepdim=True), p=2, dim=1).squeeze(0)
+            else:
+                centroid = torch.zeros(128, dtype=torch.float32)
+            prototypes[i] = centroid
+
+            eval_f = v_f if v_f.shape[0] > 0 else t_f
+            if eval_f.shape[0] > 0 and centroid.abs().sum().item() > 0:
+                eval_norm = F.normalize(eval_f, p=2, dim=1)
+                sims = torch.matmul(eval_norm, centroid)
+                raw_thresh = float(torch.quantile(sims, q).item()) - 0.05
+                thresh = max(threshold_min, min(threshold_max, raw_thresh))
+            else:
+                thresh = threshold_min
+            thresholds[i] = thresh
+            cls_name = classes[f_idx] if f_idx < len(classes) else f"class_{f_idx}"
+            print(
+                f"  - Prototyp {cls_name:12s}: "
+                f"train={t_f.shape[0]}, val={v_f.shape[0]}, próg cosinusowy: {thresh:.3f}"
+            )
+
+    if prototypes.abs().sum().item() > 0:
+        model.set_fault_prototypes(prototypes.to(resolved_device), thresholds.to(resolved_device), gamma=gamma)
+
+    if was_training:
+        model.train()
+
+    return {
+        "prototypes": prototypes,
+        "thresholds": thresholds,
+        "gamma": float(gamma),
+        "train_augment": train_clean_ds.augment,
+        "val_augment": val_clean_ds.augment,
+    }
 
 
 if __name__ == "__main__":

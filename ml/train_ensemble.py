@@ -30,36 +30,22 @@ import torch.nn.functional as F
 from torch.optim.lr_scheduler import ReduceLROnPlateau
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-os.chdir(PROJECT_ROOT)
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 current_dir = Path(__file__).resolve().parent
 if str(current_dir) not in sys.path:
     sys.path.insert(0, str(current_dir))
 
-from model_cnn import build_hdd_cnn_model, AcousticHddSentinelCNN, INPUT_SHAPE
+from model_cnn import build_hdd_cnn_model, AcousticHddSentinelCNN, FusedEnsemblePyTorch, INPUT_SHAPE
 from dataset_pytorch import (
     resolve_dataset_dir,
     discover_classes_and_files,
     compute_balanced_class_weights,
+    calibrate_open_set_prototypes,
     HddNpyDataset,
 )
 from train_cnn import plot_and_save_confusion_matrix, train_one_epoch, evaluate_epoch
 from torch.utils.data import DataLoader
-
-
-class FusedEnsemblePyTorch(nn.Module):
-    """Fuzja N modeli w jeden moduł PyTorch uśredniający prawdopodobieństwa Softmax."""
-    def __init__(self, models: List[nn.Module]):
-        super().__init__()
-        self.models = nn.ModuleList(models)
-
-    def forward(self, x: torch.Tensor, return_logits: bool = False) -> torch.Tensor:
-        probs = [m(x, return_logits=False) for m in self.models]
-        avg_prob = torch.stack(probs, dim=0).mean(dim=0)
-        if return_logits:
-            return torch.log(avg_prob + 1e-9)
-        return avg_prob
 
 
 def evaluate_predictions(
@@ -141,39 +127,24 @@ def train_single_ensemble_member(
     model.load_state_dict(state_to_load)
     model.eval()
 
-    # Kalibracja prototypów Open-Set OOD dla członka komitetu
-    print("  -> Kalibracja prototypów Open-Set OOD...")
-    all_features = []
-    all_targets = []
-    with torch.no_grad():
-        for x_b, y_b in train_loader:
-            x_b = x_b.to(device)
-            f_b = model.extract_features(x_b)
-            all_features.append(f_b.cpu())
-            all_targets.append(y_b.cpu())
-
-    all_f = torch.cat(all_features, dim=0)
-    all_t = torch.cat(all_targets, dim=0)
-
-    # Indeksy klas uszkodzeń: beeping (0), clicking (1), scratching (3)
-    fault_indices = [0, 1, 3]
-    prototypes = torch.zeros((3, 128), dtype=torch.float32)
-    thresholds = torch.zeros(3, dtype=torch.float32)
-
-    for i, f_idx in enumerate(fault_indices):
-        mask = (all_t == f_idx)
-        class_f = all_f[mask]
-        class_f_norm = F.normalize(class_f, p=2, dim=1)
-        centroid = class_f_norm.mean(dim=0)
-        centroid = F.normalize(centroid.unsqueeze(0), p=2, dim=1).squeeze(0)
-        prototypes[i] = centroid
-
-        sims = torch.matmul(class_f_norm, centroid)
-        thresh = torch.quantile(sims, 0.05).item()
-        thresh = max(0.35, min(0.65, thresh - 0.05))
-        thresholds[i] = thresh
-
-    model.set_fault_prototypes(prototypes.to(device), thresholds.to(device), gamma=12.0)
+    # Kalibracja prototypów Open-Set OOD bez SpecAugment (wspólna funkcja z dataset_pytorch.py)
+    print("  -> Kalibracja prototypów Open-Set OOD (bez SpecAugment)...")
+    calibrate_open_set_prototypes(
+        model=model,
+        train_files=train_files,
+        train_labels=train_labels,
+        val_files=val_files,
+        val_labels=val_labels,
+        classes=class_names,
+        batch_size=batch_size,
+        num_workers=2,
+        device=device,
+        percentile=5.0,
+        threshold_min=0.35,
+        threshold_max=0.65,
+        gamma=12.0,
+        use_smpc=False,
+    )
     checkpoint_data = {
         "seed": seed,
         "state_dict": model.state_dict(),
@@ -209,21 +180,20 @@ def run_ensemble_pipeline(
     _, val_files, val_labels = discover_classes_and_files(val_dir, expected_classes=classes)
     _, test_files, test_labels = discover_classes_and_files(test_dir, expected_classes=classes)
 
-    class_weights = compute_balanced_class_weights(train_labels, num_classes=len(classes))
+    class_weights = compute_balanced_class_weights(train_labels, num_classes=len(classes), classes=classes)
 
-    models_dir = output_dir / "models"
+    output_dir.mkdir(parents=True, exist_ok=True)
     trained_models = []
     y_test = np.array(test_labels)
 
-    # Wczytanie próbek testowych do pamięci
-    X_test_np = np.stack([np.load(f).astype(np.float32) for f in test_files], axis=0)
-    X_test_t = torch.from_numpy(X_test_np).to(device)
+    test_ds = HddNpyDataset(test_files, test_labels, is_training=False, augment=False)
+    test_loader = DataLoader(test_ds, batch_size=batch_size, shuffle=False, num_workers=2)
 
     individual_metrics = {}
     model_probabilities = []
 
-    for seed in seeds:
-        m_path = models_dir / f"ensemble_model_seed_{seed}.pt"
+    for idx, seed in enumerate(seeds, start=1):
+        m_path = output_dir / f"ensemble_model_{idx}_seed_{seed}.pt"
         model = train_single_ensemble_member(
             seed=seed,
             epochs=epochs,
@@ -240,8 +210,11 @@ def run_ensemble_pipeline(
         )
         trained_models.append(model)
 
+        probs_batches = []
         with torch.no_grad():
-            probs = model(X_test_t, return_logits=False).cpu().numpy()
+            for x_b, _ in test_loader:
+                probs_batches.append(model(x_b.to(device), return_logits=False).cpu().numpy())
+        probs = np.concatenate(probs_batches, axis=0)
         model_probabilities.append(probs)
 
         metrics = evaluate_predictions(y_test, probs, classes)
@@ -252,10 +225,15 @@ def run_ensemble_pipeline(
     ensemble_probs = np.mean(model_probabilities, axis=0)
     ensemble_metrics = evaluate_predictions(y_test, ensemble_probs, classes)
 
-    # Zapis zfuzowanego modelu
+    # Zapis zfuzowanego modelu zgodnie ze ścieżką AGENTS.md
     fused_model = FusedEnsemblePyTorch(trained_models)
-    fused_path = models_dir / "fused_ensemble_model.pt"
-    torch.save(fused_model.state_dict(), fused_path)
+    fused_path = output_dir / "fused_ensemble_model.pt"
+    torch.save({
+        "state_dict": fused_model.state_dict(),
+        "seeds": seeds,
+        "classes": classes,
+        "num_classes": len(classes),
+    }, fused_path)
     print(f"\n[OK] Zfuzowany model komitetu zapisany do: {fused_path}")
 
     # Podsumowanie
@@ -290,13 +268,17 @@ def main():
     parser.add_argument("--epochs", type=int, default=30)
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--lr", type=float, default=1e-3)
-    parser.add_argument("--output-dir", type=str, default="ensemble_output_pytorch")
+    parser.add_argument("--dataset-dir", type=str, default=str(PROJECT_ROOT / "dataset_encoded"))
+    parser.add_argument("--output-dir", type=str, default=str(PROJECT_ROOT / "training_output"))
     args = parser.parse_args()
 
-    ds_dir = resolve_dataset_dir()
+    ds_dir = resolve_dataset_dir(args.dataset_dir)
+    out_dir = Path(args.output_dir)
+    if not out_dir.is_absolute():
+        out_dir = PROJECT_ROOT / out_dir
     run_ensemble_pipeline(
         dataset_dir=ds_dir,
-        output_dir=Path(args.output_dir),
+        output_dir=out_dir,
         seeds=args.seeds,
         epochs=args.epochs,
         batch_size=args.batch_size,

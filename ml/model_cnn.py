@@ -33,12 +33,16 @@ class AcousticHddSentinelCNN(nn.Module):
         self,
         num_classes: int = DEFAULT_NUM_CLASSES,
         dropout_rate: float = 0.3,
-        input_shape: Tuple[int, int, int] = INPUT_SHAPE_PT
+        input_shape: Tuple[int, int, int] = INPUT_SHAPE_PT,
+        use_smpc_head: bool = False,
+        smpc_subcenters: int = 3,
+        smpc_scale: float = 16.0
     ):
         super().__init__()
         self.num_classes = num_classes
         self.dropout_rate = dropout_rate
         self.input_shape = input_shape
+        self.smpc_subcenters = int(smpc_subcenters)
 
         # =========================================================================
         # BLOK 1: Niskopoziomowa ekstrakcja cech widmowych i transjentów
@@ -112,9 +116,26 @@ class AcousticHddSentinelCNN(nn.Module):
         self.dense_dropout = nn.Dropout(p=dropout_rate)
 
         # =========================================================================
-        # WARSTWA WYJŚCIOWA (Klasyfikator)
+        # WARSTWA WYJŚCIOWA (Klasyfikator liniowy lub wbudowana głowica SMPC)
         # =========================================================================
         self.predictions = nn.Linear(128, num_classes)
+
+        self.register_buffer("use_smpc_head", torch.tensor(bool(use_smpc_head), dtype=torch.bool))
+        self.register_buffer("smpc_scale", torch.tensor(float(smpc_scale), dtype=torch.float32))
+        if use_smpc_head:
+            init_protos = torch.empty((num_classes, self.smpc_subcenters, 128), dtype=torch.float32)
+            with torch.no_grad():
+                for k in range(num_classes):
+                    q, _ = torch.linalg.qr(torch.randn(128, self.smpc_subcenters))
+                    init_protos[k] = q.t()
+            self.smpc_prototypes = nn.Parameter(init_protos)
+            for p in self.predictions.parameters():
+                p.requires_grad = False
+        else:
+            self.register_buffer(
+                "smpc_prototypes",
+                torch.zeros((num_classes, self.smpc_subcenters, 128), dtype=torch.float32)
+            )
 
         # =========================================================================
         # OOD PROTOTYPE REJECTION (Open-Set Recognition wewnątrz sieci)
@@ -126,12 +147,35 @@ class AcousticHddSentinelCNN(nn.Module):
         self.register_buffer("gamma", torch.tensor(12.0, dtype=torch.float32))
 
     def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs):
-        """Dynamicznie dopasowuje kształt bufora fault_prototypes dla modeli SMPC (3, M, 128)."""
+        """Dynamicznie dopasowuje kształty fault_prototypes oraz smpc_prototypes i zapewnia kompatybilność wsteczną."""
         proto_key = prefix + "fault_prototypes"
         if proto_key in state_dict:
             proto_tensor = state_dict[proto_key]
             if proto_tensor.shape != self.fault_prototypes.shape:
                 self.register_buffer("fault_prototypes", torch.zeros_like(proto_tensor))
+
+        smpc_proto_key = prefix + "smpc_prototypes"
+        if smpc_proto_key in state_dict:
+            smpc_tensor = state_dict[smpc_proto_key]
+            if smpc_tensor.shape != self.smpc_prototypes.shape:
+                if isinstance(self.smpc_prototypes, nn.Parameter):
+                    self.smpc_prototypes = nn.Parameter(
+                        torch.zeros_like(smpc_tensor),
+                        requires_grad=self.smpc_prototypes.requires_grad
+                    )
+                else:
+                    self.register_buffer("smpc_prototypes", torch.zeros_like(smpc_tensor))
+                if smpc_tensor.ndim == 3:
+                    self.smpc_subcenters = int(smpc_tensor.shape[1])
+
+        # Kompatybilność wsteczna dla starszych checkpointów bez kluczy SMPC
+        for opt_name in ("use_smpc_head", "smpc_scale", "smpc_prototypes"):
+            full_key = prefix + opt_name
+            if full_key not in state_dict:
+                state_dict = dict(state_dict)
+                curr_attr = getattr(self, opt_name)
+                state_dict[full_key] = curr_attr.detach().clone()
+
         super()._load_from_state_dict(state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs)
 
     def forward(self, x: torch.Tensor, return_logits: bool = False) -> torch.Tensor:
@@ -209,8 +253,12 @@ class AcousticHddSentinelCNN(nn.Module):
         # Regularyzacja dropout (aktywna tylko w treningu)
         feat = self.dense_dropout(feat)
 
-        # Klasyfikator
-        logits = self.predictions(feat)
+        # Klasyfikator (wbudowana głowica cosinusowa SMPC lub klasyczna warstwa liniowa)
+        if bool(self.use_smpc_head.item()):
+            cos_sims = self.compute_smpc_class_similarities(feat)
+            logits = cos_sims * self.smpc_scale
+        else:
+            logits = self.predictions(feat)
 
         # OOD Open-Set Rejection w fazie inferencji (działa również natywnie w ONNX!)
         if bool(self.use_open_set.item()) and not self.training:
@@ -276,6 +324,22 @@ class AcousticHddSentinelCNN(nn.Module):
         x = self.bn_dense(x)
         x = self.relu_dense(x)
         return x
+
+    def compute_smpc_class_similarities(self, z: torch.Tensor) -> torch.Tensor:
+        """
+        Oblicza maksymalne podobieństwo cosinusowe dla wszystkich K klas (4, M, 128)
+        względem ich M sub-centrów (Option A: MatMul + view + ReduceMax bez einsum, ONNX-safe):
+            cos theta_k = max_{m=1..M} (z_norm · W_{k,m})
+        Zwraca tensor (B, num_classes) z wartościami w [-1, 1].
+        """
+        z_norm = F.normalize(z, p=2, dim=-1)
+        k_cls, m_sub, dim = self.smpc_prototypes.shape
+        p_norm = F.normalize(self.smpc_prototypes, p=2, dim=-1)
+        p_flat = p_norm.view(k_cls * m_sub, dim)
+        sims_flat = torch.matmul(z_norm, p_flat.t())
+        sims = sims_flat.view(-1, k_cls, m_sub)
+        cos_sim, _ = torch.max(sims, dim=-1)
+        return cos_sim
 
     def compute_smpc_cosine_similarities(self, z: torch.Tensor) -> torch.Tensor:
         """
@@ -383,6 +447,9 @@ def build_hdd_cnn_model(
     input_shape: Tuple[int, int, int] = INPUT_SHAPE_PT,
     num_classes: int = DEFAULT_NUM_CLASSES,
     dropout_rate: float = 0.3,
+    use_smpc_head: bool = False,
+    smpc_subcenters: int = 3,
+    smpc_scale: float = 16.0,
     **kwargs
 ) -> AcousticHddSentinelCNN:
     """
@@ -391,7 +458,10 @@ def build_hdd_cnn_model(
     return AcousticHddSentinelCNN(
         num_classes=num_classes,
         dropout_rate=dropout_rate,
-        input_shape=input_shape
+        input_shape=input_shape,
+        use_smpc_head=use_smpc_head,
+        smpc_subcenters=smpc_subcenters,
+        smpc_scale=smpc_scale,
     )
 
 

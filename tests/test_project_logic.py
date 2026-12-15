@@ -8,16 +8,18 @@ Działa w czystym Pythonie (standardowa biblioteka), weryfikując:
 5. Spójność mapowania klas i artefaktów treningowych.
 """
 
+import argparse
 import ast
+import hashlib
 import json
-import os
 import re
 import struct
 import sys
+import tempfile
 from pathlib import Path
+from typing import Dict, Set
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-os.chdir(PROJECT_ROOT)
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 if str(PROJECT_ROOT / "ml") not in sys.path:
@@ -56,13 +58,89 @@ def parse_npy_header(filepath: Path):
         return shape, descr, fortran_order
 
 
-def run_tests():
+def _write_minimal_npy(filepath: Path, payload_bytes: bytes) -> None:
+    """Zapisuje minimalny poprawny plik .npy (float32, kształt (1, 1, 1) lub surowy rekord) w czystym Pythonie."""
+    header_dict = "{'descr': '<f4', 'fortran_order': False, 'shape': (128, 259, 3), }"
+    # Wyrównanie długości nagłówka (10 + len(header)) do wielokrotności 64 bajtów
+    pad_len = (64 - ((10 + len(header_dict) + 1) % 64)) % 64
+    header_bytes = (header_dict + (" " * pad_len) + "\n").encode("latin1")
+    filepath.parent.mkdir(parents=True, exist_ok=True)
+    with open(filepath, "wb") as f:
+        f.write(b"\x93NUMPY")
+        f.write(struct.pack("BB", 1, 0))
+        f.write(struct.pack("<H", len(header_bytes)))
+        f.write(header_bytes)
+        f.write(payload_bytes)
+
+
+def verify_dataset_md5_disjointness(dataset_dir: Path) -> Dict[str, int]:
+    """
+    Bezwzględna kontrola rozłączności hashy MD5 tensorów .npy między splitami train, validate i test.
+    Wymaga 0 wspólnych sum MD5 między dowolną parą splitów.
+    """
+    splits = ("train", "validate", "test")
+    md5_to_paths: Dict[str, Dict[str, list]] = {s: {} for s in splits}
+    total_counts: Dict[str, int] = {s: 0 for s in splits}
+
+    for split in splits:
+        split_dir = Path(dataset_dir) / split
+        if not split_dir.exists():
+            continue
+        for npy_file in sorted(split_dir.rglob("*.npy")):
+            total_counts[split] += 1
+            digest = hashlib.md5(npy_file.read_bytes()).hexdigest()
+            md5_to_paths[split].setdefault(digest, []).append(str(npy_file.relative_to(dataset_dir)))
+
+    pairs = [("train", "validate"), ("train", "test"), ("validate", "test")]
+    overlaps = []
+    for s1, s2 in pairs:
+        shared = set(md5_to_paths[s1].keys()) & set(md5_to_paths[s2].keys())
+        if shared:
+            examples = [
+                f"{h[:10]}: {md5_to_paths[s1][h][0]} == {md5_to_paths[s2][h][0]}"
+                for h in sorted(shared)[:3]
+            ]
+            overlaps.append(f"{s1}<->{s2}: {len(shared)} duplikatów MD5 ({'; '.join(examples)})")
+
+    if overlaps:
+        raise AssertionError("MD5 DATA LEAKAGE między splitami: " + " | ".join(overlaps))
+
+    return {s: len(md5_to_paths[s]) for s in splits}
+
+
+def test_md5_disjointness_on_temp_dir() -> None:
+    """Test jednostkowy kontroli MD5 na małym tymczasowym katalogu (0 duplikatów vs wykrycie przecieku)."""
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        ds_dir = Path(tmp_dir) / "dataset_encoded"
+        for idx, split in enumerate(["train", "validate", "test"]):
+            for j in range(2):
+                payload = struct.pack("<ff", float(idx * 10 + j), float(j + 1))
+                _write_minimal_npy(ds_dir / split / "clicking" / f"sample_{idx}_{j}.npy", payload)
+
+        # 1. Rozłączne splity muszą przejść bez błędu
+        unique_counts = verify_dataset_md5_disjointness(ds_dir)
+        assert unique_counts == {"train": 2, "validate": 2, "test": 2}, f"Nieoczekiwane liczniki: {unique_counts}"
+
+        # 2. Identyczny tensor MD5 między train a test musi zostać zablokowany przez AssertionError
+        dup_payload = struct.pack("<ff", 999.0, 123.0)
+        _write_minimal_npy(ds_dir / "train" / "normal" / "dup_a.npy", dup_payload)
+        _write_minimal_npy(ds_dir / "test" / "clicking" / "dup_b.npy", dup_payload)
+
+        raised = False
+        try:
+            verify_dataset_md5_disjointness(ds_dir)
+        except AssertionError:
+            raised = True
+        assert raised, "verify_dataset_md5_disjointness nie wykryło duplikatu MD5 między train a test!"
+
+
+def run_tests(dataset_dir: Path = PROJECT_ROOT / "dataset_encoded", unit_only: bool = False):
     print("=" * 70)
     print("KRÓTKI TEST INTEGRALNOŚCI PROJEKTU (ACOUSTIC HDD SENTINEL)")
     print("=" * 70)
-    
+
     passed_tests = 0
-    total_tests = 6
+    total_tests = 2 if unit_only else 6
 
     # -------------------------------------------------------------
     # TEST 1: Składnia i AST wszystkich skryptów Python
@@ -73,6 +151,10 @@ def run_tests():
         "ml/model_cnn.py",
         "ml/train_cnn.py",
         "ml/prepare_audio_dataset.py",
+        "ml/dataset_pytorch.py",
+        "ml/train_ensemble.py",
+        "ml/calibrate_and_evaluate.py",
+        "ml/compare_ensembles.py",
         "tests/verify_cnn_model.py",
         "tests/profile_normalization_quality.py",
         "tests/stress_test_vram.py",
@@ -80,7 +162,7 @@ def run_tests():
     ]
     all_ast_ok = True
     for s in scripts:
-        p = Path(s)
+        p = PROJECT_ROOT / s
         if not p.exists():
             print(f"  [BŁĄD] Brak pliku: {s}")
             all_ast_ok = False
@@ -92,21 +174,31 @@ def run_tests():
         except SyntaxError as e:
             print(f"  - {s:32s} [BŁĄD SKŁADNI]: {e}")
             all_ast_ok = False
-            
+
     assert all_ast_ok, "Błąd składniowy w modułach Python!"
     passed_tests += 1
     print("  -> Wynik Testu 1: ZDANY (Wszystkie skrypty poprawne syntaktycznie)")
 
+    print("\n[UNIT TEST] Weryfikacja logiki rozłączności MD5 na tymczasowym katalogu...")
+    test_md5_disjointness_on_temp_dir()
+    print("  -> Wynik Testu Jednostkowego MD5: ZDANY (wykryto wstrzyknięty duplikat, przepuszczono czyste splity)")
+    if unit_only:
+        passed_tests += 1
+        print("\n" + "=" * 70)
+        print(f"PODSUMOWANIE (UNIT-ONLY): {passed_tests}/{total_tests} TESTÓW ZDANYCH")
+        print("=" * 70)
+        return
+
     # -------------------------------------------------------------
-    # TEST 2: Niezmiennik ADR-001 — Brak Data Leakage (Izolacja plików źródłowych)
+    # TEST 2: Niezmiennik ADR-001 — Brak Data Leakage (Nazwy + MD5)
     # -------------------------------------------------------------
-    print("\n[TEST 2/6] Weryfikacja braku Data Leakage w podziale zbiorów...")
+    print(f"\n[TEST 2/6] Weryfikacja braku Data Leakage w podziale zbiorów ({dataset_dir})...")
     splits = ["train", "validate", "test"]
     stems_per_split = {s: set() for s in splits}
     total_tensors = 0
 
     for split in splits:
-        split_dir = Path("dataset_encoded") / split
+        split_dir = dataset_dir / split
         if not split_dir.exists():
             continue
         for npy_file in split_dir.rglob("*.npy"):
@@ -125,15 +217,19 @@ def run_tests():
     leak_train_test = stems_per_split["train"] & stems_per_split["test"]
     leak_val_test = stems_per_split["validate"] & stems_per_split["test"]
 
-    print(f"  - Przeciek Train <-> Validate: {len(leak_train_val)} (oczekiwano 0)")
-    print(f"  - Przeciek Train <-> Test:     {len(leak_train_test)} (oczekiwano 0)")
-    print(f"  - Przeciek Val <-> Test:       {len(leak_val_test)} (oczekiwano 0)")
+    print(f"  - Przeciek nazw Train <-> Validate: {len(leak_train_val)} (oczekiwano 0)")
+    print(f"  - Przeciek nazw Train <-> Test:     {len(leak_train_test)} (oczekiwano 0)")
+    print(f"  - Przeciek nazw Val <-> Test:       {len(leak_val_test)} (oczekiwano 0)")
 
     assert len(leak_train_val) == 0, f"DATA LEAKAGE: {leak_train_val}"
     assert len(leak_train_test) == 0, f"DATA LEAKAGE: {leak_train_test}"
     assert len(leak_val_test) == 0, f"DATA LEAKAGE: {leak_val_test}"
+
+    assert total_tensors > 0, f"Brak tensorów .npy w {dataset_dir}!"
+    md5_counts = verify_dataset_md5_disjointness(dataset_dir)
+    print(f"  - Unikalne hashe MD5 (.npy): {md5_counts} (0 wspólnych MD5 między splitami)")
     passed_tests += 1
-    print("  -> Wynik Testu 2: ZDANY (Zero przecieku wycinków między zbiorami)")
+    print("  -> Wynik Testu 2: ZDANY (Zero przecieku wycinków i hashy MD5 między zbiorami)")
 
     # -------------------------------------------------------------
     # TEST 3: Niezmiennik ADR-001 — Stały kształt tensora (128, 259, 3) i typ <f4
@@ -147,7 +243,7 @@ def run_tests():
     dtype_errors = 0
 
     for split in splits:
-        split_dir = Path("dataset_encoded") / split
+        split_dir = dataset_dir / split
         if not split_dir.exists():
             continue
         for npy_file in split_dir.rglob("*.npy"):
@@ -171,7 +267,7 @@ def run_tests():
     # TEST 4: Integralność bazy źródłowej audio (data/raw)
     # -------------------------------------------------------------
     print("\n[TEST 4/6] Weryfikacja bazy surowych nagrań audio (data/raw)...")
-    raw_dir = Path("data/raw")
+    raw_dir = PROJECT_ROOT / "data" / "raw"
     audio_files = [p for p in raw_dir.rglob("*") if p.suffix.lower() in [".wav", ".mp3", ".flac"]]
     valid_audios = 0
     for w in audio_files:
@@ -196,7 +292,7 @@ def run_tests():
     # TEST 5: Spójność artefaktów modelu i mapowania klas
     # -------------------------------------------------------------
     print("\n[TEST 5/6] Weryfikacja artefaktów treningowych...")
-    out_dir = Path("training_output")
+    out_dir = PROJECT_ROOT / "training_output"
     classes_json_path = out_dir / "classes.json"
     model_path = out_dir / "best_hdd_cnn_model.pt"
     cm_path = out_dir / "confusion_matrix.png"
@@ -221,7 +317,7 @@ def run_tests():
     # TEST 6: Integralność struktury modułu mobilnego Android
     # -------------------------------------------------------------
     print("\n[TEST 6/6] Weryfikacja struktury modułu mobilnego Android...")
-    android_dir = Path("android")
+    android_dir = PROJECT_ROOT / "android"
     assert android_dir.exists(), "Brak katalogu android/!"
 
     required_android_files = [
@@ -262,7 +358,7 @@ def run_tests():
 
     # Weryfikacja bitowej synchronizacji MD5 między exported_models a android assets
     import hashlib
-    exported_onnx = Path("exported_models") / "best_hdd_cnn_model_int8.onnx"
+    exported_onnx = PROJECT_ROOT / "exported_models" / "best_hdd_cnn_model_int8.onnx"
     assert exported_onnx.exists(), "Brak modelu exported_models/best_hdd_cnn_model_int8.onnx!"
 
     hash_exported = hashlib.md5(exported_onnx.read_bytes()).hexdigest()
@@ -283,4 +379,8 @@ def run_tests():
     print("=" * 70)
 
 if __name__ == "__main__":
-    run_tests()
+    parser = argparse.ArgumentParser(description="Test integralności projektu AcousticHddSentinel.")
+    parser.add_argument("--dataset-dir", type=str, default=str(PROJECT_ROOT / "dataset_encoded"), help="Ścieżka do dataset_encoded")
+    parser.add_argument("--unit-only", action="store_true", help="Uruchom tylko walidację AST i test jednostkowy MD5 w katalogu tymczasowym")
+    args = parser.parse_args()
+    run_tests(dataset_dir=Path(args.dataset_dir), unit_only=args.unit_only)

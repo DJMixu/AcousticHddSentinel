@@ -15,10 +15,14 @@ Główne zadania:
 """
 
 import os
+import re
 import sys
 import json
+import hashlib
 import shutil
+import argparse
 from pathlib import Path
+from typing import Optional, Set
 import numpy as np
 import scipy.signal as signal
 import soundfile as sf
@@ -26,26 +30,14 @@ import librosa
 from tqdm import tqdm
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-os.chdir(PROJECT_ROOT)
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 if str(PROJECT_ROOT / "ml") not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT / "ml"))
 
 TARGET_SR = 22050
-DATA_RAW_DIR = Path("data/raw")
-RAW_NORTHWIND_DIR = DATA_RAW_DIR / "northwind"
-RAW_ADDITIONAL_DIR = DATA_RAW_DIR / "additional"
-RAW_AESON_DIR = DATA_RAW_DIR / "aesonlabs"
-RAW_VERIFIED_DIR = DATA_RAW_DIR / "verified_real"
-RAW_FREESOUND_DIR = DATA_RAW_DIR / "freesound_hdd"
-RAW_INDEPENDENT_DIR = DATA_RAW_DIR / "independent_web_hdd"
-RAW_ARCHIVE_DIR = DATA_RAW_DIR / "archive_hdd"
-RAW_HARVESTED_ARCHIVE_DIR = DATA_RAW_DIR / "harvested_archive"
-RAW_AMBIENT_DIR = DATA_RAW_DIR / "computer_ambient"
-RAW_OUTLIERS_DIR = DATA_RAW_DIR / "outliers_oe"
-STUDY_RECORDINGS_DIR = PROJECT_ROOT / "tests" / "recordings_4min_study"
-CATEGORIZED_DIR = Path("dataset_categorized")
+DATA_RAW_DIR = PROJECT_ROOT / "data" / "raw"
+CATEGORIZED_DIR = PROJECT_ROOT / "dataset_categorized"
 
 
 def check_and_boost_audio(y: np.ndarray, target_rms: float = 0.025) -> np.ndarray:
@@ -144,8 +136,46 @@ def generate_computer_fan_and_ambient(duration_sec: float = 14.0, fan_rpm: int =
     return combined.astype(np.float32)
 
 
-def categorize_real_files(output_dir: Path = CATEGORIZED_DIR):
-    """Kopiuje i kategoryzuje nagrania uszkodzeń oraz autentyczne pliki zdrowych dysków."""
+def extract_source_id(filepath: Path) -> Optional[str]:
+    """Wyodrębnia kanoniczne ID źródła (np. freesound_114172) w celu deduplikacji kopii między katalogami."""
+    match = re.search(r"freesound_(\d+)", filepath.name, re.IGNORECASE)
+    if match:
+        return f"freesound:{match.group(1)}"
+    return None
+
+
+def compute_pcm_md5(y: np.ndarray) -> str:
+    """Oblicza skrót MD5 kanonicznej fali PCM 16-bit mono przy TARGET_SR."""
+    y_arr = np.asarray(y, dtype=np.float32)
+    pcm16 = np.clip(np.round(y_arr * 32767.0), -32768, 32767).astype(np.int16)
+    return hashlib.md5(pcm16.tobytes()).hexdigest()
+
+
+def categorize_real_files(
+    output_dir: Path = CATEGORIZED_DIR,
+    raw_dir: Path = DATA_RAW_DIR,
+    include_study_holdout: bool = False,
+    include_ambient_holdout: bool = False,
+):
+    """
+    Kopiuje i kategoryzuje nagrania uszkodzeń oraz autentyczne pliki zdrowych dysków.
+    Zapewnia pełną deduplikację po MD5 fali PCM oraz ID źródła (Freesound ID)
+    oraz izoluje zbiory holdout (tests/recordings_4min_study oraz computer_ambient).
+    """
+    raw_dir = Path(raw_dir)
+    output_dir = Path(output_dir)
+
+    raw_northwind_dir = raw_dir / "northwind"
+    raw_additional_dir = raw_dir / "additional"
+    raw_aeson_dir = raw_dir / "aesonlabs"
+    raw_verified_dir = raw_dir / "verified_real"
+    raw_freesound_dir = raw_dir / "freesound_hdd"
+    raw_independent_dir = raw_dir / "independent_web_hdd"
+    raw_archive_dir = raw_dir / "archive_hdd"
+    raw_harvested_archive_dir = raw_dir / "harvested_archive"
+    raw_ambient_dir = raw_dir / "computer_ambient"
+    raw_outliers_dir = raw_dir / "outliers_oe"
+
     if output_dir.exists():
         shutil.rmtree(output_dir)
 
@@ -154,7 +184,7 @@ def categorize_real_files(output_dir: Path = CATEGORIZED_DIR):
 
     # 1. Wczytanie metadanych z independent_web_hdd
     indep_metadata = {}
-    indep_meta_path = RAW_INDEPENDENT_DIR / "metadata.json"
+    indep_meta_path = raw_independent_dir / "metadata.json"
     if indep_meta_path.exists():
         try:
             with open(indep_meta_path, "r", encoding="utf-8") as f:
@@ -169,7 +199,7 @@ def categorize_real_files(output_dir: Path = CATEGORIZED_DIR):
 
     # 2. Wczytanie wyników VAD mowy dla freesound_hdd (odrzucenie plików ze speech_pct > 5.0%)
     speech_rejected_files = set()
-    vad_path = RAW_FREESOUND_DIR / "speech_vad_results.json"
+    vad_path = raw_freesound_dir / "speech_vad_results.json"
     if vad_path.exists():
         try:
             with open(vad_path, "r", encoding="utf-8") as f:
@@ -183,35 +213,35 @@ def categorize_real_files(output_dir: Path = CATEGORIZED_DIR):
 
     candidate_files = []
     # 1. Northwind
-    if RAW_NORTHWIND_DIR.exists():
-        candidate_files.extend(list(RAW_NORTHWIND_DIR.glob("*.mp3")))
+    if raw_northwind_dir.exists():
+        candidate_files.extend(sorted(raw_northwind_dir.glob("*.mp3")))
     # 2. Aesonlabs
-    if RAW_AESON_DIR.exists():
-        candidate_files.extend(list(RAW_AESON_DIR.glob("Aesonlabs*.wav")))
+    if raw_aeson_dir.exists():
+        candidate_files.extend(sorted(raw_aeson_dir.glob("Aesonlabs*.wav")))
     # 3. Dodatkowe nagrania laboratoryjne
-    if RAW_ADDITIONAL_DIR.exists():
-        candidate_files.extend(list(RAW_ADDITIONAL_DIR.glob("*.mp3")))
+    if raw_additional_dir.exists():
+        candidate_files.extend(sorted(raw_additional_dir.glob("*.mp3")))
     # 4. Zweryfikowane nagrania rzeczywiste
-    if RAW_VERIFIED_DIR.exists():
-        for vf in RAW_VERIFIED_DIR.glob("*.*"):
+    if raw_verified_dir.exists():
+        for vf in sorted(raw_verified_dir.glob("*.*")):
             if vf.suffix.lower() in [".wav", ".ogg", ".mp3"]:
                 candidate_files.append(vf)
     # 5. Zewnętrzne nagrania Freesound HDD (z odrzuceniem mowy ludzkiej)
-    if RAW_FREESOUND_DIR.exists():
-        for ff in RAW_FREESOUND_DIR.glob("*.*"):
+    if raw_freesound_dir.exists():
+        for ff in sorted(raw_freesound_dir.glob("*.*")):
             if ff.suffix.lower() in [".wav", ".ogg", ".mp3"]:
                 if ff.name in speech_rejected_files:
                     print(f"  [VAD Mowy Odrzucono] {ff.name}")
                     continue
                 candidate_files.append(ff)
     # 6. Zewnętrzne nagrania Independent Web HDD
-    if RAW_INDEPENDENT_DIR.exists():
-        for iwf in RAW_INDEPENDENT_DIR.glob("*.*"):
+    if raw_independent_dir.exists():
+        for iwf in sorted(raw_independent_dir.glob("*.*")):
             if iwf.suffix.lower() in [".wav", ".ogg", ".mp3"]:
                 candidate_files.append(iwf)
     # 7. Nagrania laboratoryjne ACS Data Recovery (Archive.org)
-    if RAW_ARCHIVE_DIR.exists():
-        archive_files = list(RAW_ARCHIVE_DIR.glob("*.wav"))
+    if raw_archive_dir.exists():
+        archive_files = sorted(raw_archive_dir.glob("*.wav"))
         m4a_stems = {f.stem.replace("_m4a", "") for f in archive_files if "_m4a" in f.name}
         for af in archive_files:
             # Pomijamy duplikaty _mp3 jeśli istnieje wersja _m4a o wyższej wierności
@@ -219,8 +249,8 @@ def categorize_real_files(output_dir: Path = CATEGORIZED_DIR):
                 continue
             candidate_files.append(af)
     # 8. Nowe autentyczne nagrania archiwalne i laboratoryjne uszkodzeń
-    if RAW_HARVESTED_ARCHIVE_DIR.exists():
-        candidate_files.extend(list(RAW_HARVESTED_ARCHIVE_DIR.glob("*.wav")))
+    if raw_harvested_archive_dir.exists():
+        candidate_files.extend(sorted(raw_harvested_archive_dir.glob("*.wav")))
 
     print(f"Znaleziono {len(candidate_files)} plików źródłowych do kategoryzacji.")
     counts = {"scratching": 0, "beeping": 0, "clicking": 0, "normal": 0}
@@ -280,10 +310,10 @@ def categorize_real_files(output_dir: Path = CATEGORIZED_DIR):
         "freesound_840282_hdd_abrupt_shutdown_crash.wav": "clicking",
         "freesound_205512_wd_unmountable_click.wav": "clicking",
         "freesound_272341_hard_drives_failing_multiclick.wav": "clicking",
-        "freesound_114172_defrag_clanks_1.wav": "clicking",
-        "freesound_114173_defrag_clanks_2.wav": "clicking",
-        "freesound_114174_defrag_clanks_3.wav": "clicking",
-        "freesound_262872_1995_compaq_actuator_click.wav": "clicking",
+        "freesound_114172_defrag_clanks_1.wav": "normal",
+        "freesound_114173_defrag_clanks_2.wav": "normal",
+        "freesound_114174_defrag_clanks_3.wav": "normal",
+        "freesound_262872_1995_compaq_actuator_click.wav": "normal",
         "freesound_86744_dying_western_digital_fan_click.wav": "clicking",
         "freesound_71929_ns_hard_drive_seek_knocks.wav": "clicking",
         "github_deervo_ibm_deskstar_75gxp_deathstar_load1.wav": "clicking",
@@ -320,15 +350,15 @@ def categorize_real_files(output_dir: Path = CATEGORIZED_DIR):
         "freesound_199676_R05_0372-1_mp3.wav": "normal",
         # Dotychczasowe nagrania uszkodzeń Freesound
         "freesound_86744_admirals_experience_with_western_digital.wav": "clicking",
-        "freesound_90869_broken_harddrive_wav.wav": "clicking",
-        "freesound_90957_Dying_Hard_Drive_wav.wav": "clicking",
+        "freesound_90869_broken_harddrive_wav.wav": "beeping",
+        "freesound_90957_Dying_Hard_Drive_wav.wav": "scratching",
         "freesound_71929_ns_hardrive_wav.wav": "clicking",
         "freesound_860383_HARD_DRIVE_FAILURE-1.wav": "clicking",
-        "freesound_378913_Failing_Hard_Drive.wav": "clicking",
-        "freesound_840484_Hard_Disk_Drive_Mechanical_Failure.wav": "clicking",
+        "freesound_378913_Failing_Hard_Drive.wav": "beeping",
+        "freesound_840484_Hard_Disk_Drive_Mechanical_Failure.wav": "beeping",
         "freesound_272341_0__Hard_Drives_Found_Failing__wav.wav": "clicking",
         "freesound_569970_Broken_iPod_1_8_quot__Hard_Drive_tries_t.wav": "clicking",
-        "freesound_804471_disk_drive_failing.wav": "clicking",
+        "freesound_804471_disk_drive_failing.wav": "scratching",
         "freesound_840282_Broken_Hard_Drive_turning_off.wav": "clicking",
         "freesound_205512_Broken_Hard_Drive.wav": "clicking",
         "freesound_529757_hd-com-defeito_wav.wav": "clicking",
@@ -364,9 +394,17 @@ def categorize_real_files(output_dir: Path = CATEGORIZED_DIR):
     }
 
     skipped_count = 0
+    dedup_skipped_count = 0
+    seen_pcm_md5: Set[str] = set()
+    seen_source_ids: Set[str] = set()
+
     for p in tqdm(candidate_files, desc="Kategoryzacja audio"):
         fname = p.name
         nl = fname.lower()
+
+        if fname in known_ood_non_acoustic:
+            skipped_count += 1
+            continue
 
         cls = None
         if fname in specific_overrides:
@@ -381,40 +419,55 @@ def categorize_real_files(output_dir: Path = CATEGORIZED_DIR):
             cls = "beeping"
         elif any(k in nl for k in ["click", "heads", "head", "knock", "clunk", "sweep", "preamp", "dying", "death", "failing", "broken", "failure", "defeito", "batendo", "clicks"]):
             cls = "clicking"
-        elif fname in known_ood_non_acoustic:
-            # Jawne, bezpieczne odrzucenie próbek nie-akustycznych / OOD
-            # print(f"  [OOD / Nie-akustyczne odrzucono] {fname}: {known_ood_non_acoustic[fname]}")
-            skipped_count += 1
-            continue
         else:
             # Bezpieczne pominięcie niejednoznacznych nagrań (usunięto niebezpieczny fallback else: cls = 'clicking')
             print(f"  [Ostrzeżenie: pomijam niesklasyfikowany plik] {fname}")
             skipped_count += 1
             continue
 
+        source_id = extract_source_id(p)
+        if source_id and source_id in seen_source_ids:
+            dedup_skipped_count += 1
+            continue
+
         dest = output_dir / cls / fname
-        
-        # Wczytanie i sprawdzenie czy plik nie wymaga podbicia RMS
+
+        # Wczytanie, deduplikacja po MD5 fali PCM oraz ewentualne podbicie RMS
         try:
-            y, sr = librosa.load(str(p), sr=TARGET_SR)
+            y, sr = librosa.load(str(p), sr=TARGET_SR, mono=True)
+            raw_pcm_md5 = compute_pcm_md5(y)
             y_boosted = check_and_boost_audio(y)
+            boosted_pcm_md5 = compute_pcm_md5(y_boosted)
+            if raw_pcm_md5 in seen_pcm_md5 or boosted_pcm_md5 in seen_pcm_md5:
+                dedup_skipped_count += 1
+                continue
+            seen_pcm_md5.add(raw_pcm_md5)
+            seen_pcm_md5.add(boosted_pcm_md5)
+            if source_id:
+                seen_source_ids.add(source_id)
+
             out_dest = dest.with_suffix(".wav")
             sf.write(str(out_dest), y_boosted, TARGET_SR, subtype="PCM_16")
             counts[cls] += 1
         except Exception as e:
             print(f"  [Błąd wczytywania] {p}: {e}")
-            shutil.copy2(p, dest)
-            counts[cls] += 1
+            continue
 
     if skipped_count > 0:
         print(f"Pominięto łącznie {skipped_count} niejednoznacznych lub nie-HDD plików.")
+    if dedup_skipped_count > 0:
+        print(f"Usunięto {dedup_skipped_count} duplikatów (MD5 fali PCM / ID źródła).")
 
-    # 5. Dołączenie nagrań wentylatorów komputera do klasy 'normal'
-    if RAW_AMBIENT_DIR.exists():
-        ambient_files = list(RAW_AMBIENT_DIR.glob("*.wav")) + list(RAW_AMBIENT_DIR.glob("*.ogg"))
+    # 5. Benchmark computer_ambient pozostaje czystym holdoutem testowym (wyłączony domyślnie z dataset_categorized)
+    if include_ambient_holdout and raw_ambient_dir.exists():
+        ambient_files = sorted(list(raw_ambient_dir.glob("*.wav")) + list(raw_ambient_dir.glob("*.ogg")))
         for af in ambient_files:
             try:
-                y, sr = librosa.load(str(af), sr=TARGET_SR)
+                y, sr = librosa.load(str(af), sr=TARGET_SR, mono=True)
+                pcm_md5 = compute_pcm_md5(y)
+                if pcm_md5 in seen_pcm_md5:
+                    continue
+                seen_pcm_md5.add(pcm_md5)
                 out_name = f"ambient_{af.stem}.wav"
                 sf.write(str(output_dir / "normal" / out_name), y, TARGET_SR, subtype="PCM_16")
                 counts["normal"] += 1
@@ -422,41 +475,40 @@ def categorize_real_files(output_dir: Path = CATEGORIZED_DIR):
                 print(f"  [Błąd wczytywania tła] {af}: {e}")
 
     # 6. Dołączenie próbek Outlier Exposure (OE: usta, gwizd, mowa, klawiatura, szumy) do klasy 'normal'
-    if RAW_OUTLIERS_DIR.exists():
-        oe_files = list(RAW_OUTLIERS_DIR.glob("*.wav"))
+    if raw_outliers_dir.exists():
+        oe_files = sorted(raw_outliers_dir.glob("*.wav"))
         for oef in oe_files:
             try:
-                y, sr = librosa.load(str(oef), sr=TARGET_SR)
+                y, sr = librosa.load(str(oef), sr=TARGET_SR, mono=True)
+                raw_pcm_md5 = compute_pcm_md5(y)
                 y_boosted = check_and_boost_audio(y)
+                boosted_pcm_md5 = compute_pcm_md5(y_boosted)
+                if raw_pcm_md5 in seen_pcm_md5 or boosted_pcm_md5 in seen_pcm_md5:
+                    continue
+                seen_pcm_md5.add(raw_pcm_md5)
+                seen_pcm_md5.add(boosted_pcm_md5)
                 out_dest = output_dir / "normal" / oef.name
                 sf.write(str(out_dest), y_boosted, TARGET_SR, subtype="PCM_16")
                 counts["normal"] += 1
             except Exception as e:
                 print(f"  [Błąd wczytywania OE] {oef}: {e}")
 
-    # 7. Dołączenie autentycznych nagrań zdrowych dysków z badań 4-minutowych (Toshiba, WD, Seagate, HGST)
-    if STUDY_RECORDINGS_DIR.exists():
+    # 7. Nagrania studyjne tests/recordings_4min_study/* pozostają czystym holdoutem testowym (domyślnie wyłączone)
+    study_dir = PROJECT_ROOT / "tests" / "recordings_4min_study"
+    if include_study_holdout and study_dir.exists():
         print("\nDołączanie reprezentatywnych wycinków zdrowych dysków z tests/recordings_4min_study/...")
         for drive in ["HGST", "Seagate", "Toshiba", "WD"]:
-            drive_dir = STUDY_RECORDINGS_DIR / drive
+            drive_dir = study_dir / drive
             if not drive_dir.exists():
                 continue
             for phase in ["idle", "read", "write", "mixed"]:
-                matches = list(drive_dir.glob(f"*{phase}*.wav"))
+                matches = sorted(drive_dir.glob(f"*{phase}*.wav"))
                 for mf in matches:
                     try:
-                        y, sr = librosa.load(str(mf), sr=TARGET_SR)
+                        y, sr = librosa.load(str(mf), sr=TARGET_SR, mono=True)
                         y_boosted = check_and_boost_audio(y)
-                        len_24s = int(24.0 * TARGET_SR)
-                        if len(y_boosted) >= len_24s * 2:
-                            part1 = y_boosted[:len_24s]
-                            part2 = y_boosted[len_24s:len_24s * 2]
-                            sf.write(str(output_dir / "normal" / f"study_{drive}_{phase}_part1.wav"), part1, TARGET_SR, subtype="PCM_16")
-                            sf.write(str(output_dir / "normal" / f"study_{drive}_{phase}_part2.wav"), part2, TARGET_SR, subtype="PCM_16")
-                            counts["normal"] += 2
-                        else:
-                            sf.write(str(output_dir / "normal" / f"study_{drive}_{phase}.wav"), y_boosted, TARGET_SR, subtype="PCM_16")
-                            counts["normal"] += 1
+                        sf.write(str(output_dir / "normal" / f"study_{drive}_{phase}.wav"), y_boosted, TARGET_SR, subtype="PCM_16")
+                        counts["normal"] += 1
                     except Exception as e:
                         print(f"  [Błąd wczytywania study recording] {mf}: {e}")
 
@@ -503,6 +555,12 @@ def generate_comprehensive_normal_class(output_dir: Path = CATEGORIZED_DIR):
 
 
 if __name__ == "__main__":
-    categorize_real_files()
-    generate_comprehensive_normal_class()
-    print("\n[OK] Zbiór audio w dataset_categorized przygotowany pomyślnie!")
+    parser = argparse.ArgumentParser(description="Przygotowanie i deduplikacja dataset_categorized z data/raw.")
+    parser.add_argument("--raw-dir", type=str, default=str(DATA_RAW_DIR), help="Katalog surowych danych audio")
+    parser.add_argument("--output-dir", type=str, default=str(CATEGORIZED_DIR), help="Katalog wyjściowy dataset_categorized")
+    args = parser.parse_args()
+
+    out_dir = Path(args.output_dir)
+    categorize_real_files(output_dir=out_dir, raw_dir=Path(args.raw_dir))
+    generate_comprehensive_normal_class(output_dir=out_dir)
+    print(f"\n[OK] Zbiór audio w {out_dir} przygotowany pomyślnie!")

@@ -252,13 +252,13 @@ def create_pytorch_dataloaders(
     preload: bool = True,
     balance_by_recording: bool = True,
     recording_power: float = 0.85,
-    normal_target_share: float = 0.38
+    normal_target_share: float = 0.52
 ) -> Tuple[DataLoader, DataLoader, DataLoader, List[str], torch.Tensor]:
     """
     Tworzy kompletne DataLoader'y dla train, validate i test.
     Gdy balance_by_recording=True, stosuje WeightedRandomSampler równoważący wpływ nagrań
     niezależnie od długości pliku (n_win_r ** (-recording_power)), normalizując łączną masę
-    prawdopodobieństwa tak, aby klasa 'normal' otrzymała normal_target_share (0.38), a pozostałe
+    prawdopodobieństwa tak, aby klasa 'normal' otrzymała normal_target_share (0.52), a pozostałe
     (1 - normal_target_share) zostało rozdzielone równo między klasy awarii; loss dostaje wagi 1.0.
     """
     dataset_path = Path(dataset_dir)

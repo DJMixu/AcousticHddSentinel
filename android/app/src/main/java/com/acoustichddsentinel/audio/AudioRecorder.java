@@ -588,39 +588,41 @@ public class AudioRecorder {
                     if (finalHardwareSr == 22050) {
                         for (int i = 0; i < readShorts; i++) {
                             if (sampleCount < maxCapacity) {
-                                sampleBuffer[sampleCount++] = (readBuffer[i] / 32768.0f) * sourcePreGain;
+                                sampleBuffer[sampleCount++] = readBuffer[i] / 32768.0f;
                             }
                         }
                     } else {
                         sampleCount = decimator.decimateInto(
-                                readBuffer, readShorts, sourcePreGain, sampleBuffer, sampleCount, maxCapacity
+                                readBuffer, readShorts, 1.0f, sampleBuffer, sampleCount, maxCapacity
                         );
                     }
 
-                    // Raportowanie poziomu RMS
+                    // Raportowanie poziomu RMS (zero-mean na surowym sygnale z opcjonalnym podglądem preGain)
                     if (sampleCount > 0) {
                         int rmsWindow = Math.min(sampleCount, 2048);
+                        int rmsStart = sampleCount - rmsWindow;
+                        double sum = 0.0;
+                        for (int i = rmsStart; i < sampleCount; i++) {
+                            sum += sampleBuffer[i];
+                        }
+                        float mean = (float) (sum / rmsWindow);
                         double sumSq = 0.0;
-                        for (int i = sampleCount - rmsWindow; i < sampleCount; i++) {
-                            sumSq += sampleBuffer[i] * sampleBuffer[i];
+                        for (int i = rmsStart; i < sampleCount; i++) {
+                            float d = sampleBuffer[i] - mean;
+                            sumSq += d * d;
                         }
                         float currentRms = (float) Math.sqrt(sumSq / rmsWindow);
                         callback.onProgress((int) elapsedMs, (int) maxDurationMs, currentRms);
                     }
 
-                    // Wnioskowanie wielookienkowe (bez sztucznego boostowania ciszy)
+                    // Wnioskowanie wielookienkowe (rawRms liczone po usunięciu DC i przed sourcePreGain/boostem - H3)
                     while (sampleCount >= (nextWindowIndex * step + windowSize) && nextWindowIndex < maxWindows) {
                         int windowOffset = nextWindowIndex * step;
-                        float[] windowSamples = new float[windowSize];
-                        System.arraycopy(sampleBuffer, windowOffset, windowSamples, 0, windowSize);
+                        float[] rawWindowSamples = new float[windowSize];
+                        System.arraycopy(sampleBuffer, windowOffset, rawWindowSamples, 0, windowSize);
 
-                        float windowRms = AudioPreprocessor.computeRms(windowSamples);
-                        if (windowRms >= DspConstants.RMS_MIN_BOOSTABLE_THRESHOLD && windowRms < DspConstants.RMS_QUIET_BOOST_THRESHOLD) {
-                            AudioPreprocessor.checkAndBoostAudioInPlace(windowSamples, DspConstants.TARGET_BOOST_RMS);
-                            windowRms = AudioPreprocessor.computeRms(windowSamples);
-                        }
-                        AudioChunk chunk = new AudioChunk(
-                                nextWindowIndex, windowSamples, targetSr, windowRms, System.currentTimeMillis()
+                        AudioChunk chunk = prepareAudioChunk(
+                                nextWindowIndex, rawWindowSamples, targetSr, sourcePreGain, System.currentTimeMillis()
                         );
                         evaluatedChunks.add(chunk);
 
@@ -641,18 +643,24 @@ public class AudioRecorder {
                     }
                 }
 
+                double totalSum = 0.0;
+                for (int i = 0; i < sampleCount; i++) {
+                    totalSum += sampleBuffer[i];
+                }
+                float totalMean = sampleCount > 0 ? (float) (totalSum / sampleCount) : 0.0f;
                 double totalSumSq = 0.0;
                 for (int i = 0; i < sampleCount; i++) {
-                    totalSumSq += sampleBuffer[i] * sampleBuffer[i];
+                    float d = sampleBuffer[i] - totalMean;
+                    totalSumSq += d * d;
                 }
                 float rawOverallRms = sampleCount > 0 ? (float) Math.sqrt(totalSumSq / sampleCount) : 0.0f;
                 overallRms = rawOverallRms;
                 if (!evaluatedChunks.isEmpty()) {
-                    float sumChunkRms = 0.0f;
+                    float sumRawChunkRms = 0.0f;
                     for (AudioChunk c : evaluatedChunks) {
-                        sumChunkRms += c.getRms();
+                        sumRawChunkRms += c.getRawRms();
                     }
-                    overallRms = Math.max(rawOverallRms, sumChunkRms / evaluatedChunks.size());
+                    overallRms = Math.max(rawOverallRms, sumRawChunkRms / evaluatedChunks.size());
                 }
 
                 if (mySessionId == activeSessionId) {
@@ -794,6 +802,65 @@ public class AudioRecorder {
         }
 
         return null;
+    }
+
+    /**
+     * Przygotowuje AudioChunk z surowego okna 22050 Hz (H3):
+     * 1. Usuwa DC offset i liczy rawRms PRZED sourcePreGain i Auto-Gain boostem.
+     * 2. Zabezpiecza sourcePreGain przed sztucznym przesterowaniem (> 1.0f).
+     * 3. Stosuje Auto-Gain boost wyłącznie w paśmie [RMS_MIN_BOOSTABLE_THRESHOLD, RMS_QUIET_BOOST_THRESHOLD).
+     */
+    public static AudioChunk prepareAudioChunk(
+            int windowIndex,
+            float[] rawWindowSamples,
+            int sampleRate,
+            float sourcePreGain,
+            long timestamp
+    ) {
+        if (rawWindowSamples == null || rawWindowSamples.length == 0) {
+            return new AudioChunk(windowIndex, new float[0], sampleRate, 0.0f, 0.0f, new float[0], timestamp);
+        }
+
+        int n = rawWindowSamples.length;
+        double sum = 0.0;
+        for (int i = 0; i < n; i++) {
+            float s = rawWindowSamples[i];
+            sum += Float.isFinite(s) ? s : 0.0f;
+        }
+        float mean = (float) (sum / n);
+
+        float[] rawClean = new float[n];
+        double sumSq = 0.0;
+        float rawPeak = 0.0f;
+        for (int i = 0; i < n; i++) {
+            float s = rawWindowSamples[i];
+            float clean = Float.isFinite(s) ? (s - mean) : 0.0f;
+            rawClean[i] = clean;
+            sumSq += (double) clean * clean;
+            float abs = Math.abs(clean);
+            if (abs > rawPeak) {
+                rawPeak = abs;
+            }
+        }
+        float rawRms = (float) Math.sqrt(sumSq / n);
+
+        float effectivePreGain = Float.isFinite(sourcePreGain) ? sourcePreGain : 1.0f;
+        if (effectivePreGain > 1.0f && rawPeak > 1e-6f && (rawPeak * effectivePreGain) > 1.0f) {
+            effectivePreGain = Math.max(1.0f, 0.99f / rawPeak);
+        }
+
+        float[] windowSamples = new float[n];
+        for (int i = 0; i < n; i++) {
+            windowSamples[i] = rawClean[i] * effectivePreGain;
+        }
+
+        float windowRms = AudioPreprocessor.computeRms(windowSamples);
+        if (windowRms >= DspConstants.RMS_MIN_BOOSTABLE_THRESHOLD && windowRms < DspConstants.RMS_QUIET_BOOST_THRESHOLD) {
+            AudioPreprocessor.checkAndBoostAudioInPlace(windowSamples, DspConstants.TARGET_BOOST_RMS);
+            windowRms = AudioPreprocessor.computeRms(windowSamples);
+        }
+
+        return new AudioChunk(windowIndex, windowSamples, sampleRate, windowRms, rawRms, rawClean, timestamp);
     }
 
     private static String getSourceName(int source) {

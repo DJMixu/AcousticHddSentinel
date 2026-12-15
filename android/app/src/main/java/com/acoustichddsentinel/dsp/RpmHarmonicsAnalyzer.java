@@ -27,6 +27,12 @@ public class RpmHarmonicsAnalyzer {
     private final float[] avgSpectrumBuffer = new float[FFT_SIZE / 2 + 1];
     private final float[] maxSpectrumBuffer = new float[FFT_SIZE / 2 + 1];
     private final float[] medianScratchBuffer = new float[256];
+    private final CombScore[] candidateScores = new CombScore[]{
+            new CombScore("5400_rpm", 5400, false, 0f, 0f),
+            new CombScore("7200_rpm", 7200, false, 0f, 0f),
+            new CombScore("10000_rpm", 10000, false, 0f, 0f),
+            new CombScore("15000_rpm", 15000, false, 0f, 0f)
+    };
 
     public RpmHarmonicsAnalyzer() {
         for (int i = 0; i < FFT_SIZE; i++) {
@@ -109,16 +115,14 @@ public class RpmHarmonicsAnalyzer {
         }
         float meanEnergy = totalEnergy / Math.max(1, numBins);
 
-        // 3. Ewaluacja wszystkich 4 profili prędkości obrotowej
-        CombScore[] candidates = new CombScore[]{
-                evaluateCombDynamic(avgSpectrumBuffer, "5400_rpm", 5400, 90.0f, 4.5f, MULTIPLIERS_5400, meanEnergy),
-                evaluateCombDynamic(avgSpectrumBuffer, "7200_rpm", 7200, 120.0f, 6.0f, MULTIPLIERS_7200, meanEnergy),
-                evaluateCombDynamic(avgSpectrumBuffer, "10000_rpm", 10000, 166.67f, 6.0f, MULTIPLIERS_10000, meanEnergy),
-                evaluateCombDynamic(avgSpectrumBuffer, "15000_rpm", 15000, 250.0f, 6.5f, MULTIPLIERS_15000, meanEnergy)
-        };
+        // 3. Ewaluacja wszystkich 4 profili prędkości obrotowej (Zero-GC: prealokowane CombScore[4])
+        evaluateCombDynamic(avgSpectrumBuffer, candidateScores[0], 90.0f, 4.5f, MULTIPLIERS_5400, meanEnergy);
+        evaluateCombDynamic(avgSpectrumBuffer, candidateScores[1], 120.0f, 6.0f, MULTIPLIERS_7200, meanEnergy);
+        evaluateCombDynamic(avgSpectrumBuffer, candidateScores[2], 166.67f, 6.0f, MULTIPLIERS_10000, meanEnergy);
+        evaluateCombDynamic(avgSpectrumBuffer, candidateScores[3], 250.0f, 6.5f, MULTIPLIERS_15000, meanEnergy);
 
         CombScore best = null;
-        for (CombScore c : candidates) {
+        for (CombScore c : candidateScores) {
             if (c.detected && (best == null || c.score > best.score)) {
                 best = c;
             }
@@ -144,15 +148,14 @@ public class RpmHarmonicsAnalyzer {
         float stallBeepFreq = 0f;
 
         if (!hasRotation) {
-            stallBeepFreq = detectStallBeepFreq(avgSpectrumBuffer, meanEnergy, 3.0f);
+            stallBeepFreq = detectStallBeepFreq(avgSpectrumBuffer, meanEnergy, 2.0f);
             if (stallBeepFreq <= 0f) {
                 float maxMean = 0f;
                 for (float v : maxSpectrumBuffer) {
                     maxMean += v;
                 }
                 maxMean /= Math.max(1, numBins);
-                // Dla Max-Hold wymagamy nieco wyższej ostrości (>= 4.0x) przeciwko szerokopasmowym klikom
-                stallBeepFreq = detectStallBeepFreq(maxSpectrumBuffer, maxMean, 4.0f);
+                stallBeepFreq = detectStallBeepFreq(maxSpectrumBuffer, maxMean, 2.5f);
             }
             hasStallBeep = (stallBeepFreq > 0f);
         }
@@ -182,7 +185,7 @@ public class RpmHarmonicsAnalyzer {
         int maxPeakBin = -1;
         for (int b = Math.max(1, binMin); b <= binMax; b++) {
             float val = spectrum[b];
-            if (val > maxPeakVal && val > meanEnergy * 5.0f && val > spectrum[b - 1] && val > spectrum[b + 1]) {
+            if (val > maxPeakVal && val > meanEnergy * 2.0f && val > spectrum[b - 1] && val > spectrum[b + 1]) {
                 int bgLow = Math.max(0, b - 12);
                 int bgHigh = Math.min(numBins - 1, b + 12);
                 int bgCount = 0;
@@ -208,9 +211,9 @@ public class RpmHarmonicsAnalyzer {
     private static class CombScore {
         final String rpmKey;
         final int nominalRpm;
-        final boolean detected;
-        final float score;
-        final float exactF0Hz;
+        boolean detected;
+        float score;
+        float exactF0Hz;
 
         CombScore(String rpmKey, int nominalRpm, boolean detected, float score, float exactF0Hz) {
             this.rpmKey = rpmKey;
@@ -219,17 +222,24 @@ public class RpmHarmonicsAnalyzer {
             this.score = score;
             this.exactF0Hz = exactF0Hz;
         }
+
+        void update(boolean detected, float score, float exactF0Hz) {
+            this.detected = detected;
+            this.score = score;
+            this.exactF0Hz = exactF0Hz;
+        }
     }
 
-    private CombScore evaluateCombDynamic(
+    private void evaluateCombDynamic(
             float[] spectrum,
-            String rpmKey,
-            int nominalRpm,
+            CombScore targetScore,
             float targetF0,
             float f0Tolerance,
             float[] multipliers,
             float meanEnergy
     ) {
+        String rpmKey = targetScore.rpmKey;
+        int nominalRpm = targetScore.nominalRpm;
         int binF0Min = Math.max(1, (int) Math.floor((targetF0 - f0Tolerance) / FREQ_BIN_WIDTH));
         int binF0Max = Math.min(spectrum.length - 2, (int) Math.ceil((targetF0 + f0Tolerance) / FREQ_BIN_WIDTH));
 
@@ -261,7 +271,8 @@ public class RpmHarmonicsAnalyzer {
 
         // Odrzucenie przydźwięku sieci energetycznej (60 Hz -> 120 Hz; 50/100 Hz -> 250 Hz)
         if (isMainsHumConfounder(spectrum, nominalRpm, maxF0Val)) {
-            return new CombScore(rpmKey, nominalRpm, false, 0f, exactF0Hz);
+            targetScore.update(false, 0f, exactF0Hz);
+            return;
         }
 
         double harmonicEnergy = (double) maxF0Val * maxF0Val;
@@ -283,7 +294,7 @@ public class RpmHarmonicsAnalyzer {
                 continue;
             }
 
-            float tol = Math.max(6.0f, hFreq * 0.02f);
+            float tol = Math.max(5.25f, hFreq * 0.025f);
             int hBinMin = Math.max(0, (int) ((hFreq - tol) / FREQ_BIN_WIDTH));
             int hBinMax = Math.min(spectrum.length - 1, (int) ((hFreq + tol) / FREQ_BIN_WIDTH));
 
@@ -329,7 +340,7 @@ public class RpmHarmonicsAnalyzer {
         boolean detected = (multiHitComb || single2ndHarmonicComb)
                 && (energyRatio >= 0.005f || harmonicHits >= 4);
 
-        return new CombScore(rpmKey, nominalRpm, detected, score, exactF0Hz);
+        targetScore.update(detected, score, exactF0Hz);
     }
 
     private boolean isMainsHumConfounder(float[] spectrum, int nominalRpm, float f0PeakVal) {
@@ -401,22 +412,40 @@ public class RpmHarmonicsAnalyzer {
         int hop = nFft / 2;
         int numSegments = 0;
 
-        for (int offset = 0; offset + nFft <= samples.length; offset += hop) {
-            for (int i = 0; i < nFft; i++) {
-                realBuffer[i] = (samples[offset + i] - dcMean) * hannWindow[i];
+        if (samples.length < nFft) {
+            for (int i = 0; i < samples.length; i++) {
+                realBuffer[i] = (samples[i] - dcMean) * hannWindow[i];
                 imagBuffer[i] = 0f;
             }
-
+            for (int i = samples.length; i < nFft; i++) {
+                realBuffer[i] = 0f;
+                imagBuffer[i] = 0f;
+            }
             radix2Fft(realBuffer, imagBuffer, nFft);
-
             for (int k = 0; k < halfFft; k++) {
                 float pwr = realBuffer[k] * realBuffer[k] + imagBuffer[k] * imagBuffer[k];
-                avgPowerBuffer[k] += pwr;
-                if (pwr > maxPowerBuffer[k]) {
-                    maxPowerBuffer[k] = pwr;
-                }
+                avgPowerBuffer[k] = pwr;
+                maxPowerBuffer[k] = pwr;
             }
-            numSegments++;
+            numSegments = 1;
+        } else {
+            for (int offset = 0; offset + nFft <= samples.length; offset += hop) {
+                for (int i = 0; i < nFft; i++) {
+                    realBuffer[i] = (samples[offset + i] - dcMean) * hannWindow[i];
+                    imagBuffer[i] = 0f;
+                }
+
+                radix2Fft(realBuffer, imagBuffer, nFft);
+
+                for (int k = 0; k < halfFft; k++) {
+                    float pwr = realBuffer[k] * realBuffer[k] + imagBuffer[k] * imagBuffer[k];
+                    avgPowerBuffer[k] += pwr;
+                    if (pwr > maxPowerBuffer[k]) {
+                        maxPowerBuffer[k] = pwr;
+                    }
+                }
+                numSegments++;
+            }
         }
 
         if (numSegments > 0) {

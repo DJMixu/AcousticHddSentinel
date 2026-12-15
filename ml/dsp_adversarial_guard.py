@@ -283,13 +283,14 @@ class DSPAdversarialGuard:
                 return False, ""
 
             # Kryterium 1: Twarde obcięcie fali (Hard Clipping)
-            if (clip_ratio > 0.02 and max_run >= 3) or (clip_ratio > 0.10):
-                if crest < 2.5 or flatness_high < 0.08:
-                    reason = f"Microphone hard clipping (clip_ratio={clip_ratio*100:.1f}%, max_run={max_run}, crest={crest:.2f}, flatness_high={flatness_high:.4f})"
-                    return True, reason
+            # Wymaga płaskich wierzchołków (max_run >= 3) ORAZ niskiej płaskości widmowej flatness_high < 0.08,
+            # dzięki czemu czysta sinusoida o peak >= 0.35 nie wyzwala fałszywego przesterowania.
+            if max_run >= 3 and (clip_ratio > 0.02 or crest < 2.5) and flatness_high < 0.08:
+                reason = f"Microphone hard clipping (clip_ratio={clip_ratio*100:.1f}%, max_run={max_run}, crest={crest:.2f}, flatness_high={flatness_high:.4f})"
+                return True, reason
 
-            # Kryterium 2: Niskodynamiczny ton przesterowany (Crest < 2.0 i grzebień harmoniczny THD)
-            if crest < 2.0 and flatness_high < 0.05:
+            # Kryterium 2: Niskodynamiczny ton przesterowany z płaskimi szczytami (Crest < 2.0 i grzebień harmoniczny THD)
+            if max_run >= 3 and crest < 2.0 and flatness_high < 0.05:
                 reason = f"Distorted tone / harmonic comb (crest={crest:.2f}, flatness_high={flatness_high:.4f})"
                 return True, reason
 
@@ -303,8 +304,8 @@ class DSPAdversarialGuard:
     ) -> Tuple[bool, str]:
         """
         Zwraca True, jeśli sygnał reprezentuje ciągły szum obracających się talerzy dysku enterprise (10k / 15k RPM)
-        o stabilnych harmonicznych obrotowych (166.7 Hz lub 250 Hz) i wysokiej stabilności czasowej,
-        mylonych przez sieć z tarciem głowic (scratching).
+        o stabilnych, ostrych harmonicznych obrotowych (166.7 Hz lub 250 Hz) na uśrednionym widmie Welcha
+        oraz niskim udziale tarcia wysokoczęstotliwościowego (> 4 kHz), bez fałszywego wyzwalania na szumie białym.
         """
         feats = self.compute_features(tensor)
         if feats["temporal_stability"] < 0.80 or feats["transient_density"] > 0.12:
@@ -312,25 +313,41 @@ class DSPAdversarialGuard:
 
         if waveform is not None and len(waveform) >= 1024:
             chunk = np.asarray(waveform, dtype=np.float32)
-            fft = np.abs(np.fft.rfft(chunk))
-            freqs = np.fft.rfftfreq(len(chunk), 1.0 / sr)
+            chunk = chunk - np.mean(chunk)
+            rms = float(np.sqrt(np.mean(chunk ** 2)))
+            if rms < 0.002:
+                return False, ""
 
-            # Sprawdzenie harmonicznych 10k RPM (~166.7 Hz) i 15k RPM (~250 Hz)
+            from ml.rpm_harmonics_analyzer import compute_high_res_spectrum, verify_temporal_pitch_stationarity
+
+            freqs, spec = compute_high_res_spectrum(chunk, sr=sr, n_fft=4096)
+            total_e = float(np.sum(spec ** 2) + 1e-12)
+            high_freq_ratio = float(np.sum(spec[freqs >= 4000] ** 2) / total_e)
+            if high_freq_ratio > 0.12:
+                return False, ""
+
+            # Sprawdzenie ostrych harmonicznych 10k RPM (~166.7 Hz) i 15k RPM (~250 Hz)
             for f_cand in [166.7, 250.0]:
-                m_f0 = (freqs >= f_cand - 6) & (freqs <= f_cand + 6)
-                if np.sum(m_f0) == 0:
+                m_f0 = (freqs >= f_cand - 6.0) & (freqs <= f_cand + 6.0)
+                m_f0_bg = (freqs >= f_cand - 25.0) & (freqs <= f_cand + 25.0) & ~m_f0
+                if np.sum(m_f0) == 0 or np.sum(m_f0_bg) == 0:
                     continue
-                f0 = freqs[m_f0][np.argmax(fft[m_f0])]
+                f0 = float(freqs[m_f0][np.argmax(spec[m_f0])])
+                f0_peak = float(np.max(spec[m_f0]))
+                f0_bg = float(np.median(spec[m_f0_bg]))
+                if (f0_peak / max(f0_bg, 1e-12)) < 2.2:
+                    continue
+
                 harmonics_found = 0
                 for h in [2, 3, 4, 5]:
                     target = f0 * h
-                    m_h = (freqs >= target - 5) & (freqs <= target + 5)
-                    m_bg = (freqs >= target - 25) & (freqs <= target + 25) & ~m_h
+                    m_h = (freqs >= target - 6.0) & (freqs <= target + 6.0)
+                    m_bg = (freqs >= target - 30.0) & (freqs <= target + 30.0) & ~m_h
                     if np.sum(m_h) > 0 and np.sum(m_bg) > 0:
-                        prom = np.max(fft[m_h]) / max(np.mean(fft[m_bg]), 1e-12)
-                        if prom > 1.35:
+                        prom = float(np.max(spec[m_h]) / max(np.median(spec[m_bg]), 1e-12))
+                        if prom > 1.65:
                             harmonics_found += 1
-                if harmonics_found >= 2:
+                if harmonics_found >= 2 and verify_temporal_pitch_stationarity(chunk, f0, sr=sr):
                     rpm_est = int(f0 * 60)
                     reason = f"Enterprise {rpm_est} RPM Spindle Windage (f0={f0:.1f}Hz, harmonics={harmonics_found}, stability={feats['temporal_stability']:.2f})"
                     return True, reason

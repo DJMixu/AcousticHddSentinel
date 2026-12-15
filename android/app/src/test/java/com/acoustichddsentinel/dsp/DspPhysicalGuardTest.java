@@ -191,4 +191,94 @@ public class DspPhysicalGuardTest {
         assertEquals("Sygnał w ciszy musi zachować dokładnie 0.0 prawdopodobieństwa awarii", 0.0f, faultProb, 1e-6f);
         assertEquals("Sygnał w ciszy musi mieć 100% prawdopodobieństwa klasy normal", 1.0f, res.sanitizedProbs[2], 1e-6f);
     }
+
+    @Test
+    public void testPureSineAbove035DoesNotTriggerFalseClipping() {
+        // H3: Czysta sinusoida o peak >= 0.35f (zarówno 120 Hz jak i 1500 Hz) NIE może wyzwalać fałszywego clippingu
+        int[] freqs = new int[]{120, 1500};
+        for (int freq : freqs) {
+            float[] sine = new float[N_SAMPLES];
+            for (int i = 0; i < N_SAMPLES; i++) {
+                sine[i] = (float) (0.50 * Math.sin(2.0 * Math.PI * freq * i / SR));
+            }
+            float[] rawProbs = new float[]{0.05f, 0.05f, 0.10f, 0.80f};
+            DspPhysicalGuard.SanitizationResult res = guard.sanitizeProbabilities(rawProbs, sine, null, null);
+            assertFalse("Czysta sinusoida " + freq + " Hz (peak=0.50) nie może być uznana za clipped", res.isMicrophoneClipped);
+        }
+    }
+
+    @Test
+    public void testBeepingWithoutStallPeak1050To3500NotVetoed() {
+        // C4: Sygnał beeping/stiction (np. modulowany pisk > 3500 Hz / 700 Hz stiction bez piku 1050-3500 Hz)
+        // bez potwierdzonej rotacji i bez zakłócenia OOD NIE może być wetowany
+        float[] samples = new float[N_SAMPLES];
+        for (int i = 0; i < N_SAMPLES; i++) {
+            double t = (double) i / SR;
+            double env = 0.5 + 0.5 * Math.sin(2.0 * Math.PI * 6.0 * t);
+            samples[i] = (float) (env * (0.20 * Math.sin(2.0 * Math.PI * 700.0 * t)
+                    + 0.15 * Math.sin(2.0 * Math.PI * 3800.0 * t)));
+        }
+        RpmHarmonicsAnalyzer.RpmResult rpmRes = new RpmHarmonicsAnalyzer.RpmResult(
+                false, null, 0, 0f, 0f, false, 0f, 0.14f
+        );
+        float[] rawProbs = new float[]{0.85f, 0.05f, 0.05f, 0.05f};
+        DspPhysicalGuard.SanitizationResult res = guard.sanitizeProbabilities(rawProbs, samples, null, rpmRes);
+
+        assertFalse("Beeping bez piku 1050-3500 Hz (brak rotacji i OOD) nie może być bezwarunkowo wetowany", res.vetoBeeping);
+        assertTrue("Prawdopodobieństwo beeping musi pozostać >= 0.80", res.sanitizedProbs[0] >= 0.80f);
+    }
+
+    @Test
+    public void testSilenceGateNotBypassedByRawRmsBelow0002() {
+        // H3: Nawet jeśli sygnał został podbity do RMS=0.025, rawRms < 0.002 uruchamia bramkę ciszy ADR-001
+        float[] boostedSamples = new float[N_SAMPLES];
+        for (int i = 0; i < N_SAMPLES; i++) {
+            boostedSamples[i] = (float) (0.035 * Math.sin(2.0 * Math.PI * 180.0 * i / SR));
+        }
+        float[] rawProbs = new float[]{0.10f, 0.70f, 0.10f, 0.10f};
+        DspPhysicalGuard.SanitizationResult res = guard.sanitizeProbabilities(
+                rawProbs, boostedSamples, (float[][]) null, null, 0.0010f, null
+        );
+        assertTrue("Bramka ciszy musi zadziałać dla rawRms < 0.002", res.isSilenceGate);
+        assertEquals(1.0f, res.sanitizedProbs[2], 1e-6f);
+        assertEquals(0.0f, res.sanitizedProbs[1], 1e-6f);
+    }
+
+    @Test
+    public void testCoilWhineAndMetronomeViaFlatTensor() {
+        // M2: Wąskopasmowy Coil Whine w tensorze Mel -> weto scratching
+        float[] samples = new float[N_SAMPLES];
+        for (int i = 0; i < N_SAMPLES; i++) {
+            samples[i] = (float) (0.15 * Math.sin(2.0 * Math.PI * 3200.0 * i / SR));
+        }
+        float[] flatTensor = new float[DspConstants.TENSOR_FLAT_SIZE];
+        for (int t = 0; t < DspConstants.TIME_STEPS; t++) {
+            for (int m = 0; m < DspConstants.N_MELS; m++) {
+                flatTensor[m * DspConstants.TIME_STEPS + t] = (m == 80 || m == 81) ? 6.0f : -1.0f;
+            }
+        }
+        float[] rawProbs = new float[]{0.05f, 0.05f, 0.10f, 0.80f};
+        DspPhysicalGuard.SanitizationResult cwRes = guard.sanitizeProbabilities(
+                rawProbs, samples, flatTensor, null, 0.10f, null
+        );
+        assertTrue("Wąskopasmowy ton w Mel musi zostać wykryty jako Coil Whine", cwRes.isCoilWhine);
+        assertTrue("Coil Whine musi nałożyć weto na scratching", cwRes.vetoScratching);
+        assertTrue(cwRes.sanitizedProbs[3] <= 0.02f);
+
+        // M2: Idealnie periodyczny metronom w tensorze Mel (co 30 ramek) -> weto clicking
+        float[] metroTensor = new float[DspConstants.TENSOR_FLAT_SIZE];
+        for (int t = 0; t < DspConstants.TIME_STEPS; t++) {
+            boolean isBeat = (t >= 20 && (t - 20) % 30 == 0);
+            for (int m = 0; m < DspConstants.N_MELS; m++) {
+                metroTensor[m * DspConstants.TIME_STEPS + t] = isBeat ? 5.0f : -0.5f;
+            }
+        }
+        float[] clickProbs = new float[]{0.05f, 0.80f, 0.10f, 0.05f};
+        DspPhysicalGuard.SanitizationResult metroRes = guard.sanitizeProbabilities(
+                clickProbs, samples, metroTensor, null, 0.10f, null
+        );
+        assertTrue("Regularne impulsy o zerowej zmienności interwałów muszą być wykryte jako metronom",
+                metroRes.isPeriodicMetronome);
+        assertTrue("Metronom musi nałożyć weto na clicking", metroRes.vetoClicking);
+    }
 }

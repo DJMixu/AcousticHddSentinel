@@ -30,15 +30,20 @@ class HybridAcousticSentinel:
         self.classes = ["beeping", "clicking", "normal", "scratching"]
         
         if model_weights_path is not None:
-            cp = torch.load(model_weights_path, map_location="cpu")
-            if "state_dict" in cp:
-                self.cnn_model.load_state_dict(cp["state_dict"])
-            else:
-                self.cnn_model.load_state_dict(cp)
-            if "classes" in cp:
-                self.classes = cp["classes"]
-            if "fault_prototypes" in cp.get("state_dict", cp):
-                self.cnn_model.use_open_set.fill_(True)
+            try:
+                cp = torch.load(model_weights_path, map_location="cpu")
+                if isinstance(cp, dict) and "state_dict" in cp:
+                    self.cnn_model.load_state_dict(cp["state_dict"])
+                else:
+                    self.cnn_model.load_state_dict(cp)
+                if isinstance(cp, dict) and "classes" in cp:
+                    self.classes = cp["classes"]
+                if isinstance(cp, dict) and cp.get("open_set_calibrated", False):
+                    self.cnn_model.use_open_set.fill_(True)
+                else:
+                    self.cnn_model.use_open_set.fill_(False)
+            except Exception as e:
+                raise RuntimeError(f"Failed to load model weights: {e}")
         self.cnn_model.to(self.device)
         self.cnn_model.eval()
 
@@ -76,16 +81,28 @@ class HybridAcousticSentinel:
         cnn_top_prob = float(cnn_probs[cnn_top_idx])
 
         # 3. Analiza transjentów (Crest Factor) dla stukania głowic (Clicking)
+        clicking_idx = self.classes.index("clicking") if "clicking" in self.classes else 1
+        normal_idx = self.classes.index("normal") if "normal" in self.classes else 2
+        scratching_idx = self.classes.index("scratching") if "scratching" in self.classes else 3
+
         peak_val = float(np.max(np.abs(y_chunk)))
         crest_factor = peak_val / (rms + 1e-9)
         # Klikanie głowicy HDD ma wysoki Crest Factor (> 4.5) oraz ostre impulsy w Delta
-        has_mechanical_clicks = (crest_factor > 4.5 and cnn_probs[1] > 0.40)
+        has_mechanical_clicks = (crest_factor > 4.5 and cnn_probs[clicking_idx] > 0.40)
 
         # 4. Fuzja decyzyjna:
         # A. Jeśli wykryto stabilną rotację silnika 5400 RPM lub 7200 RPM,
-        #    a brak jest silnych impulsów klikania ani zatarcia silnika:
+        #    a brak jest silnych impulsów klikania, pewnego tarcia (scratching/clicking) ani zatarcia silnika:
         #    -> DYSK JEST ZDROWY (NORMAL)!
-        if peak_analysis["has_rotation"] and not has_mechanical_clicks and not peak_analysis["has_stall_beep"]:
+        has_confident_scratching = (cnn_top_class == "scratching" and cnn_top_prob >= 0.50) or (cnn_probs[scratching_idx] >= 0.50)
+        has_confident_clicking = (cnn_top_class == "clicking" and cnn_top_prob >= 0.50) or (cnn_probs[clicking_idx] >= 0.50)
+        if (
+            peak_analysis["has_rotation"]
+            and not has_mechanical_clicks
+            and not peak_analysis["has_stall_beep"]
+            and not has_confident_scratching
+            and not has_confident_clicking
+        ):
             rpm_str = peak_analysis["detected_rpm"].replace("_", " ").upper()
             return {
                 "decision": "normal",
@@ -105,7 +122,7 @@ class HybridAcousticSentinel:
             return {
                 "decision": "clicking",
                 "is_anomaly": True,
-                "confidence": float(cnn_probs[1]),
+                "confidence": float(cnn_probs[clicking_idx]),
                 "rpm_detected": peak_analysis["detected_rpm"],
                 "mechanism": f"Wykryto periodyczne uderzenia pozycjonera głowic w odbojnik (Crest Factor={crest_factor:.1f}).",
                 "cnn_probabilities": {self.classes[i]: float(cnn_probs[i]) for i in range(len(self.classes))},
@@ -116,7 +133,7 @@ class HybridAcousticSentinel:
         # C. Jeśli wykryto ostry pisk stojana (Stall Beep) przy braku rotacji i braku uderzeń głowic,
         #    a model CNN nie wskazuje z wysoką pewnością (>= 80%) na dźwięk normalny/wentylatora:
         #    -> ZATARCIE SILNIKA (BEEPING / SEIZED SPINDLE)!
-        if peak_analysis["has_stall_beep"] and not peak_analysis["has_rotation"] and cnn_probs[2] < 0.80:
+        if peak_analysis["has_stall_beep"] and not peak_analysis["has_rotation"] and cnn_probs[normal_idx] < 0.80:
             return {
                 "decision": "beeping",
                 "is_anomaly": True,

@@ -59,15 +59,72 @@ public class MainViewModelVerdictTest {
     }
 
     @Test
-    public void testSingleWindowWithoutRpmProducesAmbientWithShortScanAnnotation() {
+    public void testSingleWindowQuietNormalWithoutRpmProducesNormalWithShortScanAnnotation() {
         ClassificationResult normalWindow = createResult("normal", 0.02f, 0.03f, 0.92f, 0.03f, false, 30L);
         List<ClassificationResult> windows = Collections.singletonList(normalWindow);
 
         MainViewModel.FinalVerdict verdict = MainViewModel.computeFinalVerdict(windows, null, null);
 
         assertFalse(verdict.isFinalFault);
-        assertEquals("ambient", verdict.finalDominantClass);
+        assertEquals("H4: Cichy sprawny dysk bez piku RPM musi otrzymać normal zamiast ambient", "normal", verdict.finalDominantClass);
         assertTrue(verdict.customRecommendation.contains(MainViewModel.SHORT_SCAN_ANNOTATION));
+    }
+
+    @Test
+    public void testQuietHealthyDriveWithoutRpmProducesNormal() {
+        ClassificationResult w1 = createResult("normal", 0.03f, 0.02f, 0.91f, 0.04f, false, 32L);
+        ClassificationResult w2 = createResult("normal", 0.02f, 0.03f, 0.90f, 0.05f, false, 34L);
+        List<ClassificationResult> windows = Arrays.asList(w1, w2);
+
+        MainViewModel.FinalVerdict verdict = MainViewModel.computeFinalVerdict(
+                windows, null, null, 0, 0, 0.015f
+        );
+
+        assertFalse(verdict.isFinalFault);
+        assertEquals("normal", verdict.finalDominantClass);
+        assertEquals(0.905f, verdict.finalConfidence, 0.01f);
+    }
+
+    @Test
+    public void testFanNoiseWithoutRpmProducesAmbient() {
+        ClassificationResult w1 = createResult("normal", 0.01f, 0.02f, 0.95f, 0.02f, false, 30L);
+        ClassificationResult w2 = createResult("normal", 0.01f, 0.02f, 0.95f, 0.02f, false, 30L);
+        List<ClassificationResult> windows = Arrays.asList(w1, w2);
+
+        MainViewModel.FinalVerdict verdict = MainViewModel.computeFinalVerdict(
+                windows, null, null, 2, 0, 0.030f
+        );
+
+        assertFalse(verdict.isFinalFault);
+        assertEquals("Wentylator OOD wykryty przez strażnika bez RPM musi dać ambient", "ambient", verdict.finalDominantClass);
+    }
+
+    @Test
+    public void testSilenceWithoutRpmProducesAmbient() {
+        ClassificationResult w1 = createResult("normal", 0.0f, 0.0f, 1.0f, 0.0f, false, 28L);
+        List<ClassificationResult> windows = Collections.singletonList(w1);
+
+        MainViewModel.FinalVerdict verdict = MainViewModel.computeFinalVerdict(
+                windows, null, null, 1, 1, 0.001f
+        );
+
+        assertFalse(verdict.isFinalFault);
+        assertEquals("Cisza rawRms < 0.002 musi dać ambient", "ambient", verdict.finalDominantClass);
+        assertTrue(verdict.customRecommendation.contains(MainViewModel.SHORT_SCAN_ANNOTATION));
+    }
+
+    @Test
+    public void testHighEntropyWithoutRpmProducesAmbient() {
+        ClassificationResult w1 = createResult("normal", 0.24f, 0.25f, 0.28f, 0.23f, false, 30L);
+        ClassificationResult w2 = createResult("normal", 0.24f, 0.25f, 0.28f, 0.23f, false, 30L);
+        List<ClassificationResult> windows = Arrays.asList(w1, w2);
+
+        MainViewModel.FinalVerdict verdict = MainViewModel.computeFinalVerdict(
+                windows, null, null, 0, 0, 0.020f
+        );
+
+        assertFalse(verdict.isFinalFault);
+        assertEquals("Wysoka entropia i niska pewność probNormal bez RPM musi dać ambient", "ambient", verdict.finalDominantClass);
     }
 
     @Test

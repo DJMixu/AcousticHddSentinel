@@ -197,4 +197,18 @@ public class RpmHarmonicsAnalyzerTest {
         assertFalse(res.hasStallBeep);
         assertNull(res.detectedRpm);
     }
+
+    @Test
+    public void testShortBufferZeroPaddingProducesValidSpectrum() {
+        // M2: Bufor krótszy niż FFT_SIZE=4096 (np. 2048 próbek) nie może dawać zerowego widma
+        int shortLen = 2048;
+        float[] shortSamples = new float[shortLen];
+        for (int i = 0; i < shortLen; i++) {
+            double t = (double) i / sampleRate;
+            shortSamples[i] = (float) (0.30 * Math.sin(2.0 * Math.PI * 1500.0 * t));
+        }
+        RpmHarmonicsAnalyzer.RpmResult res = analyzer.analyzeChunk(shortSamples);
+        assertTrue("Krótki bufor < 4096 z piskiem 1500 Hz po zero-paddingu musi wykryć hasStallBeep", res.hasStallBeep);
+        assertEquals(1500.0f, res.stallBeepFreqHz, 30.0f);
+    }
 }

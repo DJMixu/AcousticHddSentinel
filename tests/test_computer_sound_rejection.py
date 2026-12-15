@@ -29,6 +29,11 @@ import librosa
 import scipy.signal as signal
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+DATA_ROOT = PROJECT_ROOT
+if not (DATA_ROOT / "data" / "raw" / "verified_real").exists():
+    _main_repo = Path("/home/DJMixu/Pulpit/AcousticHddSentinel")
+    if (_main_repo / "data" / "raw" / "verified_real").exists():
+        DATA_ROOT = _main_repo
 sys.path.insert(0, str(PROJECT_ROOT))
 from ml.hybrid_acoustic_sentinel import HybridAcousticSentinel
 from ml.hdd_audio_encoder import TARGET_SR
@@ -37,13 +42,17 @@ class TestComputerSoundRejectionAndRpm(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        weights_path = str(PROJECT_ROOT / "training_output" / "best_hdd_cnn_model.pt")
-        cls.sentinel = HybridAcousticSentinel(model_weights_path=weights_path)
+        weights_path = PROJECT_ROOT / "training_output" / "best_hdd_cnn_model.pt"
+        if not weights_path.exists():
+            fallback = Path("/home/DJMixu/Pulpit/AcousticHddSentinel/training_output/best_hdd_cnn_model.pt")
+            if fallback.exists():
+                weights_path = fallback
+        cls.sentinel = HybridAcousticSentinel(model_weights_path=str(weights_path))
         cls.sr = TARGET_SR
 
     def test_real_healthy_7200_rpm_drive(self):
         """Autentyczny dysk Toshiba N300 7200 RPM musi zostać sklasyfikowany jako ZDROWY (NORMAL, 7200 RPM)."""
-        p = PROJECT_ROOT / "data" / "raw" / "verified_real" / "TOSHIBA_HDWR480_7200rpm_healthy_spinup.wav"
+        p = DATA_ROOT / "data" / "raw" / "verified_real" / "TOSHIBA_HDWR480_7200rpm_healthy_spinup.wav"
         self.assertTrue(p.exists(), f"Plik {p} nie istnieje!")
         y, _ = librosa.load(str(p), sr=self.sr)
         
@@ -58,7 +67,7 @@ class TestComputerSoundRejectionAndRpm(unittest.TestCase):
 
     def test_real_pc_chassis_fan(self):
         """Prawdziwy wentylator PC NIE MOŻE być sklasyfikowany jako awaria HDD (scratching/beeping/clicking)!"""
-        p = PROJECT_ROOT / "data" / "raw" / "computer_ambient" / "Sounds_made_by_a_fan.wav"
+        p = DATA_ROOT / "data" / "raw" / "computer_ambient" / "Sounds_made_by_a_fan.wav"
         self.assertTrue(p.exists(), f"Plik {p} nie istnieje!")
         y, _ = librosa.load(str(p), sr=self.sr)
         
@@ -107,7 +116,7 @@ class TestComputerSoundRejectionAndRpm(unittest.TestCase):
 
     def test_real_faulty_hdd_clicking_detected(self):
         """Prawdziwa awaria głowic (Aesonlabs Clicking) musi być niezmiennie wykryta jako CLICKING."""
-        p = PROJECT_ROOT / "data" / "raw" / "aesonlabs" / "Aesonlabs Data Recovery_Clicking Hard Drive.wav"
+        p = DATA_ROOT / "data" / "raw" / "aesonlabs" / "Aesonlabs Data Recovery_Clicking Hard Drive.wav"
         self.assertTrue(p.exists(), f"Plik {p} nie istnieje!")
         y, _ = librosa.load(str(p), sr=self.sr)
         
@@ -120,7 +129,7 @@ class TestComputerSoundRejectionAndRpm(unittest.TestCase):
 
     def test_seized_spindle_motor_stall_beep_detected(self):
         """Autentyczne zatarcie silnika (Seized Spindle Beeping) musi być wykryte jako BEEPING."""
-        p = PROJECT_ROOT / "data" / "raw" / "additional" / "Seized Spindle.mp3"
+        p = DATA_ROOT / "data" / "raw" / "additional" / "Seized Spindle.mp3"
         self.assertTrue(p.exists(), f"Plik {p} nie istnieje!")
         y, _ = librosa.load(str(p), sr=self.sr)
         
@@ -129,6 +138,47 @@ class TestComputerSoundRejectionAndRpm(unittest.TestCase):
         print(f"[TEST 6] Zatarty silnik (Seized Spindle): Decyzja={res['decision'].upper()}, Anomalia={res['is_anomaly']}")
         self.assertTrue(res["is_anomaly"])
         self.assertEqual(res["decision"], "beeping")
+
+    def test_scratching_with_rotation_not_overwritten_to_normal(self):
+        """C4: Pewna predykcja scratching NIE może zostać nadpisana na normal przez samą obecność rotacji RPM."""
+        import torch
+        from unittest.mock import patch
+
+        num_samples = int(3.0 * self.sr)
+        t = np.linspace(0, 3.0, num_samples, endpoint=False)
+        # Sygnał z wyraźną rotacją 7200 RPM (120 Hz + harmoniczne)
+        y = (
+            0.25 * np.sin(2 * np.pi * 120.0 * t)
+            + 0.15 * np.sin(2 * np.pi * 240.0 * t)
+            + 0.10 * np.sin(2 * np.pi * 360.0 * t)
+            + 0.05 * np.sin(2 * np.pi * 480.0 * t)
+        ).astype(np.float32)
+
+        sentinel_mocked = HybridAcousticSentinel(model_weights_path=None)
+        scratch_probs = torch.tensor([[0.02, 0.03, 0.05, 0.90]], dtype=torch.float32)
+        with patch.object(sentinel_mocked.cnn_model, "forward", return_value=scratch_probs):
+            res = sentinel_mocked.diagnose_chunk(y)
+
+        self.assertEqual(res["decision"], "scratching")
+        self.assertTrue(res["is_anomaly"])
+        self.assertEqual(res["rpm_detected"], "7200_rpm")
+
+    def test_open_set_only_enabled_when_calibrated(self):
+        """C4: use_open_set może być włączone wyłącznie gdy open_set_calibrated=True w checkpoincie."""
+        import tempfile
+        import torch
+        from ml.model_cnn import AcousticHddSentinelCNN
+
+        model = AcousticHddSentinelCNN(num_classes=4)
+        with tempfile.NamedTemporaryFile(suffix=".pt") as f_uncal, tempfile.NamedTemporaryFile(suffix=".pt") as f_cal:
+            torch.save({"state_dict": model.state_dict(), "open_set_calibrated": False}, f_uncal.name)
+            torch.save({"state_dict": model.state_dict(), "open_set_calibrated": True}, f_cal.name)
+
+            s_uncal = HybridAcousticSentinel(model_weights_path=f_uncal.name)
+            s_cal = HybridAcousticSentinel(model_weights_path=f_cal.name)
+
+            self.assertFalse(bool(s_uncal.cnn_model.use_open_set.item()))
+            self.assertTrue(bool(s_cal.cnn_model.use_open_set.item()))
 
 
 if __name__ == "__main__":

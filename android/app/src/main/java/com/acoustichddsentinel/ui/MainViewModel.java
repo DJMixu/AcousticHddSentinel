@@ -236,6 +236,9 @@ public class MainViewModel extends AndroidViewModel {
         final ClassificationResult[] bestAnomalyContainer = new ClassificationResult[1];
         final AudioChunk[] repChunkContainer = new AudioChunk[1];
         final int[] faultWindowCountContainer = new int[1];
+        final int[] ambientOodWindowCountContainer = new int[1];
+        final int[] silenceWindowCountContainer = new int[1];
+        final float[] maxRawRmsContainer = new float[]{-1.0f};
         final String[] activeStatusMessage = new String[]{"Rejestracja wycinka bazowego (min. 3.0s)..."};
 
         audioRecorder.startAdaptiveListening(maxSeconds, new AudioRecorder.AdaptiveStreamCallback() {
@@ -280,10 +283,23 @@ public class MainViewModel extends AndroidViewModel {
                             res.getProbabilities().getOrDefault("scratching", 0f)
                     };
 
-                    // Zastosowanie fizycznego strażnika DSP (twarde weta dla szumów wentylatorów, clippingu itp.)
+                    // Zastosowanie fizycznego strażnika DSP (twarde weta dla szumów wentylatorów, clippingu, OOD itp.)
                     DspPhysicalGuard.SanitizationResult guardResult = dspPhysicalGuard.sanitizeProbabilities(
-                            rawProbs, samples, null, rpmRes
+                            rawProbs, samples, flatTensor, rpmRes, chunk.getRawRms(), chunk.getRawSamples()
                     );
+                    if (guardResult.rawRms > maxRawRmsContainer[0]) {
+                        maxRawRmsContainer[0] = guardResult.rawRms;
+                    }
+                    if (guardResult.isSilenceGate) {
+                        silenceWindowCountContainer[0]++;
+                    }
+                    if (guardResult.isAerodynamicFanOrPurifier
+                            || guardResult.isCityTrafficNoise
+                            || guardResult.isCoilWhine
+                            || guardResult.isPeriodicMetronome
+                            || guardResult.isSilenceGate) {
+                        ambientOodWindowCountContainer[0]++;
+                    }
                     float[] sanProbs = guardResult.sanitizedProbs;
                     Map<String, Float> sanProbsMap = new HashMap<>();
                     sanProbsMap.put("beeping", sanProbs[0]);
@@ -398,7 +414,8 @@ public class MainViewModel extends AndroidViewModel {
                         : "Zakończono pełny nasłuch 9.0s • Generowanie raportu...");
                 uiState.postValue(DiagnosticUiState.processing(procMsg));
                 finalizeDiagnostic(sessionId, effectiveHddName, windowResults, windowChunks, repChunkContainer[0],
-                        hasAnomalyContainer[0], bestAnomalyContainer[0], detectedRpmContainer[0]);
+                        hasAnomalyContainer[0], bestAnomalyContainer[0], detectedRpmContainer[0],
+                        ambientOodWindowCountContainer[0], silenceWindowCountContainer[0], maxRawRmsContainer[0]);
             }
 
             @Override
@@ -421,7 +438,10 @@ public class MainViewModel extends AndroidViewModel {
                                     AudioChunk representativeChunk,
                                     boolean hasMechanicalAnomaly,
                                     ClassificationResult bestAnomalyResult,
-                                    String detectedRpmOverall) {
+                                    String detectedRpmOverall,
+                                    int ambientOodWindowsCount,
+                                    int silenceWindowsCount,
+                                    float maxRawRms) {
         submitBackgroundTask(() -> {
             if (isCleared.get() || activeSessionId.get() != sessionId) {
                 return;
@@ -433,7 +453,10 @@ public class MainViewModel extends AndroidViewModel {
                 }
 
                 int numWindows = windowResults.size();
-                FinalVerdict verdict = computeFinalVerdict(windowResults, bestAnomalyResult, detectedRpmOverall);
+                FinalVerdict verdict = computeFinalVerdict(
+                        windowResults, bestAnomalyResult, detectedRpmOverall,
+                        ambientOodWindowsCount, silenceWindowsCount, maxRawRms
+                );
 
                 if (isCleared.get() || activeSessionId.get() != sessionId) {
                     return;
@@ -534,6 +557,23 @@ public class MainViewModel extends AndroidViewModel {
     static FinalVerdict computeFinalVerdict(List<ClassificationResult> windowResults,
                                             ClassificationResult bestAnomalyResult,
                                             String detectedRpmOverall) {
+        return computeFinalVerdict(
+                windowResults, bestAnomalyResult, detectedRpmOverall,
+                0, 0, DspConstants.RMS_SILENCE_THRESHOLD
+        );
+    }
+
+    /**
+     * Rozszerzona logika werdyktu końcowego (C8 + H4):
+     * Nie wymusza "ambient" wyłącznie z powodu detectedRpmOverall == null;
+     * rozróżnia "normal" vs "ambient" po sygnałach OOD strażnika, bramce rawRms, pewności probNormal i entropii.
+     */
+    static FinalVerdict computeFinalVerdict(List<ClassificationResult> windowResults,
+                                            ClassificationResult bestAnomalyResult,
+                                            String detectedRpmOverall,
+                                            int ambientOodWindowsCount,
+                                            int silenceWindowsCount,
+                                            float maxRawRms) {
         int numWindows = windowResults.size();
         Map<String, Float> avgProbs = new HashMap<>();
         long totalInfTime = 0L;
@@ -569,15 +609,28 @@ public class MainViewModel extends AndroidViewModel {
             customRecommendation = "Wykryto wyraźne uszkodzenie mechaniczne dysku twardego (pewność: "
                     + (int) (finalConfidence * 100) + "%). Zalecana natychmiastowa kopia zapasowa.";
         } else {
-            if (detectedRpmOverall != null) {
+            float probNormal = avgProbs.getOrDefault("normal", 0.0f);
+            double normEntropy = computeNormalizedEntropy(avgProbs);
+            boolean allSilence = (silenceWindowsCount >= numWindows)
+                    || (maxRawRms >= 0.0f && maxRawRms < DspConstants.RMS_SILENCE_THRESHOLD);
+            boolean majorityAmbientOod = (ambientOodWindowsCount > 0 && ambientOodWindowsCount * 2 >= numWindows);
+            boolean lowConfOrHighEntropy = (probNormal < 0.55f) || (normEntropy > 0.78);
+
+            if (detectedRpmOverall != null && !allSilence) {
                 finalDominantClass = "normal";
-                finalConfidence = avgProbs.getOrDefault("normal", 0.90f);
+                finalConfidence = probNormal;
                 customRecommendation = "Dysk sprawny (wykryto stabilną rotację " + detectedRpmOverall
                         + ", brak sygnatur uszkodzeń mechanicznych).";
-            } else {
+            } else if (allSilence || majorityAmbientOod || lowConfOrHighEntropy) {
                 finalDominantClass = "ambient";
-                finalConfidence = avgProbs.getOrDefault("normal", 0.85f);
-                customRecommendation = "Nie wiadomo — brak wyraźnych oznak awarii HDD (zarejestrowano szum tła, wentylatory lub inne urządzenie).";
+                finalConfidence = allSilence ? 1.0f : probNormal;
+                customRecommendation = allSilence
+                        ? "Brak wyraźnego sygnału dysku HDD (cisza lub zbyt niski poziom dźwięku < 0.002 RMS)."
+                        : "Nie wiadomo — brak wyraźnych oznak awarii HDD (zarejestrowano szum tła, wentylatory lub inne urządzenie).";
+            } else {
+                finalDominantClass = "normal";
+                finalConfidence = probNormal;
+                customRecommendation = "Dysk sprawny (cichy napęd bez wyraźnego piku RPM, brak sygnatur uszkodzeń mechanicznych).";
             }
         }
 
@@ -587,6 +640,26 @@ public class MainViewModel extends AndroidViewModel {
 
         long avgInfTimeMs = numWindows > 0 ? (totalInfTime / numWindows) : 0L;
         return new FinalVerdict(finalDominantClass, finalConfidence, isFinalFault, customRecommendation, avgProbs, avgInfTimeMs);
+    }
+
+    private static double computeNormalizedEntropy(Map<String, Float> avgProbs) {
+        float p0 = Math.max(0f, avgProbs.getOrDefault("beeping", 0f));
+        float p1 = Math.max(0f, avgProbs.getOrDefault("clicking", 0f));
+        float p2 = Math.max(0f, avgProbs.getOrDefault("normal", 0f));
+        float p3 = Math.max(0f, avgProbs.getOrDefault("scratching", 0f));
+        float sum = p0 + p1 + p2 + p3;
+        if (sum <= 1e-6f) {
+            return 1.0;
+        }
+        double entropy = 0.0;
+        float[] probs = new float[]{p0, p1, p2, p3};
+        for (float p : probs) {
+            double pn = p / sum;
+            if (pn > 1e-9) {
+                entropy -= pn * Math.log(pn);
+            }
+        }
+        return entropy / Math.log(4.0);
     }
 
     static final class FinalVerdict {

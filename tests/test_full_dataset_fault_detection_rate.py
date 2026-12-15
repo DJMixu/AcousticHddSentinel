@@ -4,20 +4,14 @@ HDD Acoustic Sentinel - Weryfikacja Wykrywalności Awarii na 100% Całego Datase
 Single Source of Truth: ADR-001, ADR-002, AGENTS.md
 
 Cel skryptu:
-Odpowiedź na pytanie: "Czy wykrywalność błędów (awarii) wynosi 50% na całym datasiecie?"
-1. Testuje 100% tensorów w dataset_encoded (łącznie 6 840 tensorów):
-   - Zbiór TEST:     516 tensorów (213 awarii, 303 sprawne)
-   - Zbiór VALIDATE: 279 tensorów (131 awarii, 148 sprawne)
-   - Zbiór TRAIN:    6 045 tensorów (3 421 awarii, 2 624 sprawne)
-   - CAŁY DATASET:   6 840 tensorów (3 765 awarii, 3 075 sprawne)
-2. Sprawdza wykrywalność awarii:
+1. Weryfikuje pełny potok aplikacji na rzeczywistych nagraniach audio z dataset_categorized/:
    - Surowy model ONNX (Raw CNN)
-   - Po użyciu DSP (DSP Guard & Sanitization)
+   - Pełny strażnik DSP z rzeczywistą falą audio (waveform=chunk) oraz analizatorem RPM (rpm_result)
    - Dla różnych progów decyzyjnych:
      * Próg operacyjny ADR-002: P(fault) >= 0.70
      * Standardowy próg binarny: P(fault) >= 0.50
      * Klasyfikacja dominująca: argmax(probs) != 'normal'
-3. Generuje pełną macierz pomyłek i raport numeryczny.
+2. Generuje pełny raport numeryczny do training_output/full_dataset_fault_detection_summary.json.
 """
 
 import os
@@ -25,36 +19,54 @@ import sys
 import json
 import time
 from pathlib import Path
-from typing import Dict, List, Tuple, Any
+from typing import Dict, Any
 
 import numpy as np
+import librosa
 import onnxruntime as ort
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-os.chdir(PROJECT_ROOT)
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 if str(PROJECT_ROOT / "ml") not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT / "ml"))
 
 from ml.dsp_adversarial_guard import DSPAdversarialGuard, CLASSES
+from ml.hdd_audio_encoder import split_files, slice_waveform, encode_audio_chunk, TARGET_SR
+from ml.rpm_harmonics_analyzer import analyze_frequency_peaks
 
-ENCODED_DIR = PROJECT_ROOT / "dataset_encoded"
+MAIN_REPO_FALLBACK = Path("/home/DJMixu/Pulpit/AcousticHddSentinel")
+
+CATEGORIZED_DIR = PROJECT_ROOT / "dataset_categorized"
+if not CATEGORIZED_DIR.exists() and (MAIN_REPO_FALLBACK / "dataset_categorized").exists():
+    CATEGORIZED_DIR = MAIN_REPO_FALLBACK / "dataset_categorized"
+
 MODEL_PATH = PROJECT_ROOT / "exported_models" / "best_hdd_cnn_model.onnx"
 if not MODEL_PATH.exists():
     MODEL_PATH = PROJECT_ROOT / "exported_models" / "best_hdd_cnn_model_int8.onnx"
+if not MODEL_PATH.exists() and (MAIN_REPO_FALLBACK / "exported_models" / "best_hdd_cnn_model.onnx").exists():
+    MODEL_PATH = MAIN_REPO_FALLBACK / "exported_models" / "best_hdd_cnn_model.onnx"
+if not MODEL_PATH.exists() and (MAIN_REPO_FALLBACK / "exported_models" / "best_hdd_cnn_model_int8.onnx").exists():
+    MODEL_PATH = MAIN_REPO_FALLBACK / "exported_models" / "best_hdd_cnn_model_int8.onnx"
 
 
 def run_full_dataset_test():
     print("=" * 80)
-    print("WERYFIKACJA WYKRYWALNOŚCI AWARII NA 100% CAŁEGO DATASETU (6 840 TENSORÓW)")
+    print("WERYFIKACJA WYKRYWALNOŚCI AWARII NA CAŁYM DATASECIE AUDIO (Z PEŁNYM DSP GUARD)")
     print("=" * 80)
-    print(f"Model ONNX: {MODEL_PATH.name}")
+    print(f"Dataset audio: {CATEGORIZED_DIR}")
+    print(f"Model ONNX:    {MODEL_PATH}")
+
+    if not CATEGORIZED_DIR.exists():
+        raise FileNotFoundError(f"Brak katalogu dataset_categorized: {CATEGORIZED_DIR}")
+    if not MODEL_PATH.exists():
+        raise FileNotFoundError(f"Brak modelu ONNX: {MODEL_PATH}")
 
     session = ort.InferenceSession(str(MODEL_PATH), providers=["CPUExecutionProvider"])
     input_name = session.get_inputs()[0].name
     guard = DSPAdversarialGuard()
 
+    file_splits = split_files(CATEGORIZED_DIR)
     splits = ["test", "validate", "train"]
     overall_stats: Dict[str, Any] = {}
 
@@ -75,8 +87,9 @@ def run_full_dataset_test():
     start_time = time.time()
 
     for split in splits:
-        split_dir = ENCODED_DIR / split
-        print(f"\n--- BADANIE ZBIORU: {split.upper()} ---")
+        is_train = (split == "train")
+        file_tuples = file_splits.get(split, [])
+        print(f"\n--- BADANIE ZBIORU: {split.upper()} ({len(file_tuples)} plików źródłowych) ---")
 
         split_faults = 0
         split_normal = 0
@@ -87,20 +100,19 @@ def run_full_dataset_test():
         split_raw_fp_70 = 0
         split_dsp_fp_70 = 0
 
-        for cls in CLASSES:
-            cls_dir = split_dir / cls
-            if not cls_dir.exists():
+        for fpath, cls in file_tuples:
+            if cls not in class_stats:
                 continue
-            files = sorted(list(cls_dir.glob("*.npy")))
             is_fault = (cls != "normal")
+            try:
+                y, _ = librosa.load(str(fpath), sr=TARGET_SR, mono=True)
+            except Exception as e:
+                print(f"  [WARN] Błąd odczytu {fpath.name}: {e}")
+                continue
 
-            for f in files:
-                tensor = np.load(f)
-                if tensor.shape == (128, 259, 3):
-                    tensor_cf = np.transpose(tensor, (2, 0, 1))
-                else:
-                    tensor_cf = tensor
-
+            chunks = slice_waveform(y, sr=TARGET_SR, is_train=is_train)
+            for chunk in chunks:
+                tensor_cf = encode_audio_chunk(chunk, sr=TARGET_SR, tensor_format="pytorch")
                 tensor_in = np.expand_dims(tensor_cf, axis=0).astype(np.float32)
 
                 # 1. Inferencja surowego modelu ONNX
@@ -109,8 +121,11 @@ def run_full_dataset_test():
                 raw_argmax_idx = int(np.argmax(raw_probs))
                 raw_argmax_class = CLASSES[raw_argmax_idx]
 
-                # 2. Potok DSP
-                san_probs, guarded, _ = guard.protect_and_sanitize_predictions(raw_probs, tensor_cf)
+                # 2. Analiza fizyczna RPM oraz strażnik DSP na rzeczywistej fali waveform
+                rpm_result = analyze_frequency_peaks(chunk, sr=TARGET_SR)
+                san_probs, guarded, _ = guard.protect_and_sanitize_predictions(
+                    raw_probs, tensor_cf, waveform=chunk, rpm_result=rpm_result
+                )
                 san_total = float(np.sum(san_probs))
                 dsp_probs = (san_probs / san_total) if san_total > 0 else san_probs
                 dsp_fault_prob = float(dsp_probs[0] + dsp_probs[1] + dsp_probs[3])
@@ -166,11 +181,11 @@ def run_full_dataset_test():
         raw_fpr_70 = (split_raw_fp_70 / split_normal * 100.0) if split_normal > 0 else 0.0
         dsp_fpr_70 = (split_dsp_fp_70 / split_normal * 100.0) if split_normal > 0 else 0.0
 
-        print(f"  Liczba próbek w zbiorze: {split_faults + split_normal} (Awarie: {split_faults}, Sprawne: {split_normal})")
+        print(f"  Liczba wycinków w zbiorze: {split_faults + split_normal} (Awarie: {split_faults}, Sprawne: {split_normal})")
         print(f"  Wykrywalność awarii BEZ DSP (P(fault) >= 0.70): {split_raw_det_70}/{split_faults} ({raw_rec_70:.2f}%)")
         print(f"  Wykrywalność awarii PO DSP  (P(fault) >= 0.70): {split_dsp_det_70}/{split_faults} ({dsp_rec_70:.2f}%)")
         print(f"  Wykrywalność awarii PO DSP  (P(fault) >= 0.50): {split_dsp_det_50}/{split_faults} ({dsp_rec_50:.2f}%)")
-        print(f"  Fałszywe alarmy na sprawnych (FPR) PO DSP:     {split_dsp_fp_70}/{split_normal} ({dsp_fpr_70:.2f}%)")
+        print(f"  Fałszywe alarmy na sprawnych (FPR) BEZ/PO DSP: {split_raw_fp_70}/{split_normal} ({raw_fpr_70:.2f}%) -> {split_dsp_fp_70}/{split_normal} ({dsp_fpr_70:.2f}%)")
 
         overall_stats[split] = {
             "total_samples": split_faults + split_normal,
@@ -178,14 +193,16 @@ def run_full_dataset_test():
             "normal": split_normal,
             "raw_rec_70": raw_rec_70,
             "dsp_rec_70": dsp_rec_70,
+            "raw_rec_50": raw_rec_50,
             "dsp_rec_50": dsp_rec_50,
+            "raw_fpr_70": raw_fpr_70,
             "dsp_fpr_70": dsp_fpr_70
         }
 
     elapsed = time.time() - start_time
 
     # =========================================================================
-    # PODSUMOWANIE DLA 100% CAŁEGO DATASETU
+    # PODSUMOWANIE DLA CAŁEGO DATASETU AUDIO
     # =========================================================================
     overall_raw_rec_70 = (total_raw_detected_70 / total_dataset_faults * 100.0) if total_dataset_faults > 0 else 0.0
     overall_dsp_rec_70 = (total_dsp_detected_70 / total_dataset_faults * 100.0) if total_dataset_faults > 0 else 0.0
@@ -193,12 +210,13 @@ def run_full_dataset_test():
     overall_dsp_rec_argmax = (total_dsp_detected_argmax / total_dataset_faults * 100.0) if total_dataset_faults > 0 else 0.0
 
     print("\n" + "=" * 80)
-    print("GLOBALNA ODPOWIEDŹ: WYKRYWALNOŚĆ AWARII DLA 100% CAŁEGO DATASETU")
+    print("GLOBALNA ODPOWIEDŹ: WYKRYWALNOŚĆ AWARII DLA CAŁEGO DATASETU (Z PEŁNYM DSP)")
     print("=" * 80)
-    print(f"Łącznie zbadano tensorów: {total_dataset_samples}")
+    print(f"Łącznie zbadano wycinków audio: {total_dataset_samples}")
     print(f"  - Próbki rzeczywistych AWARII: {total_dataset_faults}")
     print(f"  - Próbki dysków SPRAWNYCH:    {total_dataset_samples - total_dataset_faults}")
-    print(f"Czas ewaluacji 6 840 tensorów: {elapsed:.2f} s ({elapsed / total_dataset_samples * 1000:.3f} ms / chunk)")
+    if total_dataset_samples > 0:
+        print(f"Czas ewaluacji: {elapsed:.2f} s ({elapsed / total_dataset_samples * 1000:.3f} ms / chunk)")
 
     print("\n--- WYKRYWALNOŚĆ AWARII (RECALL) DLA CAŁEGO DATASETU ---")
     print(f"1. BEZ DSP (Surowy model, P(fault) >= 0.70):   {total_raw_detected_70}/{total_dataset_faults} ({overall_raw_rec_70:.2f}%)")
@@ -217,6 +235,7 @@ def run_full_dataset_test():
 
     # Zapis do JSON
     report_file = PROJECT_ROOT / "training_output" / "full_dataset_fault_detection_summary.json"
+    report_file.parent.mkdir(parents=True, exist_ok=True)
     summary_data = {
         "total_dataset_samples": total_dataset_samples,
         "total_faults": total_dataset_faults,

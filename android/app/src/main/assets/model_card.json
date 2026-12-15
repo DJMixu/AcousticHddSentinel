@@ -8,8 +8,8 @@
     "activation_type": "QUInt8",
     "weight_type": "QInt8",
     "calibration_samples": 128,
-    "argmax_agreement_vs_fp32": 1.0,
-    "mean_abs_prob_diff_vs_fp32": 0.003945
+    "argmax_agreement_vs_fp32": 0.9922,
+    "mean_abs_prob_diff_vs_fp32": 0.004606
   },
   "parameters_count": 1206756,
   "classes": [

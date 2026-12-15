@@ -9,7 +9,7 @@
 
 ## 1. Kontekst i opis problemu
 
-Po wyłonieniu referencyjnego modelu 2D CNN w PyTorch (osiągającego średnią dokładność **83.76%** oraz **Macro F1 = 84.63%** dla 4 klas: `beeping`, `clicking`, `normal`, `scratching`), celem kolejnego etapu projektu jest stworzenie natywnej aplikacji mobilnej na platformę **Android**.
+Po wyłonieniu referencyjnego modelu **SMPC CNN v3** w PyTorch na czystym zbiorze danych bez przecieków MD5 (`train=5036`, `validate=197`, `test=419`; `0` duplikatów MD5 między splitami; fizyczny sufit generalizacji wynika z ~23 unikalnych nagrań w `train` dla klas `beeping`/`scratching`), model osiąga `val_macro_f1 = 50.67%` (`val_acc = 68.53%`), na niezależnym zbiorze `test` (419 okien): Raw `Accuracy = 55.61%`, `Macro F1 = 41.71%`, `FPR = 21.46%` → PO DSP `Accuracy = 58.23%`, `Macro F1 = 40.87%`, `Binary Precision = 81.54%`, `Binary FPR = 11.71%`, a na całym zbiorze audio (3 077 wycinków) czułość wykrywania awarii PO DSP wynosi **81.88%** przy $P \ge 0.70$ (**82.82%** przy $P \ge 0.50$). Na holdoucie `4-min study` (320 okien) DSP FPR wynosi 27.19% łącznie (`Toshiba 0.0%`, `WD 2.5%`, `HGST 12.5%` — średnio 5.0% na 3/4 dysków; niewidziany `Seagate 5400 RPM` 98.75% wskutek rezonansu ~835 Hz bez wykrywalnego piku 90 Hz — ograniczenie pokrycia domenowego), a na holdoucie `PC ambient` (33 okna) spada z 45.45% do 21.21% (`7/33`). Celem projektu jest natywna aplikacja mobilna na platformę **Android** dla 4 klas: `beeping`, `clicking`, `normal`, `scratching`.
 
 Aplikacja mobilna ma służyć technikom laboratoryjnym, serwisantom oraz administratorom systemów IT do natychmiastowej diagnozy akustycznej dysku HDD bezpośrednio przy obudowie serwera, macierzy dyskowej lub komputera PC.
 
@@ -34,7 +34,7 @@ Wymagania inżynieryjne i wyzwania:
 - **Opcja A3 (Wybrana): ONNX Runtime Mobile (`.onnx`) ze statyczną kwantyzacją QDQ INT8.**
   - *Zalety:* 
     - Bezpośredni, oficjalnie wspierany eksport `torch.onnx.export` (opset 16) oraz statyczna kwantyzacja QDQ INT8 (`QuantFormat.QDQ`, bez operatora `ConvInteger(10)`).
-    - Rozmiar skwantyzowanego modelu INT8 wynosi ~1.18 MB (redukcja o ~74% z 4.61 MB FP32).
+    - Rozmiar skwantyzowanego modelu QDQ INT8 wynosi **1.19 MB** (redukcja o **74.3%** z 4.62 MB FP32, IR 8, opset 16, `0` węzłów `ConvInteger`, zgodność argmax vs FP32 `127/128 = 99.22%`).
     - Oficjalna biblioteka `com.microsoft.onnxruntime:onnxruntime-android` (1.17.1) jest zoptymalizowana pod instrukcje ARM NEON i zarządzana przez `ModelStrategyManager` (z bezpiecznym fallbackiem do FP32 w razie błędu ładowania).
 
 ---
@@ -104,7 +104,7 @@ android/
 │   └── src/
 │       ├── main/
 │       │   ├── AndroidManifest.xml  # Uprawnienia RECORD_AUDIO, brak uprawnień INTERNET (100% OFFLINE)
-│       │   ├── assets/              # best_hdd_cnn_model_int8.onnx (1.17 MB), classes.json, model_card.json
+│       │   ├── assets/              # best_hdd_cnn_model_int8.onnx (1.19 MB QDQ INT8), best_hdd_cnn_model.onnx (4.62 MB FP32), classes.json, model_card.json
 │       │   ├── java/com/acoustichddsentinel/
 │       │   │   ├── AcousticSentinelApp.java # Klasa Application Singleton
 │       │   │   ├── audio/           # AudioRecorder (AudioRecord 22050/44100 Hz), AudioChunk
@@ -113,7 +113,7 @@ android/
 │       │   │   ├── ml/              # ModelStrategyManager, LegacyCnnDetector, AlternativeCnnDetector, DiskFailureDetector, ClassificationResult (QDQ INT8 / FP32)
 │       │   │   └── ui/              # MainActivity, MainViewModel, DiagnosticAdapter, DiagnosticUiState
 │       │   └── res/                 # Layouty XML, stringi, kolory Material 3, rysunki XML
-│       └── test/                    # Testy jednostkowe AudioPreprocessorTest.java
+│       └── test/                    # 20 klas testowych (122 testy jednostkowe JUnit 4 w czystej Javie 17)
 └── build.gradle.kts / settings.gradle.kts
 ```
 
@@ -222,7 +222,7 @@ flowchart TD
 
 ### 4.2. Wymagania Niefunkcjonalne (NFR)
 - **NFR-01 (Wydajność):** Czas inferencji ONNX na CPU urządzenia mobilnego nie przekracza 50 ms (typowo 10–18 ms).
-- **NFR-02 (Rozmiar binarny):** Model produkcyjny INT8 nie przekracza 2 MB (dokładnie 1.17 MB).
+- **NFR-02 (Rozmiar binarny):** Model produkcyjny QDQ INT8 nie przekracza 2 MB (dokładnie 1.19 MB).
 - **NFR-03 (Prywatność i Bezpieczeństwo):** Aplikacja działa w 100% offline; brak uprawnień sieciowych `INTERNET` w manifeście.
 - **NFR-04 (Kompatybilność):** Wsparcie dla urządzeń z systemem Android od wersji 8.0 (API 26) do Android 14 (API 34).
 - **NFR-05 (Niezawodność DSP):** Implementacja DSP na urządzeniu zachowuje pełną deterministyczną zgodność z modelem referencyjnym ADR-001 (tolerancja wyjść $< 10^{-4}$).
@@ -240,7 +240,7 @@ Dokumentacja i kod aplikacji spełniają w 100% formalne wytyczne przedmiotu **A
 | **Wzorzec architektoniczny** | MVVM lub równoważna | Czyste MVVM: `MainActivity` -> `MainViewModel` (`LiveData`, `ExecutorService`/`Handler`) -> `DiagnosticRepository` | **SPEŁNIONE** |
 | **Komponent Hardware** | Co najmniej jeden (mikrofon/kamera) | Mikrofon urządzenia przez `AudioRecord` (22050/44100 Hz 16-bit PCM Mono) | **SPEŁNIONE** |
 | **Trwałe dane** | SQLite | Natywny `SQLiteOpenHelper` (`DiagnosticDbHelper`) z tabelą `Diagnostics` | **SPEŁNIONE** |
-| **AI / Machine Learning** | Obowiązkowy moduł AI rozwiązujący problem | Własna sieć 2D CNN w ONNX Runtime Mobile (`ModelStrategyManager`, QDQ INT8, F1 = 84.6%) | **SPEŁNIONE** |
+| **AI / Machine Learning** | Obowiązkowy moduł AI rozwiązujący problem | Własna sieć 2D CNN w ONNX Runtime Mobile (`ModelStrategyManager`, SMPC CNN v3, QDQ INT8 1.19 MB, DSP `test` Acc 58.23% / Binary Precision 81.54% / Recall na całym zbiorze 81.88%) | **SPEŁNIONE** |
 | **Tryb OFFLINE** | Bezpieczeństwo i niezawodność | 100% offline, brak uprawnień `INTERNET` w `AndroidManifest.xml` | **SPEŁNIONE** |
 | **Etap M2 Workflow** | Architektura + ADR + Plan | ADR-001 (DSP) oraz ADR-002 (Aplikacja mobilna) w katalogu `docx/adr/` | **SPEŁNIONE** |
 

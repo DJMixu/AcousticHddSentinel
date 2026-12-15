@@ -442,15 +442,26 @@ class DSPAdversarialGuard:
             return new_p, True, f"Odrzucono fałszywe klikanie (Metronom): {reason_metro}"
 
         # 3. Neutralizacja Szumu Wentylatorów / Turbin PC klasyfikowanego jako CLICKING / SCRATCHING / BEEPING
-        if is_fan and (p[clicking_idx] > 0.15 or p[scratching_idx] > 0.15 or p[beeping_idx] > 0.15):
-            new_p = np.copy(p)
-            fault_prob = new_p[clicking_idx] + new_p[scratching_idx] + new_p[beeping_idx]
-            new_p[clicking_idx] = 0.02
-            new_p[scratching_idx] = 0.02
-            new_p[beeping_idx] = 0.02
-            new_p[normal_idx] += fault_prob * 0.95
-            new_p = new_p / np.sum(new_p)
-            return new_p, True, f"Odrzucono fałszywy alarm wentylatora/turbiny: {reason_fan}"
+        # Ochrona pisku stojana (beeping): aktywny ton stojana (has_stall_tone) nie jest wetowany przez is_fan.
+        if is_fan:
+            veto_clicking = p[clicking_idx] > 0.15
+            veto_scratching = p[scratching_idx] > 0.15
+            veto_beeping = (not has_stall_tone) and (p[beeping_idx] > 0.15)
+            if veto_clicking or veto_scratching or veto_beeping:
+                new_p = np.copy(p)
+                stolen = 0.0
+                if veto_clicking:
+                    stolen += max(0.0, new_p[clicking_idx] - 0.02)
+                    new_p[clicking_idx] = 0.02
+                if veto_scratching:
+                    stolen += max(0.0, new_p[scratching_idx] - 0.02)
+                    new_p[scratching_idx] = 0.02
+                if veto_beeping:
+                    stolen += max(0.0, new_p[beeping_idx] - 0.02)
+                    new_p[beeping_idx] = 0.02
+                new_p[normal_idx] += stolen
+                new_p = new_p / np.sum(new_p)
+                return new_p, True, f"Odrzucono fałszywy alarm wentylatora/turbiny: {reason_fan}"
 
         # 4. Neutralizacja Przesterowania Toru Mikrofonu / THD
         # Ochrona pisku stojana (beeping): silny, wąskopasmowy ton stojana (1050-3500 Hz) bez rotacji wrzeciona

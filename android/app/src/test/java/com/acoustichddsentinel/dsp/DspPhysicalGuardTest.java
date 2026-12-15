@@ -281,4 +281,24 @@ public class DspPhysicalGuardTest {
                 metroRes.isPeriodicMetronome);
         assertTrue("Metronom musi nałożyć weto na clicking", metroRes.vetoClicking);
     }
+
+    @Test
+    public void testStallBeepProtectedAgainstFanAndCityVeto() {
+        // #62: Aktywny ton stojana (hasStallTone=true, brak rotacji) nie może być wetowany przez isFanOrPurifier ani isCityTrafficNoise
+        float[] samples = new float[N_SAMPLES];
+        for (int i = 0; i < N_SAMPLES; i++) {
+            double t = (double) i / SR;
+            // Silna składowa basowa/wentylatorowa + pisk stojana 1500 Hz
+            samples[i] = (float) (0.20 * Math.sin(2.0 * Math.PI * 180.0 * t)
+                    + 0.04 * Math.sin(2.0 * Math.PI * 1500.0 * t));
+        }
+        RpmHarmonicsAnalyzer.RpmResult rpmRes = new RpmHarmonicsAnalyzer.RpmResult(
+                false, null, 0, 0f, 0f, true, 1500.0f, 0.15f
+        );
+        float[] rawProbs = new float[]{0.82f, 0.05f, 0.08f, 0.05f};
+        DspPhysicalGuard.SanitizationResult res = guard.sanitizeProbabilities(rawProbs, samples, null, rpmRes);
+
+        assertFalse("Aktywny stall tone (1500 Hz) nie może być wetowany przez isFanOrPurifier/isCityTrafficNoise", res.vetoBeeping);
+        assertTrue("Prawdopodobieństwo beeping musi pozostać >= 0.80", res.sanitizedProbs[0] >= 0.80f);
+    }
 }

@@ -399,7 +399,7 @@ public class DspPhysicalGuard {
         boolean isStrongStallTone = hasStallTone && !hasNormalRotation;
 
         boolean vetoBeepingCondition = hasNormalRotation
-                || isFanOrPurifier
+                || (!hasStallTone && isFanOrPurifier)
                 || isPeriodicMetronome
                 || (!isStrongStallTone && isClipped)
                 || (!hasStallTone && isCityTrafficNoise);

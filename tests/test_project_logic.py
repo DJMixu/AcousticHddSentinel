@@ -205,7 +205,7 @@ def run_tests(dataset_dir: Path = PROJECT_ROOT / "dataset_encoded", unit_only: b
             sys.path.insert(0, _p)
     from dataset_pytorch import extract_recording_key_from_npy
     from hdd_audio_encoder import load_drive_map, resolve_group_key
-    drive_map = load_drive_map()  # zatwierdzona mapa nagranie -> dysk (pusta, gdy jej brak)
+    drive_map = load_drive_map()  # zatwierdzona mapa nagranie -> dysk (brak pliku to błąd, audyt M4)
     splits = ["train", "validate", "test"]
     stems_per_split = {s: set() for s in splits}
     total_tensors = 0

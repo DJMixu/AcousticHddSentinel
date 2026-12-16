@@ -19,7 +19,7 @@ import sys
 import json
 import time
 from pathlib import Path
-from typing import Dict, Any
+from typing import Dict, Any, List, Tuple
 
 import numpy as np
 import librosa
@@ -32,18 +32,43 @@ if str(PROJECT_ROOT / "ml") not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT / "ml"))
 
 from ml.dsp_adversarial_guard import DSPAdversarialGuard, CLASSES
-from ml.hdd_audio_encoder import split_files, slice_waveform, encode_audio_chunk, TARGET_SR
+from ml.hdd_audio_encoder import manifest_split_files, slice_waveform, encode_audio_chunk, TARGET_SR
 from ml.rpm_harmonics_analyzer import analyze_frequency_peaks
 
 DATA_ROOT = Path(os.environ.get("HDD_DATA_ROOT", str(PROJECT_ROOT)))
 CATEGORIZED_DIR = DATA_ROOT / "dataset_categorized"
+ENCODED_DIR = DATA_ROOT / "dataset_encoded"
 
 MODEL_PATH = PROJECT_ROOT / "exported_models" / "best_hdd_cnn_model.onnx"
 if not MODEL_PATH.exists():
     MODEL_PATH = PROJECT_ROOT / "exported_models" / "best_hdd_cnn_model_int8.onnx"
 
 
-def run_full_dataset_test():
+def load_manifest_splits(model_path: Path, categorized_dir: Path, encoded_dir: Path,
+                         allow_legacy_split: bool = False) -> Dict[str, List[Tuple[Path, str]]]:
+    """
+    Audyt M5: split z dataset_encoded/split_manifest.json (a nie liczony od nowa przez split_files).
+    Oczekiwany hash manifestu pochodzi z model_card.json obok modelu ONNX (export_model.py kopiuje go
+    z checkpointu). Brak hasha = model sprzed manifestu: błąd, chyba że allow_legacy_split.
+    """
+    card_path = Path(model_path).parent / "model_card.json"
+    expected = None
+    if card_path.is_file():
+        expected = json.loads(card_path.read_text(encoding="utf-8")).get("split_manifest_sha256")
+    if not expected:
+        msg = (f"{card_path} nie zawiera split_manifest_sha256 (model sprzed manifestu splitu): "
+               "nie wiadomo, na których nagraniach był trenowany.")
+        if not allow_legacy_split:
+            raise RuntimeError(msg + " Użyj --allow-legacy-split, aby mimo to kontynuować.")
+        print("!" * 80)
+        print(f"[OSTRZEŻENIE] {msg}")
+        print("[OSTRZEŻENIE] Splity validate/test mogą zawierać nagrania TRENINGOWE tego modelu; wyniki są zawyżone.")
+        print("!" * 80)
+    return {s: manifest_split_files(s, categorized_dir, encoded_dir, expected_sha256=expected)
+            for s in ("train", "validate", "test")}
+
+
+def run_full_dataset_test(encoded_dir: Path = ENCODED_DIR, allow_legacy_split: bool = False):
     print("=" * 80)
     print("WERYFIKACJA WYKRYWALNOŚCI AWARII NA CAŁYM DATASECIE AUDIO (Z PEŁNYM DSP GUARD)")
     print("=" * 80)
@@ -59,7 +84,7 @@ def run_full_dataset_test():
     input_name = session.get_inputs()[0].name
     guard = DSPAdversarialGuard()
 
-    file_splits = split_files(CATEGORIZED_DIR)
+    file_splits = load_manifest_splits(MODEL_PATH, CATEGORIZED_DIR, Path(encoded_dir), allow_legacy_split)
     splits = ["test", "validate", "train"]
     overall_stats: Dict[str, Any] = {}
 
@@ -262,4 +287,10 @@ def run_full_dataset_test():
 
 
 if __name__ == "__main__":
-    run_full_dataset_test()
+    import argparse
+    _ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    _ap.add_argument("--encoded-dir", default=str(ENCODED_DIR), help="Katalog z split_manifest.json")
+    _ap.add_argument("--allow-legacy-split", action="store_true",
+                     help="Zezwól na model bez split_manifest_sha256 (validate/test mogą zawierać nagrania treningowe)")
+    _args = _ap.parse_args()
+    run_full_dataset_test(encoded_dir=Path(_args.encoded_dir), allow_legacy_split=_args.allow_legacy_split)

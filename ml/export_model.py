@@ -211,6 +211,87 @@ def _collect_ood_matmul_exclusions(onnx_model_path: str) -> List[str]:
     return excluded
 
 
+MAX_ONNX_IR_VERSION = 9  # onnxruntime-android 1.17.1 (LegacyCnnDetector ładuje też FP32 jako fallback)
+ANDROID_SYNC_FILES = ("best_hdd_cnn_model.onnx", "best_hdd_cnn_model_int8.onnx", "classes.json", "model_card.json")
+DEFAULT_CLASS_NAMES = ["beeping", "clicking", "normal", "scratching"]
+
+
+def _constrain_onnx_for_mobile(onnx_path: Path) -> "onnx.ModelProto":
+    """
+    Usuwa nieużywane domeny opset_import (np. ai.onnx.ml opset 5, którego nie zna ORT Android 1.17.1)
+    i ogranicza IR do MAX_ONNX_IR_VERSION. Stosowane do FP32 i INT8 (audyt L20).
+    """
+    graph = onnx.load(str(onnx_path))
+    used_domains = {n.domain for n in graph.graph.node}
+    used_domains.add("")  # Domyślna domena ONNX jest zawsze wymagana
+    kept_opsets = [op for op in graph.opset_import if op.domain in used_domains]
+    del graph.opset_import[:]
+    graph.opset_import.extend(kept_opsets)
+    if graph.ir_version > MAX_ONNX_IR_VERSION:
+        graph.ir_version = MAX_ONNX_IR_VERSION
+    onnx.checker.check_model(graph)
+    onnx.save(graph, str(onnx_path))
+    return graph
+
+
+def _read_classes_json(classes_path: Path) -> Optional[List[str]]:
+    """Czyta classes.json ({"0": "beeping", ...}, {"classes": [...]} albo listę). None, gdy pliku brak."""
+    if not classes_path.is_file():
+        return None
+    with open(classes_path, "r", encoding="utf-8") as f:
+        class_map = json.load(f)
+    if isinstance(class_map, list):
+        return [str(c) for c in class_map]
+    if isinstance(class_map, dict):
+        if "classes" in class_map and isinstance(class_map["classes"], list):
+            return [str(c) for c in class_map["classes"]]
+        try:
+            sorted_classes = sorted(
+                class_map.items(),
+                key=lambda x: int(x[0]) if x[0].isdigit() else int(x[1]),
+            )
+            return [k if not k.isdigit() else v for k, v in sorted_classes]
+        except Exception:
+            return list(class_map.keys())
+    raise ValueError(f"Nieobsługiwany format {classes_path}")
+
+
+def resolve_class_names(checkpoint: Any, classes_path: Path) -> List[str]:
+    """Audyt L19: klasy z checkpoint["classes"]; classes.json musi się z nimi zgadzać."""
+    json_names = _read_classes_json(classes_path)
+    ckpt_names = None
+    if isinstance(checkpoint, dict) and checkpoint.get("classes") is not None:
+        ckpt_names = [str(c) for c in checkpoint["classes"]]
+    if ckpt_names is not None and json_names is not None and ckpt_names != json_names:
+        raise ValueError(
+            f"Klasy w checkpoincie {ckpt_names} różnią się od {classes_path}: {json_names}"
+        )
+    names = ckpt_names or json_names
+    if names is None:
+        print(f"  [Ostrzeżenie] Brak klas w checkpoincie i w {classes_path}; przyjęto {DEFAULT_CLASS_NAMES}.")
+        names = list(DEFAULT_CLASS_NAMES)
+    return names
+
+
+def collect_eval_files(eval_dir: Optional[Path]) -> List[Path]:
+    """Audyt M9: brak eval_dir albo brak .npy to błąd (wcześniej cichy fallback na próbki kalibracyjne z train)."""
+    if eval_dir is None:
+        raise ValueError("eval_dir jest wymagany do weryfikacji INT8/FP32/TorchScript (rozłączny zbiór validate).")
+    if not eval_dir.is_dir():
+        raise FileNotFoundError(f"Nie znaleziono katalogu weryfikacyjnego eval_dir: {eval_dir}")
+    files = sorted(eval_dir.rglob("*.npy"))
+    if not files:
+        raise FileNotFoundError(f"Brak plików .npy w katalogu weryfikacyjnym eval_dir: {eval_dir}")
+    return files
+
+
+def _evenly_spaced(items: List[Path], n: int) -> List[Path]:
+    if len(items) <= n:
+        return list(items)
+    idx = np.linspace(0, len(items) - 1, num=n, dtype=int)
+    return [items[i] for i in idx]
+
+
 def export_pipeline(
     weights_path: str = "training_output/best_hdd_cnn_model.pt",
     output_dir: str = "exported_models",
@@ -218,54 +299,42 @@ def export_pipeline(
     calibration_dir: str = "dataset_encoded/train",
     eval_dir: Optional[str] = "dataset_encoded/validate",
     max_calib_samples: int = 128,
-    min_argmax_agreement: float = 0.90,
+    min_argmax_agreement: float = 0.95,
+    max_fp32_prob_diff: float = 1e-4,
+    max_int8_prob_diff: Optional[float] = None,
+    max_parity_samples: int = 32,
     sync_android: bool = False,
 ) -> Dict[str, Any]:
+    """
+    Eksport do katalogu tymczasowego obok output_dir, weryfikacja, a dopiero potem os.replace
+    do output_dir (audyt M9). Błąd weryfikacji zostawia output_dir bez zmian.
+    """
     resolved_weights = _resolve_input_path(weights_path)
     if not resolved_weights.is_file():
         raise FileNotFoundError(f"Nie znaleziono pliku wag PyTorch: {weights_path} (szukano: {resolved_weights})")
 
     resolved_classes = _resolve_input_path(classes_path)
     resolved_calib = _resolve_input_path(calibration_dir)
-    resolved_eval = _resolve_input_path(eval_dir) if eval_dir else resolved_calib
+    resolved_eval = _resolve_input_path(eval_dir) if eval_dir else None
+    eval_files = collect_eval_files(resolved_eval)
 
     out_path = Path(output_dir)
     if not out_path.is_absolute():
         out_path = PROJECT_ROOT / out_path
-    out_path.mkdir(parents=True, exist_ok=True)
 
     print("=" * 70)
     print("📦 ROZPOCZĘCIE EKSPORTU MODELU ACOUSTIC HDD SENTINEL DLA APLIKACJI")
     print(f"Wagi źródłowe: {resolved_weights}")
     print(f"Katalog kalibracji (QDQ): {resolved_calib}")
-    print(f"Katalog walidacji (FP32 vs INT8): {resolved_eval}")
+    print(f"Katalog walidacji (FP32 vs INT8): {resolved_eval} ({len(eval_files)} plików .npy)")
     print(f"Katalog wyjściowy: {out_path}")
     print("=" * 70)
 
-    # 1. Wczytanie mapowania klas
-    class_names = ["beeping", "clicking", "normal", "scratching"]
-    if resolved_classes.is_file():
-        with open(resolved_classes, "r", encoding="utf-8") as f:
-            class_map = json.load(f)
-            if isinstance(class_map, dict):
-                if "classes" in class_map and isinstance(class_map["classes"], list):
-                    class_names = class_map["classes"]
-                else:
-                    try:
-                        sorted_classes = sorted(
-                            class_map.items(),
-                            key=lambda x: int(x[0]) if x[0].isdigit() else int(x[1]),
-                        )
-                        class_names = [k if not k.isdigit() else v for k, v in sorted_classes]
-                    except Exception:
-                        class_names = list(class_map.keys())
-            elif isinstance(class_map, list):
-                class_names = class_map
-    print(f"📋 Wykryte klasy ({len(class_names)}): {class_names}")
-
-    # 2. Inicjalizacja i bezpieczne załadowanie modelu PyTorch (CPU, weights_only=True, strict=True)
+    # 1-2. Bezpieczne załadowanie checkpointu (CPU, weights_only=True) i klas (checkpoint == classes.json)
     device = torch.device("cpu")
     checkpoint = torch.load(str(resolved_weights), map_location=device, weights_only=True)
+    class_names = resolve_class_names(checkpoint, resolved_classes)
+    print(f"📋 Wykryte klasy ({len(class_names)}): {class_names}")
     if isinstance(checkpoint, dict):
         if "state_dict" in checkpoint:
             state_dict = checkpoint["state_dict"]
@@ -275,6 +344,7 @@ def export_pipeline(
             state_dict = checkpoint
     else:
         state_dict = checkpoint
+    split_manifest_sha = checkpoint.get("split_manifest_sha256") if isinstance(checkpoint, dict) else None
 
     use_smpc = bool(checkpoint.get("use_smpc", False)) if isinstance(checkpoint, dict) else False
     if isinstance(state_dict, dict) and "use_smpc_head" in state_dict:
@@ -304,12 +374,81 @@ def export_pipeline(
     model.eval()
     print(f"✅ Model PyTorch pomyślnie załadowany w trybie eval (CPU, smpc={bool(model.use_smpc_head.item())}, M={model.smpc_subcenters}).")
 
-    # 3. Przygotowanie przykładowego tensora wejściowego (1, 3, 128, 259)
+    out_path.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=f".{out_path.name}.staging_", dir=str(out_path.parent)))
+    try:
+        model_metadata = _export_and_verify(
+            model=model,
+            class_names=class_names,
+            staging=staging,
+            resolved_weights=resolved_weights,
+            resolved_calib=resolved_calib,
+            resolved_eval=resolved_eval,
+            eval_files=eval_files,
+            max_calib_samples=max_calib_samples,
+            min_argmax_agreement=min_argmax_agreement,
+            max_fp32_prob_diff=max_fp32_prob_diff,
+            max_int8_prob_diff=max_int8_prob_diff,
+            max_parity_samples=max_parity_samples,
+            split_manifest_sha=split_manifest_sha,
+        )
+        # Publikacja dopiero po pełnej weryfikacji; model_card.json jako ostatni (znacznik kompletnego zestawu).
+        staged = sorted(p.name for p in staging.iterdir() if p.is_file())
+        for name in sorted(staged, key=lambda n: n == "model_card.json"):
+            os.replace(staging / name, out_path / name)
+        print(f"\n📁 Opublikowano {len(staged)} zweryfikowanych plików do {out_path}")
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+
+    # 10. Opcjonalna, atomowa synchronizacja z modułem aplikacji mobilnej Android (z weryfikacją SHA-256)
+    android_assets_dir = PROJECT_ROOT / "android/app/src/main/assets"
+    if sync_android:
+        sync_android_assets(out_path, android_assets_dir)
+    else:
+        print("\n[Info] Pominięto synchronizację z Androidem (użyj --sync-android, aby zaktualizować assets).")
+
+    print("\n" + "=" * 70)
+    print("🎉 SUKCES: Wszystkie modele produkcyjne zostały wyeksportowane i zweryfikowane!")
+    print("=" * 70)
+    return model_metadata
+
+
+def sync_android_assets(src_dir: Path, android_assets_dir: Path) -> None:
+    """Kopiuje 4 artefakty do assets Androida; brak któregokolwiek źródła to błąd przed pierwszą kopią."""
+    if not android_assets_dir.exists() or not android_assets_dir.is_dir():
+        raise FileNotFoundError(f"Brak katalogu assets Androida: {android_assets_dir}")
+    missing = [f for f in ANDROID_SYNC_FILES if not (src_dir / f).is_file()]
+    if missing:
+        raise FileNotFoundError(f"Synchronizacja Androida przerwana, brak plików źródłowych w {src_dir}: {missing}")
+    print("\n[Synchronizacja] Atomowa aktualizacja artefaktów w android/app/src/main/assets/...")
+    for fname in ANDROID_SYNC_FILES:
+        verified_hash = _atomic_copy_with_verify(src_dir / fname, android_assets_dir / fname)
+        print(f"  -> Skopiowano i zweryfikowano SHA-256: {fname} ({verified_hash[:12]}...)")
+    print("✅ Synchronizacja z aplikacją mobilną Android zakończona sukcesem.")
+
+
+def _export_and_verify(
+    model: AcousticHddSentinelCNN,
+    class_names: List[str],
+    staging: Path,
+    resolved_weights: Path,
+    resolved_calib: Path,
+    resolved_eval: Path,
+    eval_files: List[Path],
+    max_calib_samples: int,
+    min_argmax_agreement: float,
+    max_fp32_prob_diff: float,
+    max_int8_prob_diff: Optional[float],
+    max_parity_samples: int,
+    split_manifest_sha: Optional[str],
+) -> Dict[str, Any]:
+    """Zapisuje wszystkie artefakty do `staging` i weryfikuje je; każdy nieudany test rzuca wyjątek."""
+    # 3. Przykładowy tensor wejściowy (1, 3, 128, 259) do eksportu/trace
     torch.manual_seed(42)
     dummy_input = torch.randn(1, 3, 128, 259, dtype=torch.float32)
 
     # 4. Eksport do ONNX (FP32) + wnioskowanie kształtów (jawny wymiar wyjścia [batch_size, num_classes])
-    onnx_fp32_path = out_path / "best_hdd_cnn_model.onnx"
+    onnx_fp32_path = staging / "best_hdd_cnn_model.onnx"
     print("\n[1/4] Eksport do formatu ONNX (FP32, pojedynczy plik)...")
     torch.onnx.export(
         model,
@@ -334,11 +473,13 @@ def export_pipeline(
             dims[1].ClearField("dim_param")
             dims[1].dim_value = len(class_names)
     onnx.save(fp32_graph, str(onnx_fp32_path))
+    fp32_graph = _constrain_onnx_for_mobile(onnx_fp32_path)
+    print(f"  -> IR version: {fp32_graph.ir_version}, opsets: {[(o.domain, o.version) for o in fp32_graph.opset_import]}")
     fp32_size_mb = onnx_fp32_path.stat().st_size / (1024 * 1024)
-    print(f"  -> Zapisano: {onnx_fp32_path} ({fp32_size_mb:.2f} MB)")
+    print(f"  -> Zapisano (staging): {onnx_fp32_path.name} ({fp32_size_mb:.2f} MB)")
 
     # 5. Statyczna kwantyzacja QDQ INT8 dla ONNX Runtime Mobile 1.17.1
-    onnx_int8_path = out_path / "best_hdd_cnn_model_int8.onnx"
+    onnx_int8_path = staging / "best_hdd_cnn_model_int8.onnx"
     print("\n[2/4] Statyczna kwantyzacja QDQ INT8 dla ONNX Runtime Mobile (bez ConvInteger)...")
 
     calibration_reader = HddValidationCalibrationReader(
@@ -372,27 +513,13 @@ def export_pipeline(
             calibration_providers=["CPUExecutionProvider"],
         )
 
-    # Czyszczenie nieużywanych domen opset_import (np. ai.onnx.ml opset 5 dodawany przez nowsze ORT/ONNX,
-    # który powoduje ORT_FAIL w onnxruntime-android 1.17.1 obsługującym ai.onnx.ml tylko do opset 4).
-    int8_graph = onnx.load(str(onnx_int8_path))
-    used_domains = {n.domain for n in int8_graph.graph.node}
-    used_domains.add("")  # Domyślna domena ONNX jest zawsze wymagana
-    kept_opsets = [op for op in int8_graph.opset_import if op.domain in used_domains]
-    del int8_graph.opset_import[:]
-    int8_graph.opset_import.extend(kept_opsets)
-    if int8_graph.ir_version > 9:
-        int8_graph.ir_version = 9
-    onnx.save(int8_graph, str(onnx_int8_path))
-
+    # Czyszczenie opsetów i IR <= 9 (wspólne z FP32), następnie weryfikacja struktury grafu INT8 (zakaz ConvInteger!)
+    int8_graph = _constrain_onnx_for_mobile(onnx_int8_path)
     int8_size_mb = onnx_int8_path.stat().st_size / (1024 * 1024)
     print(
-        f"  -> Zapisano: {onnx_int8_path} ({int8_size_mb:.2f} MB - redukcja rozmiaru o "
+        f"  -> Zapisano (staging): {onnx_int8_path.name} ({int8_size_mb:.2f} MB - redukcja rozmiaru o "
         f"{(1 - int8_size_mb / fp32_size_mb) * 100:.1f}%)"
     )
-
-    # Obowiązkowa weryfikacja struktury grafu INT8 (zakaz ConvInteger!)
-    int8_graph = onnx.load(str(onnx_int8_path))
-    onnx.checker.check_model(int8_graph)
     int8_ops = sorted({n.op_type for n in int8_graph.graph.node})
     print(f"  -> IR version: {int8_graph.ir_version}, opsets: {[(o.domain, o.version) for o in int8_graph.opset_import]}")
     print(f"  -> Operatory w grafie INT8 QDQ: {int8_ops}")
@@ -407,59 +534,72 @@ def export_pipeline(
 
     # 6. Eksport do TorchScript i PyTorch Mobile (.ptl)
     print("\n[3/4] Eksport do TorchScript oraz PyTorch Mobile (.ptl)...")
-    torchscript_path = out_path / "best_hdd_cnn_model_torchscript.pt"
+    torchscript_path = staging / "best_hdd_cnn_model_torchscript.pt"
     traced_model = torch.jit.trace(model, dummy_input)
     traced_model.save(str(torchscript_path))
-    print(f"  -> Zapisano TorchScript: {torchscript_path} ({torchscript_path.stat().st_size / (1024*1024):.2f} MB)")
+    print(f"  -> Zapisano TorchScript (staging): {torchscript_path.name} ({torchscript_path.stat().st_size / (1024*1024):.2f} MB)")
 
-    mobile_ptl_path = out_path / "best_hdd_cnn_model_mobile.ptl"
-    has_mobile_ptl = False
+    mobile_ptl_path = staging / "best_hdd_cnn_model_mobile.ptl"
     try:
         from torch.utils.mobile_optimizer import optimize_for_mobile
 
         mobile_model = optimize_for_mobile(traced_model)
         mobile_model._save_for_lite_interpreter(str(mobile_ptl_path))
-        has_mobile_ptl = mobile_ptl_path.exists()
-        print(f"  -> Zapisano PyTorch Mobile Lite: {mobile_ptl_path} ({mobile_ptl_path.stat().st_size / (1024*1024):.2f} MB)")
+        print(f"  -> Zapisano PyTorch Mobile Lite (staging): {mobile_ptl_path.name} ({mobile_ptl_path.stat().st_size / (1024*1024):.2f} MB)")
     except Exception as e:
+        mobile_ptl_path.unlink(missing_ok=True)
         print(f"  [Ostrzeżenie] Eksport Lite Mobile pominięty: {e}")
 
-    # 7. Obowiązkowa weryfikacja numeryczna (PyTorch vs ONNX FP32 oraz ONNX INT8 QDQ vs ONNX FP32)
-    print("\n[4/4] Obowiązkowa weryfikacja numeryczna (PyTorch vs FP32 oraz INT8 QDQ vs FP32)...")
+    # 7. Obowiązkowa weryfikacja numeryczna na realnych próbkach z eval_dir (audyt M9)
+    print("\n[4/4] Obowiązkowa weryfikacja numeryczna (PyTorch vs FP32 vs TorchScript oraz INT8 QDQ vs FP32)...")
     ort_session_fp32 = ort.InferenceSession(str(onnx_fp32_path), providers=["CPUExecutionProvider"])
     ort_session_int8 = ort.InferenceSession(str(onnx_int8_path), providers=["CPUExecutionProvider"])
+    reloaded_ts = torch.jit.load(str(torchscript_path), map_location="cpu")
+    reloaded_ts.eval()
+    reloaded_ptl = None
+    if mobile_ptl_path.exists():
+        try:
+            from torch.jit.mobile import _load_for_lite_interpreter
 
-    # 7a. PyTorch vs ONNX FP32 na syntetycznym batchu
+            reloaded_ptl = _load_for_lite_interpreter(str(mobile_ptl_path))
+        except Exception as e:
+            # Niezweryfikowany artefakt nie jest publikowany.
+            mobile_ptl_path.unlink(missing_ok=True)
+            print(f"  [Ostrzeżenie] Nie można wczytać .ptl do weryfikacji, artefakt pominięty: {e}")
+
+    # 7a. Parytet PyTorch / ONNX FP32 / TorchScript (/ .ptl) na realnych próbkach + 1 syntetycznej
+    parity_files = _evenly_spaced(eval_files, max_parity_samples)
     torch.manual_seed(123)
-    test_tensor = torch.randn(2, 3, 128, 259, dtype=torch.float32)
+    parity_inputs = [_load_npy_as_nchw(p) for p in parity_files] + [torch.randn(1, 3, 128, 259).numpy()]
+    parity_max = {"onnx_fp32": 0.0, "torchscript": 0.0}
+    if reloaded_ptl is not None:
+        parity_max["pytorch_mobile"] = 0.0
     with torch.no_grad():
-        pt_output = model(test_tensor).numpy()
-    ort_fp32_synth = ort_session_fp32.run(None, {"input_audio_tensor": test_tensor.numpy()})[0]
-    pt_fp32_max_diff = float(np.max(np.abs(pt_output - ort_fp32_synth)))
-    pt_fp32_mse = float(np.mean((pt_output - ort_fp32_synth) ** 2))
-    print(f"  [PyTorch vs FP32] Max Abs Diff: {pt_fp32_max_diff:.8e}, MSE: {pt_fp32_mse:.8e}")
-    if pt_fp32_max_diff >= 1e-4:
-        raise RuntimeError(f"Parzystość PyTorch vs ONNX FP32 przekroczyła 1e-4: {pt_fp32_max_diff:.6e}")
+        for x_np in parity_inputs:
+            x_t = torch.from_numpy(x_np)
+            ref = model(x_t).numpy()
+            if not np.all(np.isfinite(ref)):
+                raise RuntimeError("Model PyTorch wygenerował wartości NaN/Inf na próbce weryfikacyjnej!")
+            outs = {
+                "onnx_fp32": ort_session_fp32.run(None, {"input_audio_tensor": x_np})[0],
+                "torchscript": reloaded_ts(x_t).numpy(),
+            }
+            if reloaded_ptl is not None:
+                outs["pytorch_mobile"] = reloaded_ptl(x_t).numpy()
+            for k, v in outs.items():
+                parity_max[k] = max(parity_max[k], float(np.max(np.abs(ref - v))))
+    for k, v in parity_max.items():
+        print(f"  [PyTorch vs {k}] Próbki: {len(parity_inputs)} ({len(parity_files)} realnych) | Max Abs Prob Diff: {v:.3e}")
+        if not v < max_fp32_prob_diff:
+            raise RuntimeError(f"Parzystość PyTorch vs {k} przekroczyła {max_fp32_prob_diff:.0e}: {v:.6e}")
 
-    # 7b. ONNX INT8 QDQ vs ONNX FP32 na rozłącznym zbiorze walidacyjnym (wszystkie .npy w eval_dir)
-    eval_files = sorted(resolved_eval.rglob("*.npy")) if resolved_eval.exists() else []
-    if not eval_files:
-        calibration_reader.rewind()
-        eval_samples = []
-        while True:
-            s = calibration_reader.get_next()
-            if s is None:
-                break
-            eval_samples.append(s)
-    else:
-        eval_samples = [{"input_audio_tensor": _load_npy_as_nchw(p)} for p in eval_files]
-
+    # 7b. ONNX INT8 QDQ vs ONNX FP32 na wszystkich próbkach eval_dir (rozłącznych z kalibracją)
     argmax_matches = 0
     total_eval = 0
     max_prob_diffs: List[float] = []
     mean_prob_diffs: List[float] = []
-
-    for sample in eval_samples:
+    for p in eval_files:
+        sample = {"input_audio_tensor": _load_npy_as_nchw(p)}
         fp32_out = ort_session_fp32.run(None, sample)[0]
         int8_out = ort_session_int8.run(None, sample)[0]
 
@@ -474,16 +614,14 @@ def export_pipeline(
             argmax_matches += 1
         total_eval += 1
 
-    if total_eval == 0:
-        raise RuntimeError("Brak próbek do weryfikacji zgodności INT8 vs FP32!")
-
     argmax_agreement = argmax_matches / total_eval
     overall_max_diff = max(max_prob_diffs)
     overall_mean_diff = float(np.mean(mean_prob_diffs))
+    p99_max_diff = float(np.percentile(max_prob_diffs, 99))
     print(
         f"  [INT8 QDQ vs FP32] Próbki ({resolved_eval.name}): {total_eval} | "
         f"Zgodność argmax: {argmax_matches}/{total_eval} ({argmax_agreement * 100:.2f}%) | "
-        f"Mean Abs Diff: {overall_mean_diff:.6f} | Max Abs Diff: {overall_max_diff:.6f}"
+        f"Mean Abs Diff: {overall_mean_diff:.6f} | P99 Max Diff: {p99_max_diff:.6f} | Max Abs Diff: {overall_max_diff:.6f}"
     )
 
     if argmax_agreement < min_argmax_agreement:
@@ -491,7 +629,11 @@ def export_pipeline(
             f"Zgodność argmax INT8 QDQ vs FP32 zbyt niska: {argmax_agreement * 100:.2f}% "
             f"(wymagane >= {min_argmax_agreement * 100:.1f}%)"
         )
-    print("  ✅ Weryfikacja ONNX INT8 QDQ zakończona SUKCESEM!")
+    if max_int8_prob_diff is not None and overall_max_diff > max_int8_prob_diff:
+        raise RuntimeError(
+            f"Maksymalna różnica prawdopodobieństw INT8 vs FP32 {overall_max_diff:.4f} > {max_int8_prob_diff:.4f}"
+        )
+    print("  ✅ Weryfikacja ONNX FP32 / TorchScript / INT8 QDQ zakończona SUKCESEM!")
 
     # 8. Zapis metadanych i model card
     artifacts_dict: Dict[str, str] = {
@@ -504,7 +646,7 @@ def export_pipeline(
         "onnx_int8": _sha256_file(onnx_int8_path),
         "torchscript": _sha256_file(torchscript_path),
     }
-    if has_mobile_ptl:
+    if reloaded_ptl is not None and mobile_ptl_path.exists():
         artifacts_dict["pytorch_mobile"] = "best_hdd_cnn_model_mobile.ptl"
         artifact_sha256["pytorch_mobile"] = _sha256_file(mobile_ptl_path)
 
@@ -540,12 +682,25 @@ def export_pipeline(
             "weight_type": "QInt8",
             "calibration_dir": str(resolved_calib.name),
             "calibration_samples": len(calibration_reader.samples),
-            "eval_dir": str(resolved_eval.name),
+            "eval_dir": str(resolved_eval),
             "eval_samples": total_eval,
             "argmax_agreement_vs_fp32": round(argmax_agreement, 4),
             "mean_abs_prob_diff_vs_fp32": round(overall_mean_diff, 6),
             "max_abs_prob_diff_vs_fp32": round(overall_max_diff, 6),
+            "p99_max_abs_prob_diff_vs_fp32": round(p99_max_diff, 6),
+            "min_argmax_agreement_gate": min_argmax_agreement,
+            "max_abs_prob_diff_gate": max_int8_prob_diff,
         },
+        "verification": {
+            "parity_samples_real": len(parity_files),
+            "parity_samples_synthetic": 1,
+            "max_abs_prob_diff_vs_pytorch": {k: float(f"{v:.3e}") for k, v in parity_max.items()},
+            "max_abs_prob_diff_gate": max_fp32_prob_diff,
+            "onnx_ir_version_max": MAX_ONNX_IR_VERSION,
+        },
+        "source_weights": str(resolved_weights.name),
+        "source_weights_sha256": _sha256_file(resolved_weights),
+        "split_manifest_sha256": split_manifest_sha,
         "parameters_count": active_params,
         "total_parameters_count": total_params,
         "classes": class_names,
@@ -581,19 +736,19 @@ def export_pipeline(
         "artifact_sha256": artifact_sha256,
     }
 
-    metadata_path = out_path / "model_card.json"
+    metadata_path = staging / "model_card.json"
     with open(metadata_path, "w", encoding="utf-8") as f:
         json.dump(model_metadata, f, indent=2, ensure_ascii=False)
     print(f"\n📄 Zapisano model card: {metadata_path}")
 
-    classes_out_path = out_path / "classes.json"
+    classes_out_path = staging / "classes.json"
     with open(classes_out_path, "w", encoding="utf-8") as f:
         json.dump({str(i): name for i, name in enumerate(class_names)}, f, indent=2)
     print(f"📄 Zapisano mapowanie klas: {classes_out_path}")
 
     # 9. Generowanie szablonu integracji w czystej Javie 17 (Android ADR-002)
     classes_java_literal = ", ".join(f'"{c}"' for c in class_names)
-    android_snippet_path = out_path / "AcousticClassifierAndroid.java"
+    android_snippet_path = staging / "AcousticClassifierAndroid.java"
     with open(android_snippet_path, "w", encoding="utf-8") as f:
         f.write(f'''package com.acoustichddsentinel.ml;
 
@@ -698,25 +853,6 @@ public class AcousticClassifierAndroid implements AutoCloseable {{
 }}
 ''')
     print(f"📱 Wygenerowano szablon integracyjny Android (Pure Java 17): {android_snippet_path}")
-
-    # 10. Opcjonalna, atomowa synchronizacja z modułem aplikacji mobilnej Android (z weryfikacją SHA-256)
-    android_assets_dir = PROJECT_ROOT / "android/app/src/main/assets"
-    if sync_android:
-        if not android_assets_dir.exists() or not android_assets_dir.is_dir():
-            raise FileNotFoundError(f"Brak katalogu assets Androida: {android_assets_dir}")
-        print("\n[Synchronizacja] Atomowa aktualizacja artefaktów w android/app/src/main/assets/...")
-        for fname in ["best_hdd_cnn_model.onnx", "best_hdd_cnn_model_int8.onnx", "classes.json", "model_card.json"]:
-            src_file = out_path / fname
-            if src_file.exists():
-                verified_hash = _atomic_copy_with_verify(src_file, android_assets_dir / fname)
-                print(f"  -> Skopiowano i zweryfikowano SHA-256: {fname} ({verified_hash[:12]}...)")
-        print("✅ Synchronizacja z aplikacją mobilną Android zakończona sukcesem.")
-    else:
-        print("\n[Info] Pominięto synchronizację z Androidem (użyj --sync-android, aby zaktualizować assets).")
-
-    print("\n" + "=" * 70)
-    print("🎉 SUKCES: Wszystkie modele produkcyjne zostały wyeksportowane i zweryfikowane!")
-    print("=" * 70)
     return model_metadata
 
 
@@ -728,6 +864,8 @@ if __name__ == "__main__":
     parser.add_argument("--calibration-dir", default="dataset_encoded/train", help="Katalog czystych tensorów kalibracyjnych .npy")
     parser.add_argument("--eval-dir", default="dataset_encoded/validate", help="Katalog rozłącznych tensorów walidacyjnych .npy")
     parser.add_argument("--max-calib-samples", type=int, default=128, help="Maksymalna liczba próbek kalibracyjnych QDQ")
+    parser.add_argument("--min-argmax-agreement", type=float, default=0.95, help="Bramka zgodności argmax INT8 vs FP32")
+    parser.add_argument("--max-int8-prob-diff", type=float, default=None, help="Opcjonalna bramka max |P_INT8 - P_FP32|")
     parser.add_argument("--sync-android", action="store_true", default=False, help="Atomowo zsynchronizuj artefakty z android/app/src/main/assets/")
     args = parser.parse_args()
 
@@ -738,5 +876,7 @@ if __name__ == "__main__":
         calibration_dir=args.calibration_dir,
         eval_dir=args.eval_dir,
         max_calib_samples=args.max_calib_samples,
+        min_argmax_agreement=args.min_argmax_agreement,
+        max_int8_prob_diff=args.max_int8_prob_diff,
         sync_android=args.sync_android,
     )

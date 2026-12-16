@@ -12,6 +12,7 @@ Główny potok treningowy sieci 2D CNN w PyTorch z:
 """
 
 import csv
+import os
 import sys
 import json
 import time
@@ -40,6 +41,8 @@ if str(current_dir) not in sys.path:
 
 from model_cnn import build_hdd_cnn_model, AcousticHddSentinelCNN, INPUT_SHAPE
 from dataset_pytorch import resolve_dataset_dir, create_pytorch_dataloaders, calibrate_open_set_prototypes
+from hdd_audio_encoder import SPLIT_MANIFEST_NAME, split_manifest_sha256
+from torch.utils.data import DataLoader
 
 
 class SubCenterArcMarginLoss(nn.Module):
@@ -394,6 +397,35 @@ def evaluate_epoch(
     return running_loss / max(total, 1), correct / max(total, 1), np.array(all_targets), np.array(all_preds)
 
 
+def save_window_logits_without_bias(model, dataset, classes, out_csv: Path, batch_size: int, device) -> int:
+    """
+    Zapisuje logity każdego okna z normal_logit_bias = 0 (bias dodaje się do logitu 'normal' addytywnie,
+    więc można go dobrać później na predykcjach out-of-fold, bez ponownego treningu).
+    Kolumny: file, label, logit_<klasa>... w kolejności dataset.file_paths (bez tasowania).
+    """
+    loader = DataLoader(dataset, batch_size=batch_size, shuffle=False, num_workers=0)
+    saved_bias = float(model.normal_logit_bias.item())
+    was_augment = getattr(dataset, "augment", False)
+    rows = []
+    try:
+        dataset.augment = False
+        model.normal_logit_bias.fill_(0.0)
+        model.eval()
+        with torch.no_grad():
+            for x_b, _ in loader:
+                rows.append(model(x_b.to(device), return_logits=True).detach().cpu().numpy())
+    finally:
+        model.normal_logit_bias.fill_(saved_bias)
+        dataset.augment = was_augment
+    logits = np.concatenate(rows, axis=0) if rows else np.zeros((0, len(classes)))
+    with open(out_csv, "w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow(["file", "label"] + [f"logit_{c}" for c in classes])
+        for path, label, row in zip(dataset.file_paths, dataset.labels, logits):
+            writer.writerow([Path(path).name, classes[int(label)]] + [f"{v:.6f}" for v in row])
+    return int(logits.shape[0])
+
+
 def seed_everything(seed: int) -> None:
     random.seed(seed)
     np.random.seed(seed)
@@ -435,7 +467,17 @@ def run_training(
     dropout_rate: float = 0.35,
     balance_by_recording: bool = True,
     seed: int = 777,
+    hparams: Optional[Dict[str, object]] = None,
+    overwrite: bool = False,
+    min_bias_recordings: int = 0,
+    save_test_logits: bool = False,
 ):
+    # Audyt M2: odmowa nadpisania istniejącego modelu (np. produkcyjnego v5) jeszcze przed epoką 1.
+    best_model_path = Path(output_dir) / "best_hdd_cnn_model.pt"
+    if best_model_path.exists() and not overwrite:
+        raise FileExistsError(
+            f"{best_model_path} już istnieje. Wybierz inny --output-dir albo podaj --overwrite."
+        )
     seed_everything(seed)
 
     print("=" * 70)
@@ -531,8 +573,13 @@ def run_training(
     best_val_loss = float("inf")
     patience_counter = 0
     saved_best = False
-    best_model_path = output_dir / "best_hdd_cnn_model.pt"
+    # W trakcie treningu zapis do pliku tymczasowego; os.replace dopiero po kalibracji (audyt M2).
+    tmp_model_path = output_dir / "best_hdd_cnn_model.tmp.pt"
     output_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = Path(dataset_dir) / SPLIT_MANIFEST_NAME
+    manifest_sha = split_manifest_sha256(dataset_dir) if manifest_path.exists() else None
+    if manifest_sha is None:
+        print(f"      [UWAGA] Brak {manifest_path}: checkpoint nie będzie powiązany z manifestem splitu.")
 
     eff_mixup = 0.0 if use_smpc else float(mixup_alpha)
     print(f"[4/6] Rozpoczęcie pętli treningowej ({epochs} epok, mixup_alpha={eff_mixup}, seed={seed})...")
@@ -610,12 +657,14 @@ def run_training(
                 "smpc_subcenters": int(smpc_subcenters),
                 "smpc_scale": float(smpc_scale),
                 "dropout_rate": float(dropout_rate),
+                "hparams": dict(hparams or {}),
+                "split_manifest_sha256": manifest_sha,
             }
             if use_smpc:
                 checkpoint["smpc_prototypes"] = model.smpc_prototypes.data.cpu()
-            torch.save(checkpoint, best_model_path)
+            torch.save(checkpoint, tmp_model_path)
             print(
-                f"      -> Zapisano nowy najlepszy checkpoint: {best_model_path} "
+                f"      -> Zapisano nowy najlepszy checkpoint: {tmp_model_path.name} "
                 f"(val_macro_f1: {val_macro_f1:.4f}, val_loss: {val_loss:.4f})"
             )
         else:
@@ -632,7 +681,7 @@ def run_training(
     print(f"\nTrening zakończony w {total_time:.1f} s.")
 
     print(f"[5/6] Wczytywanie najlepszego modelu do ewaluacji testowej...")
-    best_checkpoint = torch.load(best_model_path, map_location=device, weights_only=True)
+    best_checkpoint = torch.load(tmp_model_path, map_location=device, weights_only=True)
     model.load_state_dict(best_checkpoint["state_dict"])
 
     print(f"[5.5/6] Kalibracja prototypów Open-Set OOD bez SpecAugment (threshold_min={ood_threshold_min:.2f})...")
@@ -652,6 +701,7 @@ def run_training(
         train_ds=train_loader.dataset,
         val_ds=val_loader.dataset,
         target_val_fpr=(target_val_fpr if target_val_fpr > 0 else None),
+        min_bias_recordings=min_bias_recordings,
     )
 
     val_loss_post, val_acc_post, val_targets_post, val_preds_post = evaluate_epoch(
@@ -659,16 +709,18 @@ def run_training(
     )
     val_macro_f1_post = float(f1_score(val_targets_post, val_preds_post, labels=label_ids, average="macro", zero_division=0))
 
-    # Aktualizacja zapisanego checkpointu o skalibrowane prototypy OOD oraz metryki post-OOD
+    # Aktualizacja checkpointu o skalibrowane prototypy OOD. Metryki *_insample liczone są na tym samym
+    # validate, który wybrał epokę, progi OOD i bias (audyt H1), więc są optymistyczne.
     best_checkpoint["state_dict"] = model.state_dict()
     best_checkpoint["open_set_calibrated"] = True
     best_checkpoint["normal_logit_bias"] = float(model.normal_logit_bias.item())
-    best_checkpoint["val_loss_post_ood"] = float(val_loss_post)
-    best_checkpoint["val_acc_post_ood"] = float(val_acc_post)
-    best_checkpoint["val_macro_f1_post_ood"] = float(val_macro_f1_post)
-    torch.save(best_checkpoint, best_model_path)
+    best_checkpoint["val_loss_insample"] = float(val_loss_post)
+    best_checkpoint["val_acc_insample"] = float(val_acc_post)
+    best_checkpoint["val_macro_f1_insample"] = float(val_macro_f1_post)
+    torch.save(best_checkpoint, tmp_model_path)
+    os.replace(tmp_model_path, best_model_path)
     print(
-        f"      -> Porównanie walidacji (pre-OOD vs post-OOD): "
+        f"      -> Walidacja in-sample (pre-OOD vs post-OOD): "
         f"val_macro_f1 {best_val_macro_f1:.4f} -> {val_macro_f1_post:.4f} | "
         f"val_acc {best_checkpoint['val_acc']:.4f} -> {val_acc_post:.4f} | "
         f"val_loss {best_val_loss:.4f} -> {val_loss_post:.4f}"
@@ -703,10 +755,12 @@ def run_training(
         "validation_metrics": {
             "val_macro_f1": float(best_val_macro_f1),
             "val_acc": float(best_checkpoint["val_acc"]),
-            "val_macro_f1_post_ood": float(val_macro_f1_post),
-            "val_acc_post_ood": float(val_acc_post),
+            "val_macro_f1_insample": float(val_macro_f1_post),
+            "val_acc_insample": float(val_acc_post),
         },
         "normal_logit_bias": float(model.normal_logit_bias.item()),
+        "split_manifest_sha256": manifest_sha,
+        "hparams": dict(hparams or {}),
         "detailed_metrics": report,
         "classes": classes,
         "total_test_samples": int(len(y_true))
@@ -731,6 +785,11 @@ def run_training(
 
     plot_and_save_confusion_matrix(y_true, y_pred, classes, output_dir / "confusion_matrix.png")
     plot_and_save_training_curves(history, output_dir / "training_curves.png")
+
+    if save_test_logits:
+        out_csv = output_dir / "test_window_logits.csv"
+        n_rows = save_window_logits_without_bias(model, test_loader.dataset, classes, out_csv, batch_size, device)
+        print(f"      -> Logity okien testowych bez normal_logit_bias: {out_csv} ({n_rows} okien)")
 
     print(f"\n[OK] Pipeline treningowy PyTorch zakończony pomyślnie! Wyniki zapisano w: {output_dir}")
 
@@ -767,6 +826,12 @@ def main():
     parser.add_argument("--ood-threshold-min", type=float, default=0.20, help="Dolny próg przycinania kalibracji OOD")
     parser.add_argument("--target-val-fpr", type=float, default=0.09, help="Docelowy maksymalny FPR walidacyjny dla kalibracji normal_logit_bias (<= 0 wyłącza)")
     parser.add_argument("--label-smoothing", type=float, default=0.03, help="Wygładzanie etykiet w funkcji straty")
+    parser.add_argument("--overwrite", action="store_true", default=False,
+                        help="Pozwól nadpisać istniejący best_hdd_cnn_model.pt w --output-dir")
+    parser.add_argument("--min-bias-recordings", type=int, default=15,
+                        help="Minimalna liczba nagrań 'normal' w validate do kalibracji biasu (audyt H1)")
+    parser.add_argument("--save-test-logits", action="store_true", default=False,
+                        help="Zapisz logity okien testowych bez biasu (test_window_logits.csv) do kalibracji out-of-fold")
     args = parser.parse_args()
 
     ds_dir = resolve_dataset_dir(args.dataset_dir)
@@ -803,6 +868,10 @@ def main():
         dropout_rate=args.dropout,
         balance_by_recording=not args.no_recording_balance,
         seed=args.seed,
+        hparams=dict(vars(args)),
+        overwrite=args.overwrite,
+        min_bias_recordings=args.min_bias_recordings,
+        save_test_logits=args.save_test_logits,
     )
 
 

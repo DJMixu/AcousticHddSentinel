@@ -137,7 +137,7 @@ class TestDspGuardAndPipeline(unittest.TestCase):
                 for i in range(6):
                     sf.write(str(cls_dir / f"real_{cls}_{i}.wav"), dummy_wav, TARGET_SR)
 
-            splits = split_files(root, seed=42)
+            splits = split_files(root, seed=42, drive_map={})
             for split_name in ("validate", "test"):
                 for fpath, _ in splits[split_name]:
                     self.assertFalse(

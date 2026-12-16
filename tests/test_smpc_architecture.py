@@ -371,7 +371,7 @@ class TestSmpcArchitecture(unittest.TestCase):
                 (cat_dir / cls / f"{cls}_independent_drive_a.wav").write_bytes(b"RIFF")
                 (cat_dir / cls / f"{cls}_independent_drive_b.wav").write_bytes(b"RIFF")
 
-            splits = split_files(cat_dir)
+            splits = split_files(cat_dir, drive_map={})
             groups_by_split = {
                 s: {f"{lbl}:{extract_recording_group_key(p)}" for p, lbl in flist}
                 for s, flist in splits.items()

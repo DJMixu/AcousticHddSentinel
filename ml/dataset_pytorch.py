@@ -518,6 +518,7 @@ def calibrate_open_set_prototypes(
     train_ds: Optional[HddNpyDataset] = None,
     val_ds: Optional[HddNpyDataset] = None,
     target_val_fpr: Optional[float] = None,
+    min_bias_recordings: int = 0,
 ) -> Dict[str, object]:
     """
     Wspólna funkcja kalibracji OOD (Open-Set Prototype Rejection) dla modelu klasycznego i SMPC:
@@ -713,6 +714,7 @@ def calibrate_open_set_prototypes(
             fault_prob_threshold=0.70,
             target_val_fpr=float(target_val_fpr),
             device=resolved_device,
+            min_normal_recordings=min_bias_recordings,
         )
 
     if was_training:
@@ -741,12 +743,26 @@ def calibrate_normal_logit_bias(
     max_bias: float = 3.0,
     step: float = 0.1,
     device: Optional[Union[str, torch.device]] = None,
+    min_normal_recordings: int = 0,
 ) -> Dict[str, float]:
     """
     Kalibruje skalarny priorytet logitów klasy 'normal' (normal_logit_bias)
     wyłącznie na czystym zbiorze walidacyjnym (zero dostępu do test/holdout).
     Wybiera najmniejszy bias >= 0 spełniający val_fpr(P(fault) >= threshold) <= target_val_fpr.
+    Audyt H1: przy mniej niż min_normal_recordings nagraniach 'normal' w validate rzuca ValueError
+    (bias v6 dopasowany do 6 nagrań nie przeniósł się na test).
     """
+    if min_normal_recordings > 0:
+        ds = val_loader.dataset
+        n_rec = len({
+            extract_recording_key_from_npy(Path(p))
+            for p, y in zip(ds.file_paths, ds.labels) if int(y) == int(normal_idx)
+        })
+        if n_rec < min_normal_recordings:
+            raise ValueError(
+                f"Za mało nagrań 'normal' do kalibracji biasu: {n_rec} < {min_normal_recordings}. "
+                f"Użyj kalibracji out-of-fold (scripts/cross_validate.py) albo --target-val-fpr 0."
+            )
     from sklearn.metrics import f1_score
 
     if device is None:

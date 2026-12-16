@@ -114,6 +114,35 @@ def is_envelope_near_duplicate(
     return None
 
 
+DUP_SR = 8000
+_DUP_SOS = signal.butter(4, [150.0, 3500.0], btype="bandpass", fs=DUP_SR, output="sos")
+
+
+def load_for_duplicate_scan(path: Path) -> np.ndarray:
+    """Przebieg 8 kHz po filtrze 150–3500 Hz (usuwa DC i buczenie sieci) do detekcji wycinków."""
+    y, _ = librosa.load(str(path), sr=DUP_SR, mono=True)
+    return signal.sosfiltfilt(_DUP_SOS, y).astype(np.float32)
+
+
+def max_shifted_correlation(a: np.ndarray, b: np.ndarray, sr: int = DUP_SR) -> Tuple[float, float]:
+    """
+    Audyt M6: krótszy przebieg przesuwany wzdłuż dłuższego, bez bramki długości.
+    Zwraca (max |znormalizowana korelacja|, przesunięcie w s). Wycinek tego samego nagrania daje
+    0.6–1.0 także po rekompresji; niezależne nagrania leżą poniżej ~0.45 (99.9 percentyl par: 0.25).
+    """
+    if a.size > b.size:
+        a, b = b, a
+    m = int(a.size)
+    if m < sr:  # poniżej 1 s korelacja jest niewiarygodna
+        return 0.0, 0.0
+    c = signal.fftconvolve(b, a[::-1], mode="valid")
+    cs2 = np.concatenate([[0.0], np.cumsum(b.astype(np.float64) ** 2)])
+    norm_b = np.sqrt(np.maximum(cs2[m:] - cs2[:-m], 1e-12))
+    r = np.abs(c) / (norm_b * float(np.linalg.norm(a)) + 1e-12)
+    k = int(np.argmax(r))
+    return float(r[k]), k / sr
+
+
 def generate_healthy_hdd_sound(duration_sec: float = 14.0, rpm: int = 7200, sr: int = TARGET_SR, add_seeks: bool = True) -> np.ndarray:
     """
     Syntetyzuje fizycznie realistyczny dźwięk prawidłowo działającego dysku twardego HDD:
@@ -224,6 +253,34 @@ def compute_pcm_md5(y: np.ndarray) -> str:
     return hashlib.md5(pcm16.tobytes()).hexdigest()
 
 
+# Reguły etykiet po nazwie pliku (audyt H2). Słowa kluczowe dopasowują się jako podciąg nazwy
+# (nazwy bywają sklejone: "acs_badhead", "slowspindlemotor"), z wyjątkiem WHOLE_TOKEN_KEYS,
+# które muszą być osobnym tokenem: podciąg "ring" trafiał w "bea-ring-s".
+# Nagrania z niejednoznaczną nazwą (bearings, headcrash) mają etykietę w specific_overrides.
+_NAME_RULES: List[Tuple[str, Tuple[str, ...]]] = [
+    ("normal", ("healthy", "spin_normal")),
+    ("scratching", ("surface", "scratch", "ring", "grinding", "drilling", "screech", "bad_media",
+                    "bad_sectors", "skreechy", "rattle")),
+    ("beeping", ("stiction", "spindle", "lock", "siren", "melody", "buzz", "beep", "nospin")),
+    ("clicking", ("click", "head", "knock", "clunk", "sweep", "preamp", "dying", "death", "failing",
+                  "broken", "failure", "defeito", "batendo")),
+    ("normal", ("spinup", "spin_up", "idle", "read", "write", "defrag", "access", "hum", "spinning",
+                "spindown")),
+]
+WHOLE_TOKEN_KEYS = frozenset({"ring"})
+
+
+def classify_by_filename(fname: str) -> Optional[str]:
+    """Klasa z nazwy pliku albo None (plik zostaje wtedy pominięty)."""
+    nl = fname.lower()
+    tokens = set(re.split(r"[^\w]+", Path(nl).stem))
+    for cls, keys in _NAME_RULES:
+        for k in keys:
+            if (k in tokens) if k in WHOLE_TOKEN_KEYS else (k in nl):
+                return cls
+    return None
+
+
 def categorize_real_files(
     output_dir: Path = CATEGORIZED_DIR,
     raw_dir: Path = DATA_RAW_DIR,
@@ -249,6 +306,8 @@ def categorize_real_files(
     raw_ambient_dir = raw_dir / "computer_ambient"
     raw_outliers_dir = raw_dir / "outliers_oe"
 
+    from hdd_audio_encoder import assert_safe_output_dir
+    assert_safe_output_dir(output_dir, raw_dir)
     if output_dir.exists():
         shutil.rmtree(output_dir)
 
@@ -331,6 +390,9 @@ def categorize_real_files(
     specific_overrides = {
         "wd_250gb_stuck_spindle_chuttering.mp3": "beeping",
         "wd_500gb_bad_bearings.mp3": "beeping",
+        # Etykiety ustalone odsłuchem (audyt H2, 2026-12-16); nazwa nie przesądza klasy.
+        "toshiba_degrading_bearings-1.mp3": "scratching",
+        "Head Crash HDD.mp3": "clicking",
         "ibm_40gb_bad_heads_rattles_squeals.mp3": "scratching",
         "Aesonlabs Data Recovery_Seagate 8TB Clicking Due To Scratches ST8000DM004.wav": "clicking",
         "TOSHIBA_HDWR480_7200rpm_healthy_spinup.wav": "normal",
@@ -492,16 +554,8 @@ def categorize_real_files(
             cls = specific_overrides[fname]
         elif fname in indep_metadata and indep_metadata[fname]:
             cls = indep_metadata[fname]
-        elif any(k in nl for k in ["healthy", "spin_normal"]):
-            cls = "normal"
-        elif any(k in nl for k in ["surface", "scratch", "ring", "grinding", "drilling", "screech", "bad_media", "bad_sectors", "skreechy", "rattle", "scratched"]):
-            cls = "scratching"
-        elif any(k in nl for k in ["stiction", "spindle", "lock", "siren", "melody", "buzzing", "beep", "nospin", "buzz"]):
-            cls = "beeping"
-        elif any(k in nl for k in ["click", "heads", "head", "knock", "clunk", "sweep", "preamp", "dying", "death", "failing", "broken", "failure", "defeito", "batendo", "clicks"]):
-            cls = "clicking"
-        elif any(k in nl for k in ["spinup", "spin_up", "idle", "read", "write", "defrag", "access", "hum", "spinning", "spindown"]):
-            cls = "normal"
+        elif (cls := classify_by_filename(fname)) is not None:
+            pass
         else:
             # Bezpieczne pominięcie niejednoznacznych nagrań (usunięto niebezpieczny fallback else: cls = 'clicking')
             print(f"  [Ostrzeżenie: pomijam niesklasyfikowany plik] {fname}")

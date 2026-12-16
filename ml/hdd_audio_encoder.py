@@ -289,6 +289,27 @@ _SESSION_ID_CLUSTERS = {
 }
 
 
+def assert_safe_output_dir(output_dir: Path, input_dir: Optional[Path] = None) -> None:
+    """
+    Audyt M3: blokuje kasowanie katalogu, którego nie wolno ruszać, ZANIM wywołamy shutil.rmtree.
+    Odrzuca: /, katalog domowy, korzeń projektu, data/ i data/raw, wyjście równe wejściu lub zagnieżdżone,
+    oraz nieistniejące albo puste wejście.
+    """
+    out = Path(output_dir).resolve()
+    forbidden = {Path("/"), Path.home().resolve(), PROJECT_ROOT.resolve(),
+                 (PROJECT_ROOT / "data").resolve(), (PROJECT_ROOT / "data" / "raw").resolve()}
+    if out in forbidden or len(out.parts) < 3:
+        raise ValueError(f"Niebezpieczny output_dir (chroniony katalog): {out}")
+    if (PROJECT_ROOT / "data" / "raw").resolve().is_relative_to(out):
+        raise ValueError(f"Niebezpieczny output_dir (zawiera surowe nagrania): {out}")
+    if input_dir is not None:
+        inp = Path(input_dir).resolve()
+        if out == inp or inp.is_relative_to(out) or out.is_relative_to(inp):
+            raise ValueError(f"output_dir {out} pokrywa się z input_dir {inp}")
+        if not inp.is_dir() or not any(inp.iterdir()):
+            raise FileNotFoundError(f"Brak lub pusty katalog wejściowy: {inp}")
+
+
 def extract_recording_group_key(path: Path) -> str:
     """
     Wyodrębnia kanoniczny klucz grupy fizycznego nagrania/źródła (np. Freesound ID lub bazę nazwy
@@ -313,22 +334,36 @@ DRIVE_MAP_PATH = Path(__file__).resolve().parent.parent / "data" / "recording_dr
 def load_drive_map(path: Optional[Path] = None) -> Dict[Tuple[str, str], str]:
     """
     Wczytuje zatwierdzoną mapę „nagranie → fizyczny dysk” (data/recording_drive_map.csv).
-    Klucz: (klasa, stem pliku małymi literami), wartość: drive_id. Brak pliku -> pusta mapa
-    (podział grupuje wtedy po extract_recording_group_key). Szkic mapy generuje
-    scripts/build_drive_map.py; do użytku trafia dopiero po zatwierdzeniu przez człowieka.
+    Klucz: (klasa, stem pliku małymi literami), wartość: drive_id.
+    Audyt M4: brak pliku albo kolumn {plik, drive_id} to błąd, a nie cichy powrót do grupowania
+    po nazwie nagrania (to zmieniało split 86/313 plików). Szkic mapy: scripts/build_drive_map.py.
     """
     import csv
     map_path = Path(path) if path is not None else DRIVE_MAP_PATH
     if not map_path.exists():
-        return {}
+        raise FileNotFoundError(
+            f"Brak mapy nagranie -> dysk: {map_path}. Podaj drive_map={{}} świadomie, jeśli to zamierzone."
+        )
     out: Dict[Tuple[str, str], str] = {}
     with map_path.open(newline="", encoding="utf-8") as fh:
-        for row in csv.DictReader(fh):
+        reader = csv.DictReader(fh)
+        missing = {"plik", "drive_id"} - set(reader.fieldnames or [])
+        if missing:
+            raise ValueError(f"Mapa {map_path} nie ma kolumn {sorted(missing)}")
+        for row in reader:
             cls, _, fname = row["plik"].partition("/")
             drive = (row.get("drive_id") or "").strip()
             if fname and drive:
                 out[(cls, Path(fname).stem.lower())] = f"drive:{drive}"
+    if not out:
+        raise ValueError(f"Mapa {map_path} nie zawiera żadnego drive_id")
     return out
+
+
+def drive_map_sha256(path: Optional[Path] = None) -> str:
+    import hashlib
+    map_path = Path(path) if path is not None else DRIVE_MAP_PATH
+    return hashlib.sha256(map_path.read_bytes()).hexdigest()
 
 
 def resolve_group_key(path: Path, cls: str, drive_map: Optional[Dict[Tuple[str, str], str]] = None) -> str:
@@ -348,11 +383,11 @@ def split_files(
 ) -> Dict[str, List[Tuple[Path, str]]]:
     """
     Dzieli zbiór na poziomie grup fizycznych nagrań źródłowych (Group Split — Zero Data Leakage).
-    Grupą jest fizyczny dysk z zatwierdzonej mapy (load_drive_map), a bez mapy — klucz nagrania.
+    Grupą jest fizyczny dysk z zatwierdzonej mapy (load_drive_map); drive_map={} wymusza grupowanie
+    po kluczu nagrania (tylko testy na danych syntetycznych).
     Pliki syntetyczne (synth_*, oe_*, github_hdds_*) kieruje wyłącznie do train, utrzymując validate i test
     w 100% na autentycznych nagraniach. Gwarantuje globalną rozłączność kluczy grup.
     """
-    rng = random.Random(seed)
     drive_map = load_drive_map() if drive_map is None else drive_map
     if drive_map:
         print(f"[split_files] Grupowanie po fizycznym dysku: {len(drive_map)} wpisów mapy nagranie -> dysk")
@@ -388,7 +423,8 @@ def split_files(
             assigned_split.setdefault(gkey, "train")
 
         group_keys = sorted(real_groups.keys())
-        rng.shuffle(group_keys)
+        # RNG per klasa (audyt M4): zmiana liczby grup w jednej klasie nie przetasowuje pozostałych.
+        random.Random(f"{seed}:{cls}").shuffle(group_keys)
         pre = {"train": [], "validate": [], "test": []}
         free_keys = []
         for k in group_keys:
@@ -443,16 +479,106 @@ def split_files(
     return splits
 
 
+SPLIT_MANIFEST_NAME = "split_manifest.json"
+
+
+def write_split_manifest(output_dir: Path, files: List[Dict], ratios, seed: int) -> Path:
+    """Audyt M5: zapisuje dataset_encoded/split_manifest.json, jedyne źródło prawdy o podziale."""
+    import json
+    manifest = {
+        "version": 1,
+        "seed": seed,
+        "ratios": list(ratios),
+        "drive_map_sha256": drive_map_sha256(),
+        "files": sorted(files, key=lambda f: (f["split"], f["file"])),
+    }
+    path = Path(output_dir) / SPLIT_MANIFEST_NAME
+    path.write_text(json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8")
+    return path
+
+
+def split_manifest_sha256(encoded_dir: Path = OUTPUT_DIR) -> str:
+    import hashlib
+    return hashlib.sha256((Path(encoded_dir) / SPLIT_MANIFEST_NAME).read_bytes()).hexdigest()
+
+
+def load_split_manifest(encoded_dir: Path = OUTPUT_DIR, expected_sha256: Optional[str] = None) -> Dict:
+    """Wczytuje manifest. Gdy podano expected_sha256 (np. z checkpointu), rozbieżność to błąd."""
+    import json
+    path = Path(encoded_dir) / SPLIT_MANIFEST_NAME
+    if not path.exists():
+        raise FileNotFoundError(f"Brak {path}: przeenkoduj zbiór (ml/hdd_audio_encoder.py).")
+    if expected_sha256 is not None:
+        actual = split_manifest_sha256(encoded_dir)
+        if actual != expected_sha256:
+            raise ValueError(
+                f"Manifest splitu {path} ({actual[:12]}) różni się od użytego przy treningu "
+                f"({expected_sha256[:12]}): split testowy modelu nie jest znany."
+            )
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def manifest_split_files(split: str, categorized_dir: Path = INPUT_DIR, encoded_dir: Path = OUTPUT_DIR,
+                         expected_sha256: Optional[str] = None) -> List[Tuple[Path, str]]:
+    """Pliki źródłowe (ścieżka w dataset_categorized/, klasa) danego splitu według manifestu."""
+    manifest = load_split_manifest(encoded_dir, expected_sha256)
+    return [(Path(categorized_dir) / f["file"], f["class"]) for f in manifest["files"] if f["split"] == split]
+
+
+def encode_file_to_dir(fpath: Path, label: str, out_class_dir: Path, is_train: bool) -> int:
+    """
+    Koduje jedno nagranie do tensorów .npy w out_class_dir i zwraca ich liczbę.
+    Tryb treningowy: okna z overlapem 1.5 s oraz pitch-shift ±1.5 półtonu dla 'scratching' i 'beeping'.
+    Tryb ewaluacyjny: okna bez overlapu, bez augmentacji.
+    """
+    out_class_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            y, sr = librosa.load(str(fpath), sr=TARGET_SR, mono=True)
+    except Exception as e:
+        print(f"Błąd odczytu {fpath.name}: {e}")
+        return 0
+
+    audio_variants = [y]
+
+    # Augmentacja audio WYŁĄCZNIE w zbiorze treningowym dla klas mniejszościowych
+    # (bez pitch_shift dla 'normal', aby zachować fizyczną dokładność częstotliwości RPM 90/120 Hz)
+    if is_train and label in ["scratching", "beeping"]:
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                y_up = librosa.effects.pitch_shift(y, sr=sr, n_steps=1.5)
+                y_down = librosa.effects.pitch_shift(y, sr=sr, n_steps=-1.5)
+            audio_variants.extend([y_up, y_down])
+        except Exception as e:
+            print(f"[Ostrzeżenie] Błąd pitch_shift dla {fpath.name}: {e}")
+
+    count = 0
+    for v_idx, y_var in enumerate(audio_variants):
+        var_tag = f"_v{v_idx}" if v_idx > 0 else ""
+        chunks = slice_waveform(y_var, sr, is_train=is_train)
+        if v_idx == 0 and not chunks:
+            print(f"[Ostrzeżenie] Pominięto plik ciszy (0 ramek >= 0.002 RMS): {fpath.name}")
+
+        for c_idx, chunk in enumerate(chunks):
+            tensor = encode_audio_chunk(chunk, sr=sr, tensor_format="tf")
+            np.save(out_class_dir / f"{fpath.stem}{var_tag}_chunk{c_idx:03d}.npy", tensor)
+            count += 1
+    return count
+
+
 def process_dataset(
     input_dir: Path = INPUT_DIR,
     output_dir: Path = OUTPUT_DIR,
     ratios: Tuple[float, float, float] = SPLIT_RATIOS
 ):
     """Enkoduje zbiór danych do plików .npy."""
+    assert_safe_output_dir(output_dir, input_dir)
+    # Podział liczymy przed kasowaniem: błąd mapy dysków nie może zostawić pustego dataset_encoded/.
+    splits = split_files(input_dir, ratios)
     if output_dir.exists():
         shutil.rmtree(output_dir)
-
-    splits = split_files(input_dir, ratios)
 
     print("=== PODZIAŁ PLIKÓW ŹRÓDŁOWYCH (ZERO DATA LEAKAGE) ===")
     for split_name, flist in splits.items():
@@ -462,44 +588,20 @@ def process_dataset(
         print(f"  {split_name:8s} ({len(flist):2d} plików): {by_cls}")
 
     chunk_counts = {k: {} for k in splits.keys()}
+    drive_map = load_drive_map()
+    manifest_files = []
 
     for split_name, file_tuples in splits.items():
         is_train = (split_name == "train")
         for fpath, label in tqdm(file_tuples, desc=f"Generowanie [{split_name.upper()}]"):
-            out_class_dir = output_dir / split_name / label
-            out_class_dir.mkdir(parents=True, exist_ok=True)
+            n = encode_file_to_dir(fpath, label, output_dir / split_name / label, is_train=is_train)
+            chunk_counts[split_name][label] = chunk_counts[split_name].get(label, 0) + n
+            manifest_files.append({
+                "file": f"{label}/{fpath.name}", "class": label, "split": split_name,
+                "group_key": resolve_group_key(fpath, label, drive_map), "n_tensors": n,
+            })
 
-            try:
-                with warnings.catch_warnings():
-                    warnings.simplefilter("ignore")
-                    y, sr = librosa.load(str(fpath), sr=TARGET_SR, mono=True)
-            except Exception as e:
-                print(f"Błąd odczytu {fpath.name}: {e}")
-                continue
-
-            audio_variants = [y]
-
-            # Augmentacja audio WYŁĄCZNIE w zbiorze treningowym dla klas mniejszościowych
-            # (bez pitch_shift dla 'normal', aby zachować fizyczną dokładność częstotliwości RPM 90/120 Hz)
-            if is_train and label in ["scratching", "beeping"]:
-                try:
-                    y_up = librosa.effects.pitch_shift(y, sr=sr, n_steps=1.5)
-                    y_down = librosa.effects.pitch_shift(y, sr=sr, n_steps=-1.5)
-                    audio_variants.extend([y_up, y_down])
-                except Exception as e:
-                    print(f"[Ostrzeżenie] Błąd pitch_shift dla {fpath.name}: {e}")
-
-            for v_idx, y_var in enumerate(audio_variants):
-                var_tag = f"_v{v_idx}" if v_idx > 0 else ""
-                chunks = slice_waveform(y_var, sr, is_train=is_train)
-                if v_idx == 0 and not chunks:
-                    print(f"[Ostrzeżenie] Pominięto plik ciszy (0 ramek >= 0.002 RMS): {fpath.name}")
-
-                for c_idx, chunk in enumerate(chunks):
-                    tensor = encode_audio_chunk(chunk, sr=sr, tensor_format="tf")
-                    out_fname = f"{fpath.stem}{var_tag}_chunk{c_idx:03d}.npy"
-                    np.save(out_class_dir / out_fname, tensor)
-                    chunk_counts[split_name][label] = chunk_counts[split_name].get(label, 0) + 1
+    write_split_manifest(output_dir, manifest_files, ratios=ratios, seed=RANDOM_SEED)
 
     print("\n=== PODSUMOWANIE WYGENEROWANYCH TENSORÓW .NPY ===")
     for split_name, counts in chunk_counts.items():

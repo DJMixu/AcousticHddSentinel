@@ -197,6 +197,14 @@ def run_tests(dataset_dir: Path = PROJECT_ROOT / "dataset_encoded", unit_only: b
     # TEST 2: Niezmiennik ADR-001 — Brak Data Leakage (Nazwy + MD5)
     # -------------------------------------------------------------
     print(f"\n[TEST 2/6] Weryfikacja braku Data Leakage w podziale zbiorów ({dataset_dir})...")
+    # Grupowanie identyczne z potokiem: klucz nagrania jak w dataloaderze (bez _chunk/_v/_aug/_pitch),
+    # a następnie klucz grupy źródłowej jak w split_files() (np. freesound_<id>, sesje freesound).
+    _root = Path(__file__).resolve().parent.parent
+    for _p in (str(_root), str(_root / "ml")):
+        if _p not in sys.path:
+            sys.path.insert(0, _p)
+    from dataset_pytorch import extract_recording_key_from_npy
+    from hdd_audio_encoder import extract_recording_group_key
     splits = ["train", "validate", "test"]
     stems_per_split = {s: set() for s in splits}
     total_tensors = 0
@@ -207,9 +215,10 @@ def run_tests(dataset_dir: Path = PROJECT_ROOT / "dataset_encoded", unit_only: b
             continue
         for npy_file in split_dir.rglob("*.npy"):
             total_tensors += 1
-            # Format nazwy: <source_stem>_chunk<idx>.npy
-            stem_base = npy_file.stem.split("_chunk")[0]
-            stems_per_split[split].add(stem_base)
+            # Format nazwy: <source_stem>[_v<k>]_chunk<idx>.npy -> klucz grupy nagrania źródłowego
+            rec_key = extract_recording_key_from_npy(npy_file)
+            # Sufiks ".wav" chroni klucze z kropką (np. "1.5TB") przed obcięciem przez Path.stem
+            stems_per_split[split].add(extract_recording_group_key(Path(rec_key + ".wav")))
 
     print(f"  - Unikalne nagrania źródłowe:")
     print(f"    * TRAIN:    {len(stems_per_split['train'])} nagrań")

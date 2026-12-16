@@ -213,18 +213,22 @@ public class DatasetAudioPipelineTest {
 
     @Test
     public void testPcAmbientFanRejection() throws Exception {
-        File wavFile = new File(repoRoot, "dataset_categorized/normal/ambient_Sounds_made_by_a_fan.wav");
-        if (!wavFile.exists()) {
-            wavFile = new File(repoRoot, "data/raw/computer_ambient/fan_noise_01.wav");
-        }
-        if (wavFile.exists()) {
-            float[] samples = loadWavChunk(wavFile);
-            EvaluationResult res = evaluatePipeline(samples);
+        // Holdout PC ambient (niewykorzystywany w treningu): fragment 3.0-6.0 s z
+        // data/raw/computer_ambient/Sounds_made_by_a_fan.wav, przekonwertowany do 22050 Hz mono PCM16
+        // (oryginał ma 16 kHz stereo, a loadWavChunk zakłada 22050 Hz mono; pierwsze 3 s to cisza).
+        File wavFile = new File(repoRoot, "android/app/src/test/resources/holdout_pc_fan_3s_22050.wav");
+        assertTrue("Brak pliku testowego wentylatora: " + wavFile.getPath(), wavFile.exists());
 
-            // DSP Guard musi stłumić szum wentylatora i zapobiec fałszywemu alarmowi
-            assertFalse("Szum wentylatora komputera nie może wywołać alarmu awarii po użyciu DSP", res.dspIsFault);
-            assertEquals("Klasa po DSP musi pozostać 'normal'", "normal", res.dominantClass);
-        }
+        float[] samples = loadWavChunk(wavFile);
+        EvaluationResult res = evaluatePipeline(samples);
+        assertTrue("Fragment wentylatora musi mieć energię powyżej bramki ciszy (inaczej test nie sprawdza strażnika)",
+                res.rms >= 0.002f);
+        System.out.println("EVAL FAN: dspFault=" + res.dspFaultProb + ", rawFault=" + res.rawFaultProb +
+                ", dominant=" + res.dominantClass + ", audit=" + res.auditLog);
+
+        // DSP Guard musi stłumić szum wentylatora i zapobiec fałszywemu alarmowi
+        assertFalse("Szum wentylatora komputera nie może wywołać alarmu awarii po użyciu DSP", res.dspIsFault);
+        assertEquals("Klasa po DSP musi pozostać 'normal'", "normal", res.dominantClass);
     }
 
     private static class EvaluationResult {

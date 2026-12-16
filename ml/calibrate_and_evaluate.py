@@ -35,6 +35,10 @@ def main():
     parser.add_argument("--output-dir", type=str, default=str(PROJECT_ROOT / "training_output"))
     parser.add_argument("--exported-dir", type=str, default=str(PROJECT_ROOT / "exported_models"))
     parser.add_argument("--sync-android", action="store_true", default=False)
+    parser.add_argument("--ood-threshold-min", type=float, default=0.30,
+                        help="Dolny próg przycinania kalibracji OOD (zgodny z treningiem smpc_v5/v6)")
+    parser.add_argument("--target-val-fpr", type=float, default=0.09,
+                        help="Docelowy FPR na validate dla rekalibracji normal_logit_bias (<= 0 zachowuje bias z checkpointu)")
     args = parser.parse_args()
 
     device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
@@ -70,6 +74,7 @@ def main():
     ).to(device)
     model.load_state_dict(state, strict=True)
     model.eval()
+    prev_normal_logit_bias = float(model.normal_logit_bias.item())
 
     print("\n[1/3] Kalibracja prototypów i progów OOD bez SpecAugment...")
     calibrate_open_set_prototypes(
@@ -80,16 +85,22 @@ def main():
         num_workers=0,
         device=device,
         percentile=5.0,
-        threshold_min=0.35,
+        threshold_min=args.ood_threshold_min,
         threshold_max=0.65,
         gamma=12.0,
         use_smpc=use_smpc,
         smpc_subcenters=model.smpc_subcenters,
         spherical_kmeans_fn=spherical_kmeans,
+        target_val_fpr=(args.target_val_fpr if args.target_val_fpr > 0 else None),
     )
+    # set_fault_prototypes() zeruje normal_logit_bias; bez rekalibracji przywróć wartość z checkpointu.
+    if args.target_val_fpr <= 0:
+        model.normal_logit_bias.fill_(float(prev_normal_logit_bias))
+    print(f"   normal_logit_bias: {prev_normal_logit_bias:.2f} -> {float(model.normal_logit_bias.item()):.2f}")
 
     ckpt["state_dict"] = model.state_dict()
     ckpt["open_set_calibrated"] = True
+    ckpt["normal_logit_bias"] = float(model.normal_logit_bias.item())
     torch.save(ckpt, best_model_path)
     print(f"-> Zaktualizowano wagi w {best_model_path}")
 

@@ -172,7 +172,7 @@ class TestSmpcArchitecture(unittest.TestCase):
         self.assertFalse(torch.isnan(cos_sims.grad).any())
 
     def test_compute_orthogonality_loss(self):
-        """Weryfikuje regularyzację ortogonalności sub-centrów (domyślne reduction='mean', M=2,3,4 i 'sum')."""
+        """Weryfikuje regularyzację ortogonalności sub-centrów (domyślne reduction='sum' jak w smpc_v5, M=2,3,4 i 'mean')."""
         K, D = 3, 128
 
         # Przypadek 1: Idealnie ortogonalne wektory (dot_product = 0.0 <= 0.30)
@@ -189,12 +189,13 @@ class TestSmpcArchitecture(unittest.TestCase):
             w_collinear[:, :, 0] = 1.0
             loss_default = compute_orthogonality_loss(w_collinear, threshold=0.30)
             loss_mean = compute_orthogonality_loss(w_collinear, threshold=0.30, reduction="mean")
-            self.assertAlmostEqual(loss_default.item(), expected_mean, places=5)
             self.assertAlmostEqual(loss_mean.item(), expected_mean, places=5)
 
             loss_sum = compute_orthogonality_loss(w_collinear, threshold=0.30, reduction="sum")
             num_pairs = K * m * (m - 1) / 2.0
             self.assertAlmostEqual(loss_sum.item(), num_pairs * expected_mean, places=5)
+            # Domyślna redukcja musi pozostać 'sum' (skala, pod którą dobrano smpc_ortho_lambda)
+            self.assertAlmostEqual(loss_default.item(), loss_sum.item(), places=5)
 
         with self.assertRaises(ValueError):
             compute_orthogonality_loss(w_ortho, threshold=0.30, reduction="invalid")
@@ -487,11 +488,12 @@ class TestSmpcArchitecture(unittest.TestCase):
             w_same[:, :, 0] = 1.0
             sep_default = compute_inter_class_separation_loss(w_same, threshold=0.10)
             sep_mean = compute_inter_class_separation_loss(w_same, threshold=0.10, reduction="mean")
-            self.assertAlmostEqual(float(sep_default.item()), expected_mean, places=5)
             self.assertAlmostEqual(float(sep_mean.item()), expected_mean, places=5)
 
             sep_sum = compute_inter_class_separation_loss(w_same, threshold=0.10, reduction="sum")
             self.assertAlmostEqual(float(sep_sum.item()), (m * m) * expected_mean, places=4)
+            # Domyślna redukcja musi pozostać 'sum' (skala, pod którą dobrano smpc_inter_lambda)
+            self.assertAlmostEqual(float(sep_default.item()), float(sep_sum.item()), places=4)
 
         with self.assertRaises(ValueError):
             compute_inter_class_separation_loss(smpc_model.smpc_prototypes, threshold=0.10, reduction="invalid")

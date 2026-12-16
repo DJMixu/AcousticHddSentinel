@@ -42,6 +42,8 @@ import java.util.Map;
  */
 public class MainActivity extends AppCompatActivity {
 
+    private boolean alternativeModelAvailable = false;
+
     private ActivityMainBinding binding;
     private MainViewModel viewModel;
     private DiagnosticAdapter adapter;
@@ -180,8 +182,16 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void setupModelSelectionToggle() {
+        // Model alternatywny (SMPC) wymaga pliku best_smpc_model*.onnx w assets; bez niego przycisk jest wyłączony,
+        // zamiast prowadzić do błędu ładowania i powrotu do modelu domyślnego.
+        alternativeModelAvailable = viewModel.getModelStrategyManager().isAlternativeModelAvailable();
+        binding.btnModelAlternative.setEnabled(alternativeModelAvailable);
         binding.toggleGroupModel.addOnButtonCheckedListener((group, checkedId, isChecked) -> {
             if (!isChecked) {
+                return;
+            }
+            if (checkedId == R.id.btnModelAlternative && !alternativeModelAvailable) {
+                binding.toggleGroupModel.check(R.id.btnModelLegacy);
                 return;
             }
             ModelType targetType = (checkedId == R.id.btnModelAlternative) ? ModelType.ALTERNATIVE : ModelType.LEGACY;
@@ -308,7 +318,7 @@ public class MainActivity extends AppCompatActivity {
         boolean isBusy = (state.getStatus() == DiagnosticUiState.Status.RECORDING || state.getStatus() == DiagnosticUiState.Status.PROCESSING);
         binding.toggleGroupModel.setEnabled(!isBusy);
         binding.btnModelLegacy.setEnabled(!isBusy);
-        binding.btnModelAlternative.setEnabled(!isBusy);
+        binding.btnModelAlternative.setEnabled(!isBusy && alternativeModelAvailable);
         binding.switchRawAudio.setEnabled(!isBusy);
 
         if (state.getStatus() == DiagnosticUiState.Status.RECORDING) {

@@ -531,6 +531,7 @@ def export_pipeline(
             "enabled": is_ood_active,
             "gamma": float(model.gamma.item()),
             "thresholds": [round(float(t), 4) for t in model.fault_thresholds.tolist()],
+            "normal_logit_bias": round(float(model.normal_logit_bias.item()), 4),
         },
         "quantization": {
             "method": "static_qdq",

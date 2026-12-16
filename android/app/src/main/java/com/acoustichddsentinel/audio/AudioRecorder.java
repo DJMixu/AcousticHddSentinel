@@ -553,17 +553,23 @@ public class AudioRecorder {
                 float[] sampleBuffer = new float[maxCapacity];
                 int sampleCount = 0;
 
-                short[] readBuffer = new short[Math.max(1, bufferSize / 2)];
+                // Odczyt porcjami ~93 ms (2048 próbek @ 22.05 kHz) niezależnie od rozmiaru bufora wewnętrznego,
+                // aby zachować płynne raportowanie poziomu sygnału.
+                short[] readBuffer = new short[Math.max(1, Math.min(bufferSize / 2, 2048))];
                 long startTime = System.currentTimeMillis();
                 long maxDurationMs = maxSeconds * 1000L;
+                // Sesja kończy się po zebraniu maxWindows okien; limit zegarowy jest tylko bezpiecznikiem
+                // (opóźnienie startu HAL sprawia, że w maxSeconds czasu zegarowego nie zawsze przychodzi maxSeconds audio).
+                long hardTimeoutMs = maxDurationMs + 4000L;
 
                 int nextWindowIndex = 0;
                 final ButterworthDecimator decimator = new ButterworthDecimator();
 
                 while (isRecording.get() && !isSessionCancelled(mySessionId)) {
                     long elapsedMs = System.currentTimeMillis() - startTime;
-                    if (elapsedMs >= maxDurationMs) {
-                        Log.i(TAG, "Osiągnięto limit czasu nagrywania (" + maxSeconds + "s). Zatrzymywanie nasłuchu.");
+                    if (elapsedMs >= hardTimeoutMs) {
+                        Log.w(TAG, "Przekroczono limit bezpieczeństwa nagrywania (" + hardTimeoutMs
+                                + " ms) przed zebraniem " + maxWindows + " okien (zebrano " + nextWindowIndex + ").");
                         break;
                     }
 
@@ -612,7 +618,8 @@ public class AudioRecorder {
                             sumSq += d * d;
                         }
                         float currentRms = (float) Math.sqrt(sumSq / rmsWindow);
-                        callback.onProgress((int) elapsedMs, (int) maxDurationMs, currentRms);
+                        int progressMs = (int) Math.min(maxDurationMs, (long) sampleCount * 1000L / targetSr);
+                        callback.onProgress(progressMs, (int) maxDurationMs, currentRms);
                     }
 
                     // Wnioskowanie wielookienkowe (rawRms liczone po usunięciu DC i przed sourcePreGain/boostem - H3)
@@ -783,7 +790,10 @@ public class AudioRecorder {
             if (minBuf <= 0) {
                 continue;
             }
-            int bufferSize = Math.max(minBuf * 2, 4096);
+            // Bufor wewnętrzny AudioRecord mieści >= 2.0 s audio (PCM16 mono = 2 bajty/próbkę), aby
+            // synchroniczna inferencja okna (RPM + STFT + strażnik DSP + ONNX) nie powodowała overrunu
+            // i gubienia próbek między kolejnymi odczytami.
+            int bufferSize = Math.max(Math.max(minBuf * 2, 4096), pair.sampleRate * 2 * 2);
 
             try {
                 AudioRecord record = new AudioRecord(pair.source, pair.sampleRate, channelConfig, audioFormat, bufferSize);

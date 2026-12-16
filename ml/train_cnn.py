@@ -97,11 +97,13 @@ class SubCenterArcMarginLoss(nn.Module):
 def compute_orthogonality_loss(
     prototypes_weight: torch.Tensor,
     threshold: float = 0.30,
-    reduction: str = "mean",
+    reduction: str = "sum",
 ) -> torch.Tensor:
     """
     Wylicza karę ortogonalności sub-centrów na znormalizowanych sferycznie prototypach (K, M, D).
-    Obsługuje reduction="mean" (średnia po K * M * (M - 1) / 2 parach) oraz reduction="sum".
+    Domyślnie reduction="sum" (suma po K * M * (M - 1) / 2 parach) — pod tę skalę dobrano
+    --smpc-ortho-lambda w modelu smpc_v5. reduction="mean" dzieli przez liczbę par
+    (przy K=4, M=3 kara jest wtedy 12x słabsza i wymaga przeskalowania lambdy).
     """
     if reduction not in ("mean", "sum"):
         raise ValueError(f"Nieobsługiwana redukcja '{reduction}'. Oczekiwano 'mean' lub 'sum'.")
@@ -129,13 +131,15 @@ def compute_orthogonality_loss(
 def compute_inter_class_separation_loss(
     prototypes_weight: torch.Tensor,
     threshold: float = 0.10,
-    reduction: str = "mean",
+    reduction: str = "sum",
 ) -> torch.Tensor:
     """
     Kara separacji międzyklasowej dla prototypów SMPC (K, M, D):
     odpycha dowolne pary podcentrów z różnych klas (k1 < k2), których cos > threshold,
     eliminując kolaps międzyklasowy w SubCenterArcMarginLoss.
-    Obsługuje reduction="mean" (średnia po parach międzyklasowych) oraz reduction="sum".
+    Domyślnie reduction="sum" — pod tę skalę dobrano --smpc-inter-lambda w modelu smpc_v5
+    (inter_cos 0.101). reduction="mean" dzieli przez liczbę par międzyklasowych
+    (przy K=4, M=3: 54 pary, czyli kara 54x słabsza przy tej samej lambdzie).
     """
     if reduction not in ("mean", "sum"):
         raise ValueError(f"Nieobsługiwana redukcja '{reduction}'. Oczekiwano 'mean' lub 'sum'.")

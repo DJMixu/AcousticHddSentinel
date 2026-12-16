@@ -12,6 +12,14 @@ Nowy `dataset_encoded/` liczy **4 300 tensorów `.npy`** (`train = 3 908` / 248 
 
 ---
 
+### Blokery z audytu 2026-12-16 (przed treningiem `smpc_v6`)
+- [x] Przywrócono `reduction="sum"` w karach SMPC (`compute_orthogonality_loss`, `compute_inter_class_separation_loss`). Swarm z 12:24 zmienił je na `mean`, co osłabiało separację 54x i ortogonalność 12x względem przepisu v5.
+- [x] `ml/calibrate_and_evaluate.py` nie zeruje już `normal_logit_bias`. `model_card.json` zapisuje bias.
+- [ ] **Decyzja:** skład klasy `normal`. W samplerze tylko 28% masy to prawdziwe HDD: 35% to syntetyki `synth_*`, a 35% to `oe_*` (klawiatura, mlaskanie, gwizd, wentylator, buczenie).
+- [ ] **Decyzja:** podział po fizycznym dysku/źródle (np. `freesound_829472`/`829473`, Aesonlabs 1.5TB Seagate Clicking vs Beeping, northwind spindle_lock vs stuck_spindle trafiają do różnych splitów).
+- [ ] Ponowna regeneracja `dataset_categorized/` + `dataset_encoded/`. Obecny zbiór (11:56) powstał przed zmianą enkodera (loop-pad z crossfade, 12:11) i generatora syntetyków.
+- [ ] Niezależny holdout (więcej dysków, także 7200 rpm), nieużywany przy żadnej decyzji.
+
 ### Lista kontrolna wykonania
 
 1. **Warunki wstępne (VRAM & kopia zapasowa):**

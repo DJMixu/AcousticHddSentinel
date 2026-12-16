@@ -215,6 +215,10 @@ cd android && ./gradlew test
 ---
 
 ## 5. Aktualne wyniki modelu produkcyjnego i ewaluacja całego datasetu (czysty dataset v4, 0 MD5 leakage)
+
+> [!WARNING]
+> **Liczby w tej sekcji są nieaktualne (audyt 2026-12-16).** Dotyczą modelu v4 i starego podziału (4 683 tensory). Obecny model produkcyjny to `smpc_v5_calibrated` (zob. `training_output/LAST_RUN_SUMMARY.md`), wytrenowany na podziale sprzed czyszczenia. `dataset_encoded/` liczy teraz 4 300 tensorów (train 3 908 / validate 167 / test 225) i nie jest niezależną ewaluacją tego modelu.
+> Zbiór `test` oraz holdouty (`4-min study` = 4 dyski z jednej sesji, `PC ambient` = 3 pliki) były używane przy wyborze wariantów. Wyniki raportuj z przedziałami ufności (bootstrap po nagraniach). Bramka „FPR <= 1% na 320 oknach” jest statystycznie nierozstrzygalna.
 - **Zbiór danych i ograniczenie pokrycia domenowego:**
   - Po deduplikacji MD5 PCM oraz cross-formatowej deduplikacji obwiedniowej RMS (`corr >= 0.90`), usunięciu próbek syntetycznych/OE z `validate` i `test` oraz wydzieleniu `tests/recordings_4min_study/` i `data/raw/computer_ambient/` jako niezależnych zbiorów holdout, czysty zbiór `dataset_encoded/` liczy **4 683 tensory**: `train = 4 218`, `validate = 224` (100% real), `test = 241` (100% real, **0 wspólnych MD5** między splitami).
   - Klasy mniejszościowe (`beeping`, `scratching`) nadal mają ograniczoną liczbę unikalnych nagrań źródłowych (fizyczny sufit generalizacji między nagraniami różnych modeli dysków).
@@ -250,8 +254,8 @@ W systemie użytkownika działa lokalna instalacja Ollama (`http://localhost:114
 ### Zasady automatycznego wykorzystania przez każdego agenta:
 - **Uruchomienie usług LLM w razie potrzeby:**
   Przed pracą z modelami lokalnymi agent może upewnić się o działaniu usług za pomocą `./scripts/start_services.sh` (lub zatrzymać je po pracy przez `./scripts/stop_services.sh`).
-- **Automatyczne delegowanie zadań programistycznych:**
-  Gdy użytkownik zleca projektowanie nowych modułów, implementację zaawansowanych algorytmów, agent powinien **automatycznie** wykorzystać tandem modeli za pomocą skryptu:
+- **Opcjonalne delegowanie zadań programistycznych:**
+  Agent może (nie musi) wykorzystać tandem modeli do prostych, weryfikowalnych zadań (zob. §7.1 pkt 1) za pomocą skryptu:
   ```bash
   python scripts/local_llm_bridge.py --task "<opis zadania>" [--context <plik_kontekstu>] [--output <plik_wyjścia>]
   ```
@@ -282,7 +286,7 @@ Skill `local-llm-teamwork` ([.agents/skills/local-llm-teamwork/SKILL.md](file://
    - **Oszczędność ~90% tokenów chmurowych:** Koordynator zarządza jedynie zwięzłą tablicą wiadomości. Nie duplikuje gigantycznego kontekstu repozytorium do chmury, eliminując błędy `429 Resource Exhausted`.
    - **Czysty kod produkcyjny:** Wyspecjalizowany model `qwen2.5-coder:14b` na GPU (`temp=0.1`) generuje kompletne implementacje bez ucięć, skrótów i placeholderów `TODO`.
    - **Architekt 128k VRAM:** Model `Qwen 3.8 27B` (IQ3_S, RCO reasoning) analizuje całą architekturę w 12 GB VRAM z pełnym kanałem myślenia.
-   - **ZAKAZ PISANIA KODU Z GŁOWY PRZEZ CHMURĘ:** Koordynator i chmurowe workery mają zakaz generowania kodu z głowy – kod MUSI pochodzić z lokalnego GPU poprzez `scripts/local_llm_bridge.py`.
+   - **Lokalne modele są opcjonalne (zniesiono zakaz pisania kodu przez chmurę, 2026-12-16):** Agent chmurowy może sam pisać i poprawiać kod produkcyjny. Delegacja do Qwena przez `scripts/local_llm_bridge.py` jest dopuszczalna dla prostych, automatycznie weryfikowalnych zadań (boilerplate, docstringi, szkielety testów, przekład Python→Java sprawdzany testem parytetu, generowanie sygnałów adwersarialnych). Wynik Qwena zawsze traktuj jako szkic do weryfikacji. Code review od Qwena nie może być jedynym ani rozstrzygającym przeglądem zmian w matematyce modelu, funkcjach straty, kalibracji ani DSP.
 
 2. **Role workerów w `swarm` i profile zadań (`--preset`):**
    | Worker / Rola | Narzędzie Swarm | Delegacja na GPU | Flaga / Preset |

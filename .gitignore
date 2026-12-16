@@ -185,3 +185,8 @@ kod_v5_android_dsp.txt
 
 # Logi systemowe
 *.log
+
+# Walidacja krzyżowa (cache tensorów i przebiegi)
+cv_cache/
+cv_runs/
+training_output/smpc_v6/*.pt

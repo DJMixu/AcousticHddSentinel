@@ -19,9 +19,19 @@ Nowy `dataset_encoded/` liczy **4 300 tensorów `.npy`** (`train = 3 908` / 248 
 - [x] **Bramka ciszy przed wzmocnieniem (decyzja 2026-12-16):** `prepare_audio_dataset.py` nie podbija już cichych plików. Wspólna stała `RMS_SILENCE_THRESHOLD = 0.002` (Python) = `DspConstants.RMS_SILENCE_THRESHOLD` (Java, już działała na `rawRms` przed pre-gainem). Skutek: `wd_laptop_clicking` (0/6 okien) i `WD5000AAKS` (1/12) praktycznie wypadają z treningu.
 - [x] **ADR-001:** wykreślono trimming `top_db = 30` (nie wdrażamy).
 - [x] **Skrypty bez asercji** przeniesione z `tests/` do `scripts/` (raporty): `evaluate_app_pipeline_on_dataset`, `full_dataset_fault_detection_rate`, `simulate_full_pipeline_dataset`, `stress_test`, `stress_test_vram`.
-- [ ] **Zatwierdzenie mapy „nagranie → dysk”:** przejrzeć `data/recording_drive_map.draft.csv` (29 wierszy `niepewny`), poprawić `drive_id` i zapisać jako `data/recording_drive_map.csv`. Kod (`split_files`, sampler, `test_project_logic`) użyje jej automatycznie. Szkic wskazuje 5 dysków obecnych dziś w train i test.
-- [ ] Ponowna regeneracja `dataset_categorized/` + `dataset_encoded/` (po zatwierdzeniu mapy). Obecny zbiór (11:56) powstał przed zmianą enkodera (loop-pad z crossfade, 12:11) i generatora syntetyków.
-- [ ] Trening `smpc_v6`, kalibracja, eksport, synchronizacja z Androidem. README i `model_card` aktualizować dopiero po v6.
+- [x] **Zatwierdzenie mapy „nagranie → dysk”:** `data/recording_drive_map.csv` zatwierdzona (wszystkie wiersze `niepewny` mają adnotację „zatwierdzone 2026-12-16”).
+- [x] Ponowna regeneracja `dataset_categorized/` + `dataset_encoded/` po poprawkach M4/M6/H2 (2026-12-16, druga): lista plików kategorii bez zmian (313), nowy split (RNG per klasa): train 3788 / validate 170 / test 290 tensorów, `dataset_encoded/split_manifest.json`. **Liczby v6 poniżej (FPR 25.8%) dotyczą poprzedniego splitu i nie są porównywalne.**
+- [x] Regeneracja zbioru z zatwierdzoną mapą dysków (2026-12-16): train 3938 / validate 133 / test 247 tensorów, 0 przecieków dysków.
+- [x] Trening `smpc_v6` (`training_output/smpc_v6/`, przepis v5, bias 2.30): **nie spełnia kryteriów**. Test (9 zdrowych / 28 uszkodzonych dysków, `scripts/evaluate_acceptance.py`): FPR 25.8% (95% CI 10–45%), czułość 66.7% (51–82%). Validate (133 okna, 3 dyski beeping) jest za mały do wyboru checkpointu i biasu. Nie eksportować.
+- [ ] **W TOKU: walidacja krzyżowa po fizycznych dyskach** (decyzja 2026-12-16; uruchomiona 2026-12-16)
+  - `scripts/cross_validate.py prepare` → 5 foldów (StratifiedGroupKFold po `drive_id`, warstwa = klasa), 179 dysków real, każdy oceniany dokładnie raz, 0 przecieków. `synth_*`, `oe_*`, `github_hdds_*` zawsze w train. Cache `cv_cache/` (tryb train i eval), foldy `cv_runs/folds/fold_k/` (dowiązania + własny `split_manifest.json`).
+  - **Zmiana projektu (H1):** wewnętrzny validate foldu ma tylko ~5 zdrowych i ~3 piszczące dyski, więc służy WYŁĄCZNIE do early stopping. Bias `normal` NIE jest kalibrowany w foldzie (`--target-val-fpr 0`); progi OOD = hiperparametr `--ood-threshold-min 0.30` (w v6 i tak wszystkie leżały na podłodze).
+  - `scripts/cross_validate.py train --variant A|B|C` zapisuje logity BEZ biasu dla okien sesji (9 s / 5 okien, krok 1.5 s) wszystkich nagrań testowych foldu (`session_logits.csv`).
+  - `scripts/cv_analyze.py [--with-dsp]`: bias dobierany **cross-fit** (dla foldu k na logitach pozostałych 4 foldów, ≥15 zdrowych dysków w puli), na poziomie sesji, równa waga dysków, cel FPR ≤ 5%; metryki z bootstrapem po dyskach; ablacja CNN-only vs strażnik DSP (`DSPAdversarialGuard` dla każdego okna, jak `MainViewModel.java`; przybliżenie, zob. H3).
+  - Warianty (limit, żeby nie przeuczyć się do CV): **A** przepis v5 seed 777; **B** komitet 777+42+123 (seed 777 z A); **C** `--normal-composition real=0.80,oe=0.10,synth=0.10`.
+  - **Stan 2026-12-16 ~20:50:** gotowe A foldy 0–2 (powt. 0); przerwane na prośbę użytkownika (GPU/CPU potrzebne do innych zadań). Wznowienie: `scripts/run_cv_overnight.sh` (~9.5 h: A, C → podsumowanie pośrednie `cv_runs/SUMMARY_interim.md` → B → powtórzenia 1 i 2 z innym losem foldów dla A i C → analiza końcowa z DSP: `cv_runs/SUMMARY.md`, `cv_runs/cv_report.json`; log `cv_runs/overnight.log`).
+  - Wynik CV decyduje o wariancie; potem trening produkcyjny na wszystkich danych, eksport, synchronizacja z Androidem. README i `model_card` aktualizować dopiero po tym.
+  - **Do decyzji przed treningiem produkcyjnym:** model na wszystkich danych nie ma zbioru kalibracyjnego. Propozycja: bias = mediana biasów cross-fit wybranego wariantu (albo bias dopasowany na całej puli OOF), zapisany w `model_card`.
 - [ ] **Ablacja na v6:** CNN-only vs pełna fuzja `hybrid_acoustic_sentinel.py`. Fuzję przenosimy do Javy tylko przy realnym zysku FPR/czułości; inaczej Python upraszczamy do progu z aplikacji.
 - [ ] **Niezależny holdout** nagrany docelowym telefonem (liczba dysków: do ustalenia z użytkownikiem). Nieużywany przy żadnej decyzji.
 - [ ] **Kalibracja progu RMS** (`0.0015–0.002`) na nagraniach z telefonu.
@@ -39,22 +49,8 @@ Nowy `dataset_encoded/` liczy **4 300 tensorów `.npy`** (`train = 3 908` / 248 
      .venv_rocm/bin/python tests/test_project_logic.py
      ```
 
-2. **Trening i kalibracja walidacyjna `smpc_v6` (~12–13 min na RX 9060 XT):**
-   - [ ] Uruchomić trening SMPC z wbudowaną walidacyjną kalibracją `normal_logit_bias` (`--target-val-fpr 0.09`, zero podglądu `test`/holdoutów):
-     ```bash
-     .venv_rocm/bin/python ml/train_cnn.py \
-       --use-smpc \
-       --epochs 35 \
-       --batch-size 32 \
-       --normal-target-share 0.56 \
-       --smpc-scale 12.0 \
-       --dropout 0.40 \
-       --weight-decay 1e-3 \
-       --label-smoothing 0.06 \
-       --ood-threshold-min 0.30 \
-       --target-val-fpr 0.09 \
-       --output-dir training_output
-     ```
+2. **Trening produkcyjny (po decyzji z walidacji krzyżowej) — NIGDY do `training_output/` (nadpisałby v5):**
+   - [ ] `train_cnn.py` odmawia nadpisania istniejącego modelu bez `--overwrite`. Przepis jak w `scripts/cross_validate.py` (`RECIPE`) + wybrany wariant, `--output-dir training_output/smpc_v7`, bias z CV (zob. wyżej).
 
 3. **Eksport etapowy i bramka regresji binarnej (przed synchronizacją Androida):**
    - [ ] Wyeksportować ONNX FP32 + QDQ INT8 + TorchScript **bez** `--sync-android`:
@@ -89,6 +85,83 @@ Nowy `dataset_encoded/` liczy **4 300 tensorów `.npy`** (`train = 3 908` / 248 
      cd android && ./gradlew test --rerun-tasks && cd ..
      ```
    - [ ] Zaktualizować [training_output/LAST_RUN_SUMMARY.md](training_output/LAST_RUN_SUMMARY.md) o metryki `smpc_v6`.
+
+---
+
+## [P0] Poprawki z audytu `ml/` (2026-12-16)
+Pełny opis (root cause, scenariusz, diff, testy): [docx/audit-ml-2026-12-16.md](docx/audit-ml-2026-12-16.md). Poprawki DSP zmieniać **jednocześnie w Pythonie i Javie**. Test parytetu sprawdza tylko nominalne f0, więc trzeba dopisać przypadki brzegowe.
+
+### Przed walidacją krzyżową / treningiem (blokery)
+- [x] **H1 – kalibracja na tym samym validate** (2026-12-16):
+  - `val_*_post_ood` → `val_*_insample` (checkpoint i `test_evaluation_summary.json`);
+  - bramka `--min-bias-recordings` (domyślnie 15 nagrań `normal`) w `calibrate_normal_logit_bias`;
+  - `--save-test-logits` zapisuje logity okien bez biasu; w CV bias dobierany cross-fit (`scripts/cv_analyze.py`), raport z bootstrap CI po dyskach;
+  - test: `tests/test_training_provenance.py` (2/2).
+- [x] **H2 – etykiety po podciągu nazwy** (2026-12-16): odsłuch użytkownika — `toshiba_degrading_bearings-1` = scratching, `Head Crash HDD` = clicking (jawnie w `specific_overrides`). `classify_by_filename()`: „ring” tylko jako osobny token (pozostałe słowa jako podciąg, bo nazwy bywają sklejone: `acs_badhead`). Porównanie starej i nowej reguły na 358 plikach `data/raw`: różnice tylko dla plików z jawnym nadpisaniem. Test w `tests/test_sampler_and_drive_split.py`.
+- [x] **M2 – zabezpieczenie v5 i proweniencja** (2026-12-16): odmowa nadpisania bez `--overwrite` (przed epoką 1), zapis `best_hdd_cnn_model.tmp.pt` → `os.replace` po kalibracji, `checkpoint["hparams"] = vars(args)` i `split_manifest_sha256`. Test: `tests/test_training_provenance.py`.
+- [x] **M1 – `calibrate_and_evaluate.py`** (2026-12-16): `--ood-threshold-min` domyślnie z checkpointu; zapis do `<stem>.recalibrated.pt` (nadpisanie tylko z `--in-place`); `test_evaluation_summary.json` scalany (klucz `recalibration`); bramka `--min-bias-recordings 15`. Test: `tests/test_export_and_calibration_safety.py` (12/12).
+- [ ] **M4 – mapa dysków:** kod gotowy (2026-12-16): `load_drive_map` rzuca przy braku pliku/kolumn `plik`, `drive_id`; RNG per klasa (`random.Random(f"{seed}:{cls}")`); testy z `drive_map={}`. **Zostaje: commit `data/recording_drive_map.csv`.**
+- [x] **M5 – manifest splitu** (2026-12-16): enkoder zapisuje `split_manifest.json` (plik, klasa, split, group_key, n_tensors, sha256 mapy, seed), `train_cnn` i `model_card.json` zapisują jego hash. `evaluate_acceptance`, `full_dataset_*`, `evaluate_app_pipeline_*`, `simulate_*` czytają manifest i odmawiają przy niezgodnym/brakującym hashu (v5/v6 nie mają hasha → tylko z `--allow-legacy-split` i ostrzeżeniem).
+- [x] **M6 – ukryty duplikat** (2026-12-16): `max_shifted_correlation()` (przebieg 8 kHz, pasmo 150–3500 Hz, krótszy plik przesuwany wzdłuż dłuższego, bez bramki długości) + `scripts/check_near_duplicates.py` (dataset + OE + holdouty ambient/4-min study; ~1 min). Wynik: 2 pary > 0.5 (99.9 percentyl par: 0.25): `wd_loud_clicking` ↔ `WD_bad_heads_click_of_death` (0.94) i `acs_seagate_seized_spindle_motor_m4a` ↔ `seagate_barracuda_seized_stiction` (0.67, okna z tonem 0.80–0.89 przy stałym przesunięciu) — obie pary mają teraz wspólny `drive_id`; 0 błędów. Test w `tests/test_sampler_and_drive_split.py`.
+- [x] **M3 – `rmtree` przed walidacją** (2026-12-16): `assert_safe_output_dir()` (/, $HOME, korzeń projektu, `data/`, `data/raw`, wyjście = wejście lub zagnieżdżone, puste wejście) w enkoderze i `prepare_audio_dataset.py`; enkoder liczy split przed kasowaniem. Testy w `tests/test_sampler_and_drive_split.py`.
+
+### Przed eksportem / synchronizacją z Androidem
+- [x] **M9 / L19 / L20 – `export_model.py`** (2026-12-16): eksport do katalogu staging, weryfikacja, potem `os.replace`; pusty/brakujący `eval_dir` → wyjątek; parytet PyTorch/FP32/TorchScript < 1e-4 na 32 próbkach validate; zgodność argmax INT8 ≥ 95% (było 90%), maks./P99 różnicy prawdopodobieństw INT8 raportowane; `--sync-android` przerywa przy brakującym pliku; klasy z `checkpoint["classes"]` porównywane z `classes.json`; IR ≤ 9 i czyszczenie opsetów dla FP32 i INT8. Próbny eksport v5 na CPU: FP32 diff 4.8e-7, INT8 98.24%. Test: `tests/test_export_and_calibration_safety.py`.
+
+### DSP / fałszywe alarmy (Python + Java razem)
+- [ ] **M7 – stall beep:** łapie ton −27 dB względem szumu (39/40 prób), a wykryty ton wyłącza weta beeping dla wentylatora i ruchu miejskiego (`DspPhysicalGuard.java:401-405`). Dodać bezwzględny wymóg mocy tonu lub SNR ≥ 6 dB.
+- [ ] **M8 – crest factor:** progi 4.2/4.5 leżą w rozkładzie szumu Gaussa (mediana 4.42 dla 66 150 próbek). Przejść na crest względem √(2 ln N) albo na kurtozę z transjentami. Test: szum Gaussa przy p_click = 0.8 ma być wetowany.
+- [ ] **M10 – enterprise windage:** w Javie (`DspPhysicalGuard.java:732-808`) brak sprawdzenia stacjonarności f0, które Python ma (`dsp_adversarial_guard.py:417`).
+- [ ] **L1–L3 – granice binów:**
+  - okna f0 (`RpmHarmonicsAnalyzer.java:253-254`: ±1 bin względem Pythona);
+  - tło lokalne (`:381-385`);
+  - pasma w `_compute_spectral_bands` (Java `Math.round`);
+  - `bin_min = ceil(1050/bw)` dla stall beep.
+
+  Testy brzegowe: f0 = 85.6 i 94.4 Hz; ton 1049 i 1051 Hz.
+
+### Python ≠ aplikacja
+- [ ] **H3 – testy fuzji:** `HybridAcousticSentinel` jest używany tylko w testach, a jego logika (gałęzie A–D, strażnik tylko bez rotacji) różni się od `MainViewModel.java` (strażnik zawsze, P(fault) ≥ 0.70).
+  - Dodać `diagnose_chunk_app_parity()` jako lustro aplikacji i przepiąć na nią asercje `test_computer_sound_rejection.py`.
+  - Poprawić AGENTS.md, który cytuje 8/8 jako dowód odporności produktu.
+  - Wiąże się z ablacją „CNN-only vs fuzja” wyżej.
+
+### Niski priorytet (ścieżki latentne)
+- [ ] **`model_cnn.py`:**
+  - `_load_from_state_dict` obchodzi `strict=True` i tworzy `zeros_like` na urządzeniu checkpointu (L5);
+  - walidacja H/W = (128, 259) (L10);
+  - ostrzeżenie, gdy `normal_logit_bias` jest kalibrowany przy wyłączonym `use_open_set` (L6).
+- [ ] **`train_cnn` / `dataset_pytorch`:**
+  - `drop_last`, gdy `len % batch_size == 1` (L11);
+  - `try/finally` od `train_ds.augment = False` (L13);
+  - `worker_init_fn` oparty na `torch.initial_seed()`;
+  - `normal_weight_cap` tylko dla klasy normal;
+  - walidacja kształtu i NaN w `HddNpyDataset`;
+  - błąd, gdy val/test ma klasę spoza train (L15).
+- [ ] **`hdd_audio_encoder.py`:**
+  - kwoty grup przez `round` lub największą resztę; klasa z mniej niż 3 grupami → train z ostrzeżeniem (L14);
+  - `sr != TARGET_SR` → `ValueError`;
+  - `normalize_tensor_zscore`: `moveaxis` i `nan_to_num` jak w Javie;
+  - wykrywanie kolizji nazw `{stem}_chunkNNN`;
+  - regexy kluczy grup (L16).
+- [ ] **`prepare_audio_dataset.py`:**
+  - licznik błędów i `sys.exit(1)` zamiast cichych `except` (L17); błąd parsowania `speech_vad_results.json` ma być fatalny;
+  - walidacja `category_hint`;
+  - blokada odrzuconych ID Freesound we wszystkich katalogach;
+  - usunąć `check_and_boost_audio` (martwy kod, łamie zasadę „gate before gain”).
+- [ ] **Ensemble:**
+  - `train_ensemble` i `compare_ensembles` ujednolicić z `train_cnn`;
+  - ranking na validate, nie na test;
+  - sprawdzanie, czy `fused_ensemble_model.pt` pasuje do członków;
+  - `seeds=[]` → `ValueError`;
+  - przekazywać `use_smpc`.
+- [ ] **`dsp_adversarial_guard.py`:**
+  - `np.asarray` zamiast `np.array(copy=False)`;
+  - opcjonalny parametr `classes=`;
+  - `nan_to_num` na wejściu `probs`.
+- [ ] **Dokumentacja:**
+  - liczby tensorów w AGENTS.md/TODO (faktycznie 4 318: 3 938 / 133 / 247);
+  - `github_hdds_*` to oryginalne nagrania HDDSynth, nie syntetyki. Poprawić opis w enkoderze i w kontekście wyżej; sampler i test liczą je poprawnie jako `real`.
 
 ---
 

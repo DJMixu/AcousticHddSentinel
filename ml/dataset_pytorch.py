@@ -27,8 +27,8 @@ def extract_recording_key_from_npy(path: Path) -> str:
     usuwając sufiksy segmentacji (_chunk\\d+) oraz augmentacji (_v\\d+, _aug\\d+, _pitch\\d+).
     """
     stem = Path(path).stem
-    stem = re.sub(r"_chunk\d+$", "", stem)
-    stem = re.sub(r"_(?:v|aug|pitch)\d+$", "", stem)
+    while re.search(r"_chunk\d+$|_(?:v|aug|pitch)\d+$", stem, re.IGNORECASE):
+        stem = re.sub(r"_chunk\d+$|_(?:v|aug|pitch)\d+$", "", stem, flags=re.IGNORECASE)
     return stem
 
 
@@ -55,23 +55,25 @@ class SpecAugmentPyTorch:
 
     def __call__(self, tensor: torch.Tensor) -> torch.Tensor:
         # Oczekuje tensora (C, H, W) = (3, 128, 259)
+        if tensor.ndim != 3 or tensor.shape[0] != 3:
+            raise ValueError(f"SpecAugmentPyTorch oczekuje tensora (3, H, W), otrzymano {tuple(tensor.shape)}")
         c, h, w = tensor.shape
         augmented = tensor.clone()
 
-        # Frequency Masking (wielokrotne pasma)
+        # Frequency Masking (wielokrotne pasma, włącznie z ostatnim pasmem)
         if self.max_freq_mask > 0 and self.num_freq_masks > 0:
             for _ in range(self.num_freq_masks):
                 f_len = int(torch.randint(0, self.max_freq_mask + 1, (1,)).item())
                 if 0 < f_len < h:
-                    f0 = int(torch.randint(0, h - f_len, (1,)).item())
+                    f0 = int(torch.randint(0, h - f_len + 1, (1,)).item())
                     augmented[:, f0:f0 + f_len, :] = 0.0
 
-        # Time Masking (wielokrotne okna)
+        # Time Masking (wielokrotne okna, włącznie z ostatnią ramką)
         if self.max_time_mask > 0 and self.num_time_masks > 0:
             for _ in range(self.num_time_masks):
                 t_len = int(torch.randint(0, self.max_time_mask + 1, (1,)).item())
                 if 0 < t_len < w:
-                    t0 = int(torch.randint(0, w - t_len, (1,)).item())
+                    t0 = int(torch.randint(0, w - t_len + 1, (1,)).item())
                     augmented[:, :, t0:t0 + t_len] = 0.0
 
         # Lekki szum Gaussa + losowe skalowanie wzmocnienia (gain)
@@ -145,7 +147,7 @@ class HddNpyDataset(Dataset):
             tensor = torch.from_numpy(data)
 
         if self.augment and self.spec_augment is not None:
-            tensor = self.spec_augment(tensor.clone())
+            tensor = self.spec_augment(tensor)
 
         label = int(self.labels[idx])
         return tensor, label
@@ -153,23 +155,28 @@ class HddNpyDataset(Dataset):
 
 def resolve_dataset_dir(custom_path: Optional[str] = None) -> Path:
     """Lokalizuje katalog z danymi dataset_encoded."""
+    project_root = Path(__file__).resolve().parent.parent
     if custom_path:
         p = Path(custom_path)
         if p.exists():
             return p.resolve()
+        p_root = project_root / custom_path
+        if p_root.exists():
+            return p_root.resolve()
         raise FileNotFoundError(f"Nie znaleziono katalogu danych: {custom_path}")
 
     current_dir = Path(__file__).resolve().parent
     candidates = [
         Path("dataset_encoded"),
+        project_root / "dataset_encoded",
         current_dir / "dataset_encoded",
-        Path("data/dataset_encoded"),
+        project_root / "data" / "dataset_encoded",
     ]
     for c in candidates:
         if c.exists() and (c / "train").exists():
             return c.resolve()
 
-    return (current_dir / "dataset_encoded").resolve()
+    return (project_root / "dataset_encoded").resolve()
 
 
 def discover_classes_and_files(
@@ -210,10 +217,8 @@ def compute_balanced_class_weights(
     normal_weight_cap: Optional[float] = None
 ) -> torch.Tensor:
     """
-    Oblicza zrównoważone wagi klas:
-    - Domyślnie (normal_weight_cap=None): zachowuje wagę 1.5 dla 'normal' (kompatybilność wsteczna).
-    - Przy równoważeniu nagrań (np. normal_weight_cap=1.05): ogranicza wagi do łagodnego zakresu [0.85, normal_weight_cap],
-      unikając podwójnego przeważenia klasy 'normal'.
+    Oblicza zrównoważone wagi klas na podstawie compute_class_weight('balanced')
+    bez sztucznego faworyzowania klasy większościowej 'normal'.
     """
     if not labels:
         return torch.ones(num_classes, dtype=torch.float32)
@@ -227,40 +232,52 @@ def compute_balanced_class_weights(
 
     weights = []
     for i in range(num_classes):
-        w = weight_dict.get(i, 1.0)
+        w = float(weight_dict.get(i, 1.0))
         if use_sqrt_smoothing:
             w = float(np.clip(np.sqrt(w), low_clip, high_clip))
         else:
             w = float(np.clip(w, low_clip, high_clip))
 
         c_name = classes[i] if (classes and i < len(classes)) else None
-        if c_name == "normal" or (classes is None and i == 2):
-            if normal_weight_cap is not None:
-                w = min(w, float(normal_weight_cap))
-            else:
-                w = 1.5
+        if c_name == "normal" and normal_weight_cap is not None:
+            w = min(w, float(normal_weight_cap))
         weights.append(w)
 
     return torch.tensor(weights, dtype=torch.float32)
 
 
+def _make_worker_init_fn(seed: Optional[int]):
+    if seed is None:
+        return None
+
+    def _init_fn(worker_id: int) -> None:
+        s = int(seed) + worker_id
+        np.random.seed(s)
+        torch.manual_seed(s)
+
+    return _init_fn
+
+
 def create_pytorch_dataloaders(
     dataset_dir: Union[str, Path],
     batch_size: int = 32,
-    num_workers: int = 0,
+    num_workers: Optional[int] = None,
     augment_train: bool = True,
     preload: bool = True,
     balance_by_recording: bool = True,
     recording_power: float = 0.85,
-    normal_target_share: float = 0.52
+    normal_target_share: float = 0.52,
+    seed: Optional[int] = None,
 ) -> Tuple[DataLoader, DataLoader, DataLoader, List[str], torch.Tensor]:
     """
     Tworzy kompletne DataLoader'y dla train, validate i test.
-    Gdy balance_by_recording=True, stosuje WeightedRandomSampler równoważący wpływ nagrań
-    niezależnie od długości pliku (n_win_r ** (-recording_power)), normalizując łączną masę
-    prawdopodobieństwa tak, aby klasa 'normal' otrzymała normal_target_share (0.52), a pozostałe
-    (1 - normal_target_share) zostało rozdzielone równo między klasy awarii; loss dostaje wagi 1.0.
+    Gdy preload=True i num_workers=None, automatycznie ustawia num_workers=0, unikając kopiowania RAM.
     """
+    if num_workers is None:
+        eff_workers = 0 if preload else 2
+    else:
+        eff_workers = int(num_workers)
+
     dataset_path = Path(dataset_dir)
     train_dir = dataset_path / "train"
     val_dir = dataset_path / "validate"
@@ -269,6 +286,8 @@ def create_pytorch_dataloaders(
     classes, train_files, train_labels = discover_classes_and_files(train_dir)
     _, val_files, val_labels = discover_classes_and_files(val_dir, expected_classes=classes)
     _, test_files, test_labels = discover_classes_and_files(test_dir, expected_classes=classes)
+
+    loader_gen = torch.Generator().manual_seed(int(seed)) if seed is not None else None
 
     train_sampler: Optional[WeightedRandomSampler] = None
     if balance_by_recording and train_files:
@@ -288,7 +307,6 @@ def create_pytorch_dataloaders(
         else:
             target_share = [1.0 / max(1, num_classes)] * num_classes
 
-        # raw_mass[c] = suma po unikalnych nagraniach r w klasie c: n_win_r ** (1 - recording_power)
         raw_mass = [0.0] * num_classes
         for (lbl, _), n_win_r in recording_window_count.items():
             raw_mass[lbl] += float(n_win_r) ** (1.0 - recording_power)
@@ -303,6 +321,7 @@ def create_pytorch_dataloaders(
             weights=torch.DoubleTensor(sample_weights),
             num_samples=len(train_labels),
             replacement=True,
+            generator=loader_gen,
         )
         class_weights = torch.ones(num_classes, dtype=torch.float32)
     else:
@@ -315,19 +334,22 @@ def create_pytorch_dataloaders(
     test_ds = HddNpyDataset(test_files, test_labels, is_training=False, augment=False, preload=preload)
 
     pin_mem = torch.cuda.is_available()
+    worker_init = _make_worker_init_fn(seed)
     train_loader = DataLoader(
         train_ds,
         batch_size=batch_size,
         sampler=train_sampler,
         shuffle=(train_sampler is None),
-        num_workers=num_workers,
+        num_workers=eff_workers,
         pin_memory=pin_mem,
+        worker_init_fn=worker_init,
+        generator=loader_gen if train_sampler is None else None,
     )
     val_loader = DataLoader(
-        val_ds, batch_size=batch_size, shuffle=False, num_workers=num_workers, pin_memory=pin_mem
+        val_ds, batch_size=batch_size, shuffle=False, num_workers=eff_workers, pin_memory=pin_mem
     )
     test_loader = DataLoader(
-        test_ds, batch_size=batch_size, shuffle=False, num_workers=num_workers, pin_memory=pin_mem
+        test_ds, batch_size=batch_size, shuffle=False, num_workers=eff_workers, pin_memory=pin_mem
     )
 
     return train_loader, val_loader, test_loader, classes, class_weights
@@ -369,62 +391,77 @@ def calibrate_open_set_prototypes(
     percentile: float = 5.0,
     threshold_min: float = 0.35,
     threshold_max: float = 0.65,
+    margin_offset: float = 0.05,
     gamma: float = 12.0,
     use_smpc: Optional[bool] = None,
     smpc_subcenters: Optional[int] = None,
     spherical_kmeans_fn: Optional[Callable[[torch.Tensor, int], torch.Tensor]] = None,
+    train_ds: Optional[HddNpyDataset] = None,
+    val_ds: Optional[HddNpyDataset] = None,
+    target_val_fpr: Optional[float] = None,
 ) -> Dict[str, object]:
     """
     Wspólna funkcja kalibracji OOD (Open-Set Prototype Rejection) dla modelu klasycznego i SMPC:
-    - Używa osobnego loadera train BEZ SpecAugment (is_training=False, augment=False) do centroidów.
-    - Używa czystego loadera validate (is_training=False, augment=False) do wyznaczenia progów OOD.
-    - Stosuje jedną spójną formułę clampowania progów [0.35, 0.65] oraz gamma=12.0.
+    - Używa train BEZ SpecAugment do centroidów (lub przekazanego train_ds z tymczasowo wyłączonym augment).
+    - Używa czystego validate do wyznaczenia progów OOD.
     """
     if device is None:
         resolved_device = next(model.parameters()).device if any(True for _ in model.parameters()) else torch.device("cpu")
     else:
         resolved_device = torch.device(device)
 
-    if train_files is None or train_labels is None or val_files is None or val_labels is None:
-        if dataset_dir is None:
-            raise ValueError("Wymagane dataset_dir lub jawne listy train_files/val_files do kalibracji OOD.")
-        ds_path = Path(dataset_dir)
-        discovered_classes, t_files, t_labels = discover_classes_and_files(ds_path / "train", expected_classes=classes)
-        if classes is None:
-            classes = discovered_classes
-        _, v_files, v_labels = discover_classes_and_files(ds_path / "validate", expected_classes=classes)
-        train_files = t_files if train_files is None else train_files
-        train_labels = t_labels if train_labels is None else train_labels
-        val_files = v_files if val_files is None else val_files
-        val_labels = v_labels if val_labels is None else val_labels
+    prev_train_aug = None
+    if train_ds is not None and val_ds is not None:
+        prev_train_aug = train_ds.augment
+        train_ds.augment = False
+        train_clean_ds = train_ds
+        val_clean_ds = val_ds
+    else:
+        if train_files is None or train_labels is None or val_files is None or val_labels is None:
+            if dataset_dir is None:
+                raise ValueError("Wymagane dataset_dir lub jawne listy train_files/val_files do kalibracji OOD.")
+            ds_path = Path(dataset_dir)
+            discovered_classes, t_files, t_labels = discover_classes_and_files(ds_path / "train", expected_classes=classes)
+            if classes is None:
+                classes = discovered_classes
+            _, v_files, v_labels = discover_classes_and_files(ds_path / "validate", expected_classes=classes)
+            train_files = t_files if train_files is None else train_files
+            train_labels = t_labels if train_labels is None else train_labels
+            val_files = v_files if val_files is None else val_files
+            val_labels = v_labels if val_labels is None else val_labels
+        # Jednorazowy przebieg z preload=False i num_workers=0 oszczędza ~2.2 GB RAM
+        train_clean_ds = HddNpyDataset(train_files, train_labels, is_training=False, augment=False, preload=False)
+        val_clean_ds = HddNpyDataset(val_files, val_labels, is_training=False, augment=False, preload=False)
 
     if classes is None:
         classes = ["beeping", "clicking", "normal", "scratching"]
 
-    # Osobne loadery kalibracyjne BEZ SpecAugment
-    train_clean_ds = HddNpyDataset(train_files, train_labels, is_training=False, augment=False, preload=True)
-    val_clean_ds = HddNpyDataset(val_files, val_labels, is_training=False, augment=False, preload=True)
     assert not train_clean_ds.augment and not val_clean_ds.augment
 
     pin_mem = torch.cuda.is_available() and resolved_device.type == "cuda"
     train_clean_loader = DataLoader(
-        train_clean_ds, batch_size=batch_size, shuffle=False, num_workers=num_workers, pin_memory=pin_mem
+        train_clean_ds, batch_size=batch_size, shuffle=False, num_workers=0, pin_memory=pin_mem
     )
     val_clean_loader = DataLoader(
-        val_clean_ds, batch_size=batch_size, shuffle=False, num_workers=num_workers, pin_memory=pin_mem
+        val_clean_ds, batch_size=batch_size, shuffle=False, num_workers=0, pin_memory=pin_mem
     )
 
     was_training = model.training
     model.eval()
     model.to(resolved_device)
 
-    fault_names = ("beeping", "clicking", "scratching")
-    fault_indices = [classes.index(c) for c in fault_names if c in classes]
-    if len(fault_indices) != 3:
+    fault_names = tuple(c for c in classes if c != "normal")
+    fault_indices = [classes.index(c) for c in fault_names]
+    normal_idx = classes.index("normal") if "normal" in classes else -1
+    if not fault_indices:
         fault_indices = [0, 1, 3]
 
-    train_feats = _extract_features_by_class(model, train_clean_loader, resolved_device, fault_indices)
-    val_feats = _extract_features_by_class(model, val_clean_loader, resolved_device, fault_indices)
+    try:
+        train_feats = _extract_features_by_class(model, train_clean_loader, resolved_device, fault_indices)
+        val_feats = _extract_features_by_class(model, val_clean_loader, resolved_device, fault_indices)
+    finally:
+        if train_ds is not None and prev_train_aug is not None:
+            train_ds.augment = prev_train_aug
 
     if use_smpc is None:
         is_smpc = bool(hasattr(model, "use_smpc_head") and bool(model.use_smpc_head.item()))
@@ -435,6 +472,7 @@ def calibrate_open_set_prototypes(
         smpc_subcenters = int(getattr(model, "smpc_subcenters", 3))
 
     q = max(0.0, min(1.0, float(percentile) / 100.0))
+    val_sim_stats: Dict[str, Dict[str, float]] = {}
 
     if is_smpc:
         prototypes = torch.zeros((len(fault_indices), smpc_subcenters, 128), dtype=torch.float32)
@@ -442,6 +480,9 @@ def calibrate_open_set_prototypes(
         for i, f_idx in enumerate(fault_indices):
             t_f = train_feats[f_idx]
             v_f = val_feats[f_idx]
+            cls_name = classes[f_idx] if f_idx < len(classes) else f"class_{f_idx}"
+            if v_f.shape[0] == 0:
+                print(f"  [WARNING] Brak próbek walidacyjnych dla klasy '{cls_name}' w kalibracji OOD — fallback na zbiór train!")
             has_trained_smpc = (
                 hasattr(model, "smpc_prototypes")
                 and model.smpc_prototypes.ndim == 3
@@ -466,15 +507,29 @@ def calibrate_open_set_prototypes(
                 eval_norm = F.normalize(eval_f, p=2, dim=1)
                 sims_m = torch.matmul(eval_norm, sub_centers.t())
                 sims, _ = torch.max(sims_m, dim=-1)
-                raw_thresh = float(torch.quantile(sims, q).item()) - 0.05
+                sim_min = float(sims.min().item())
+                sim_p05 = float(torch.quantile(sims, q).item())
+                sim_med = float(sims.median().item())
+                sim_max = float(sims.max().item())
+                raw_thresh = sim_p05 - float(margin_offset)
                 thresh = max(threshold_min, min(threshold_max, raw_thresh))
             else:
+                sim_min = sim_p05 = sim_med = sim_max = raw_thresh = float(threshold_min)
                 thresh = threshold_min
             thresholds[i] = thresh
-            cls_name = classes[f_idx] if f_idx < len(classes) else f"class_{f_idx}"
+            val_sim_stats[cls_name] = {
+                "min": sim_min,
+                "p05": sim_p05,
+                "median": sim_med,
+                "max": sim_max,
+                "raw_threshold": raw_thresh,
+                "threshold": thresh,
+            }
             print(
                 f"  - Prototyp SMPC (M={smpc_subcenters}) {cls_name:12s}: "
-                f"train={t_f.shape[0]}, val={v_f.shape[0]}, próg: {thresh:.3f}"
+                f"train={t_f.shape[0]}, val={v_f.shape[0]}, "
+                f"cos[min={sim_min:.3f}, p05={sim_p05:.3f}, med={sim_med:.3f}, max={sim_max:.3f}], "
+                f"raw_próg={raw_thresh:.3f} -> próg={thresh:.3f}"
             )
     else:
         prototypes = torch.zeros((len(fault_indices), 128), dtype=torch.float32)
@@ -482,6 +537,9 @@ def calibrate_open_set_prototypes(
         for i, f_idx in enumerate(fault_indices):
             t_f = train_feats[f_idx]
             v_f = val_feats[f_idx]
+            cls_name = classes[f_idx] if f_idx < len(classes) else f"class_{f_idx}"
+            if v_f.shape[0] == 0:
+                print(f"  [WARNING] Brak próbek walidacyjnych dla klasy '{cls_name}' w kalibracji OOD — fallback na zbiór train!")
             if t_f.shape[0] > 0:
                 t_norm = F.normalize(t_f, p=2, dim=1)
                 centroid = F.normalize(t_norm.mean(dim=0, keepdim=True), p=2, dim=1).squeeze(0)
@@ -493,30 +551,174 @@ def calibrate_open_set_prototypes(
             if eval_f.shape[0] > 0 and centroid.abs().sum().item() > 0:
                 eval_norm = F.normalize(eval_f, p=2, dim=1)
                 sims = torch.matmul(eval_norm, centroid)
-                raw_thresh = float(torch.quantile(sims, q).item()) - 0.05
+                sim_min = float(sims.min().item())
+                sim_p05 = float(torch.quantile(sims, q).item())
+                sim_med = float(sims.median().item())
+                sim_max = float(sims.max().item())
+                raw_thresh = sim_p05 - float(margin_offset)
                 thresh = max(threshold_min, min(threshold_max, raw_thresh))
             else:
+                sim_min = sim_p05 = sim_med = sim_max = raw_thresh = float(threshold_min)
                 thresh = threshold_min
             thresholds[i] = thresh
-            cls_name = classes[f_idx] if f_idx < len(classes) else f"class_{f_idx}"
+            val_sim_stats[cls_name] = {
+                "min": sim_min,
+                "p05": sim_p05,
+                "median": sim_med,
+                "max": sim_max,
+                "raw_threshold": raw_thresh,
+                "threshold": thresh,
+            }
             print(
                 f"  - Prototyp {cls_name:12s}: "
-                f"train={t_f.shape[0]}, val={v_f.shape[0]}, próg cosinusowy: {thresh:.3f}"
+                f"train={t_f.shape[0]}, val={v_f.shape[0]}, "
+                f"cos[min={sim_min:.3f}, p05={sim_p05:.3f}, med={sim_med:.3f}, max={sim_max:.3f}], "
+                f"raw_próg={raw_thresh:.3f} -> próg={thresh:.3f}"
             )
 
     if prototypes.abs().sum().item() > 0:
-        model.set_fault_prototypes(prototypes.to(resolved_device), thresholds.to(resolved_device), gamma=gamma)
+        model.set_fault_prototypes(
+            prototypes.to(resolved_device),
+            thresholds.to(resolved_device),
+            gamma=gamma,
+            fault_class_indices=fault_indices,
+            normal_class_index=normal_idx,
+        )
+
+    bias_stats: Optional[Dict[str, float]] = None
+    if target_val_fpr is not None and 0 <= normal_idx < len(classes):
+        bias_stats = calibrate_normal_logit_bias(
+            model=model,
+            val_loader=val_clean_loader,
+            normal_idx=normal_idx,
+            fault_prob_threshold=0.70,
+            target_val_fpr=float(target_val_fpr),
+            device=resolved_device,
+        )
 
     if was_training:
         model.train()
 
-    return {
+    result: Dict[str, object] = {
         "prototypes": prototypes,
         "thresholds": thresholds,
         "gamma": float(gamma),
-        "train_augment": train_clean_ds.augment,
+        "train_augment": False,
         "val_augment": val_clean_ds.augment,
+        "val_sim_stats": val_sim_stats,
     }
+    if bias_stats is not None:
+        result["normal_logit_bias"] = float(bias_stats["normal_logit_bias"])
+        result["val_bias_stats"] = bias_stats
+    return result
+
+
+def calibrate_normal_logit_bias(
+    model: torch.nn.Module,
+    val_loader: DataLoader,
+    normal_idx: int = 2,
+    fault_prob_threshold: float = 0.70,
+    target_val_fpr: float = 0.09,
+    max_bias: float = 3.0,
+    step: float = 0.1,
+    device: Optional[Union[str, torch.device]] = None,
+) -> Dict[str, float]:
+    """
+    Kalibruje skalarny priorytet logitów klasy 'normal' (normal_logit_bias)
+    wyłącznie na czystym zbiorze walidacyjnym (zero dostępu do test/holdout).
+    Wybiera najmniejszy bias >= 0 spełniający val_fpr(P(fault) >= threshold) <= target_val_fpr.
+    """
+    from sklearn.metrics import f1_score
+
+    if device is None:
+        resolved_device = next(model.parameters()).device if any(True for _ in model.parameters()) else torch.device("cpu")
+    else:
+        resolved_device = torch.device(device)
+
+    was_training = model.training
+    model.eval()
+    model.to(resolved_device)
+    if hasattr(model, "normal_logit_bias"):
+        model.normal_logit_bias.fill_(0.0)
+
+    all_logits: List[torch.Tensor] = []
+    all_targets: List[torch.Tensor] = []
+    with torch.no_grad():
+        for x_b, y_b in val_loader:
+            x_b = x_b.to(resolved_device, non_blocking=True)
+            logits_b = model(x_b, return_logits=True).detach().cpu()
+            all_logits.append(logits_b)
+            all_targets.append(y_b.detach().cpu())
+
+    if not all_logits:
+        if was_training:
+            model.train()
+        return {
+            "normal_logit_bias": 0.0,
+            "val_fpr": 0.0,
+            "val_recall": 0.0,
+            "val_acc": 0.0,
+            "val_macro_f1": 0.0,
+        }
+
+    logits_np = torch.cat(all_logits, dim=0).numpy().astype(np.float64)
+    targets_np = torch.cat(all_targets, dim=0).numpy().astype(np.int64)
+    num_classes = int(logits_np.shape[1])
+    label_ids = list(range(num_classes))
+
+    normal_mask = targets_np == int(normal_idx)
+    fault_mask = ~normal_mask
+
+    best_satisfying: Optional[Dict[str, float]] = None
+    best_fallback: Optional[Dict[str, float]] = None
+
+    grid = np.round(np.arange(0.0, float(max_bias) + 1e-9, float(step)), 4)
+    for b_val in grid:
+        b = float(b_val)
+        adj = logits_np.copy()
+        if 0 <= int(normal_idx) < num_classes:
+            adj[:, int(normal_idx)] += b
+        adj_shift = adj - np.max(adj, axis=1, keepdims=True)
+        exp_adj = np.exp(adj_shift)
+        probs = exp_adj / np.sum(exp_adj, axis=1, keepdims=True)
+
+        fault_p = 1.0 - probs[:, int(normal_idx)] if 0 <= int(normal_idx) < num_classes else np.zeros(len(targets_np))
+        pred_fault = fault_p >= float(fault_prob_threshold)
+        val_fpr = float(np.mean(pred_fault[normal_mask])) if np.any(normal_mask) else 0.0
+        val_rec = float(np.mean(pred_fault[fault_mask])) if np.any(fault_mask) else 0.0
+
+        preds_cls = np.argmax(probs, axis=1)
+        val_acc = float(np.mean(preds_cls == targets_np))
+        val_macro_f1 = float(f1_score(targets_np, preds_cls, labels=label_ids, average="macro", zero_division=0))
+
+        metrics = {
+            "normal_logit_bias": b,
+            "val_fpr": val_fpr,
+            "val_recall": val_rec,
+            "val_acc": val_acc,
+            "val_macro_f1": val_macro_f1,
+        }
+        if best_fallback is None or val_fpr < best_fallback["val_fpr"] - 1e-9:
+            best_fallback = metrics
+        if val_fpr <= float(target_val_fpr) + 1e-9:
+            best_satisfying = metrics
+            break
+
+    chosen = best_satisfying if best_satisfying is not None else best_fallback
+    assert chosen is not None
+
+    if hasattr(model, "normal_logit_bias"):
+        model.normal_logit_bias.fill_(float(chosen["normal_logit_bias"]))
+
+    if was_training:
+        model.train()
+
+    print(
+        f"  - Kalibracja normal_logit_bias={chosen['normal_logit_bias']:.2f} (cel val_fpr<={target_val_fpr:.2%}): "
+        f"val_fpr={chosen['val_fpr']:.2%}, val_rec={chosen['val_recall']:.2%}, "
+        f"val_acc={chosen['val_acc']:.4f}, val_macro_f1={chosen['val_macro_f1']:.4f}"
+    )
+    return chosen
 
 
 if __name__ == "__main__":

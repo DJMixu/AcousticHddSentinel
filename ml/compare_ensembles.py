@@ -30,13 +30,32 @@ current_dir = Path(__file__).resolve().parent
 if str(current_dir) not in sys.path:
     sys.path.insert(0, str(current_dir))
 
+from torch.utils.data import DataLoader
+
 from model_cnn import build_hdd_cnn_model, FusedEnsemblePyTorch
 from dataset_pytorch import (
     resolve_dataset_dir,
     discover_classes_and_files,
-    create_pytorch_dataloaders,
+    HddNpyDataset,
 )
 from train_ensemble import run_ensemble_pipeline, evaluate_predictions
+
+
+def _extract_state_dict_and_smpc(checkpoint: object) -> Tuple[Dict[str, torch.Tensor], bool, int]:
+    if isinstance(checkpoint, dict):
+        state_dict = checkpoint.get("state_dict") or checkpoint.get("model_state_dict") or checkpoint
+        use_smpc = bool(checkpoint.get("use_smpc", False))
+    else:
+        state_dict = checkpoint
+        use_smpc = False
+    if isinstance(state_dict, dict):
+        if "use_smpc_head" in state_dict:
+            use_smpc = bool(state_dict["use_smpc_head"].item())
+        sub_t = state_dict.get("smpc_prototypes")
+        smpc_subcenters = int(sub_t.shape[1]) if sub_t is not None and sub_t.ndim == 3 else 3
+    else:
+        smpc_subcenters = 3
+    return state_dict, use_smpc, smpc_subcenters
 
 
 def evaluate_single_pytorch_model(
@@ -52,8 +71,12 @@ def evaluate_single_pytorch_model(
 
     print(f"Wczytywanie modelu: {model_path}")
     checkpoint = torch.load(model_path, map_location=device, weights_only=True)
-    model = build_hdd_cnn_model(num_classes=len(class_names))
-    state_dict = checkpoint["state_dict"] if isinstance(checkpoint, dict) and "state_dict" in checkpoint else checkpoint
+    state_dict, use_smpc, smpc_subcenters = _extract_state_dict_and_smpc(checkpoint)
+    model = build_hdd_cnn_model(
+        num_classes=len(class_names),
+        use_smpc_head=use_smpc,
+        smpc_subcenters=smpc_subcenters,
+    )
     model.load_state_dict(state_dict)
     model.to(device)
     model.eval()
@@ -78,42 +101,66 @@ def evaluate_ensemble_models(
     fused_path: Path = None
 ) -> Tuple[Dict[str, Dict], Dict]:
     """Ewaluuje członków komitetu oraz zagregowany komitet Soft Voting (FusedEnsemblePyTorch)."""
-    members = []
     member_metrics: Dict[str, Dict] = {}
+    member_probs_list: List[np.ndarray] = []
+    has_fused_file = fused_path is not None and fused_path.exists()
+
+    members = []
     for p in member_paths:
         ckpt = torch.load(p, map_location=device, weights_only=True)
-        m = build_hdd_cnn_model(num_classes=len(class_names))
-        state = ckpt["state_dict"] if isinstance(ckpt, dict) and "state_dict" in ckpt else ckpt
+        state, use_smpc, smpc_subcenters = _extract_state_dict_and_smpc(ckpt)
+        m = build_hdd_cnn_model(
+            num_classes=len(class_names),
+            use_smpc_head=use_smpc,
+            smpc_subcenters=smpc_subcenters,
+        )
         m.load_state_dict(state)
         m.to(device)
         m.eval()
-        members.append(m)
 
         probs_batches = []
         with torch.no_grad():
             for x_b, _ in test_loader:
                 probs_batches.append(m(x_b.to(device), return_logits=False).cpu().numpy())
-        member_metrics[p.stem] = evaluate_predictions(y_true, np.concatenate(probs_batches, axis=0), class_names)
+        probs_arr = np.concatenate(probs_batches, axis=0)
+        member_probs_list.append(probs_arr)
+        member_metrics[p.stem] = evaluate_predictions(y_true, probs_arr, class_names)
 
-    if fused_path is not None and fused_path.exists():
+        if has_fused_file:
+            del m
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+        else:
+            members.append(m)
+
+    if has_fused_file:
         fused_ckpt = torch.load(fused_path, map_location=device, weights_only=True)
-        fused_state = fused_ckpt["state_dict"] if isinstance(fused_ckpt, dict) and "state_dict" in fused_ckpt else fused_ckpt
-        # Dopasuj liczbę członków w module fuzji do zapisanego state_dict
+        fused_state = fused_ckpt.get("state_dict") or fused_ckpt.get("model_state_dict") or fused_ckpt
         member_indices = {int(k.split(".")[1]) for k in fused_state.keys() if k.startswith("models.") and k.split(".")[1].isdigit()}
-        n_members = max(member_indices) + 1 if member_indices else len(members)
-        fused = FusedEnsemblePyTorch([build_hdd_cnn_model(num_classes=len(class_names)) for _ in range(n_members)])
+        n_members = max(member_indices) + 1 if member_indices else len(member_paths)
+        fused_members = []
+        for idx in range(n_members):
+            prefix = f"models.{idx}."
+            sub_state = {k[len(prefix):]: v for k, v in fused_state.items() if k.startswith(prefix)}
+            _, use_smpc_i, sub_i = _extract_state_dict_and_smpc(sub_state)
+            fused_members.append(build_hdd_cnn_model(
+                num_classes=len(class_names),
+                use_smpc_head=use_smpc_i,
+                smpc_subcenters=sub_i,
+            ))
+        fused = FusedEnsemblePyTorch(fused_members)
         fused.load_state_dict(fused_state)
         fused.to(device)
         fused.eval()
+        ens_batches = []
+        with torch.no_grad():
+            for x_b, _ in test_loader:
+                ens_batches.append(fused(x_b.to(device), return_logits=False).cpu().numpy())
+        ensemble_probs = np.concatenate(ens_batches, axis=0)
     else:
-        fused = FusedEnsemblePyTorch(members).to(device)
-        fused.eval()
+        ensemble_probs = np.mean(member_probs_list, axis=0)
 
-    ens_batches = []
-    with torch.no_grad():
-        for x_b, _ in test_loader:
-            ens_batches.append(fused(x_b.to(device), return_logits=False).cpu().numpy())
-    ensemble_metrics = evaluate_predictions(y_true, np.concatenate(ens_batches, axis=0), class_names)
+    ensemble_metrics = evaluate_predictions(y_true, ensemble_probs, class_names)
     return member_metrics, ensemble_metrics
 
 
@@ -196,8 +243,10 @@ def main():
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Urządzenie: {device}")
-    _, _, test_loader, classes, _ = create_pytorch_dataloaders(ds_dir, batch_size=32)
-    _, _, test_labels = discover_classes_and_files(ds_dir / "test", expected_classes=classes)
+    classes, _, _ = discover_classes_and_files(ds_dir / "train")
+    _, test_files, test_labels = discover_classes_and_files(ds_dir / "test", expected_classes=classes)
+    test_ds = HddNpyDataset(test_files, test_labels, is_training=False, augment=False, preload=True)
+    test_loader = DataLoader(test_ds, batch_size=32, shuffle=False, num_workers=0)
     y_true = np.array(test_labels)
 
     if args.train_epochs is not None:

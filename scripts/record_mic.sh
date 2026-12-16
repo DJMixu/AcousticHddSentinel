@@ -4,7 +4,11 @@
 # Wymusza właściwe źródło: alsa_input.pci-0000_7b_00.6.analog-stereo (ALC1220 / Płyta)
 # ==============================================================================
 
-set -e
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+VENV_PY="${PROJECT_ROOT}/.venv/bin/python"
 
 DURATION="${1:-10}"
 OUTPUT_FILE="${2:-tests/noise_experiment/recorded_mic_audio.wav}"
@@ -39,13 +43,14 @@ ffmpeg -y -hide_banner -loglevel error \
 
 echo "-> Nagranie zakończone pomyślnie: $OUTPUT_FILE"
 
-# Szybka weryfikacja parametrów przez Python
-if [ -f ".venv/bin/python" ]; then
-    .venv/bin/python -c "
+# Szybka weryfikacja parametrów przez Python (bezpieczne przekazanie ścieżki przez argv)
+if [ -x "$VENV_PY" ]; then
+    "$VENV_PY" - "$OUTPUT_FILE" <<'PY'
+import sys
 import soundfile as sf
 import numpy as np
 
-y, sr = sf.read('$OUTPUT_FILE')
+y, sr = sf.read(sys.argv[1])
 rms = float(np.sqrt(np.mean(y**2)))
 peak = float(np.max(np.abs(y)))
 cf = peak / max(rms, 1e-9)
@@ -56,6 +61,6 @@ if rms < 0.0004:
     print('⚠️ OSTRZEŻENIE: Bardzo niski poziom RMS (< 0.0004). Sprawdź czy mikrofon nie jest wyciszony.')
 else:
     print('✅ Sygnał akustyczny zarejestrowany pomyślnie!')
-"
+PY
 fi
 echo "======================================================================"

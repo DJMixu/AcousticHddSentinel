@@ -81,7 +81,11 @@ public final class StftTransformer {
         double[] real = usePrealloc ? preallocatedReal : new double[nFft];
         double[] imag = usePrealloc ? preallocatedImag : new double[nFft];
 
-        for (int frameIdx = 0; frameIdx < numFrames; frameIdx++) {
+        int maxCols = (outPowerSpectrogram.length > 0 && outPowerSpectrogram[0] != null)
+                ? outPowerSpectrogram[0].length
+                : numFrames;
+        int framesToCompute = Math.min(numFrames, maxCols);
+        for (int frameIdx = 0; frameIdx < framesToCompute; frameIdx++) {
             int offset = frameIdx * hopLength;
 
             // Okienkowanie próbki

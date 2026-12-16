@@ -11,7 +11,7 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.nn as nn
-from sklearn.metrics import classification_report, accuracy_score
+from sklearn.metrics import classification_report, accuracy_score, f1_score
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 os.chdir(PROJECT_ROOT)
@@ -39,6 +39,10 @@ def run_verification():
 
     # 1. Kształt wejściowy i parametry
     print("[1/6] Inicjalizacja modelu PyTorch i weryfikacja kształtów...")
+    np.random.seed(42)
+    torch.manual_seed(42)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(42)
     model = build_hdd_cnn_model(num_classes=4, dropout_rate=0.2).to(device)
     total_params = sum(p.numel() for p in model.parameters())
     trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
@@ -91,24 +95,31 @@ def run_verification():
 
     # 4. Zbieżność uczenia (Convergence check)
     print("[4/6] Test zbieżności uczenia (Trening na małym batchu)...")
-    train_x = torch.randn(8, 3, 128, 259, device=device)
-    train_y = torch.tensor([0, 1, 2, 3, 0, 1, 2, 3], dtype=torch.long, device=device)
-
     torch.manual_seed(42)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(42)
+    train_x = torch.randn(8, 3, 128, 259, device=device) * 0.2
+    for idx in range(8):
+        band = (idx % 4) * 32
+        train_x[idx, :, band : band + 32, :] += 2.0
+    train_y = torch.tensor([0, 1, 2, 3, 0, 1, 2, 3], dtype=torch.long, device=device)
+    conv_optimizer = torch.optim.Adam(model.parameters(), lr=5e-4)
+
     step_losses = []
-    for step in range(20):
-        optimizer.zero_grad()
+    for step in range(30):
+        conv_optimizer.zero_grad()
         out = model(train_x, return_logits=True)
         step_loss = criterion(out, train_y)
         step_loss.backward()
-        optimizer.step()
+        conv_optimizer.step()
         step_losses.append(step_loss.item())
 
     initial_loss = step_losses[0]
-    final_loss = min(step_losses)
+    final_loss = step_losses[-1]
+    min_loss = min(step_losses)
 
-    print(f"   -> Loss początkowy: {initial_loss:.4f} -> Najniższy loss: {final_loss:.4f}")
-    assert final_loss < initial_loss, "Brak spadku wartości funkcji straty!"
+    print(f"   -> Loss początkowy: {initial_loss:.4f} -> Loss końcowy: {final_loss:.4f} (min: {min_loss:.4f})")
+    assert final_loss < initial_loss, f"Brak spadku funkcji straty na końcu treningu ({final_loss:.4f} >= {initial_loss:.4f})!"
     print("   [OK] Model optymalizuje funkcję straty i uczy się zbieżnie w PyTorch.\n")
 
     # 5. Zapis i odczyt z dysku (Serialization)
@@ -142,10 +153,16 @@ def run_verification():
     pt_path = Path("training_output/best_hdd_cnn_model.pt")
 
     if pt_path.exists():
-        pt_checkpoint = torch.load(pt_path, weights_only=True)
-        pt_eval_model = build_hdd_cnn_model(num_classes=4).to(device)
-        state_dict = pt_checkpoint["state_dict"] if "state_dict" in pt_checkpoint else pt_checkpoint
-        pt_eval_model.load_state_dict(state_dict)
+        pt_checkpoint = torch.load(pt_path, map_location=device, weights_only=True)
+        use_smpc = bool(pt_checkpoint.get("use_smpc", False)) if isinstance(pt_checkpoint, dict) else False
+        smpc_subcenters = int(pt_checkpoint.get("smpc_subcenters", 3)) if isinstance(pt_checkpoint, dict) else 3
+        pt_eval_model = build_hdd_cnn_model(
+            num_classes=4,
+            use_smpc_head=use_smpc,
+            smpc_subcenters=smpc_subcenters,
+        ).to(device)
+        state_dict = pt_checkpoint["state_dict"] if isinstance(pt_checkpoint, dict) and "state_dict" in pt_checkpoint else pt_checkpoint
+        pt_eval_model.load_state_dict(state_dict, strict=True)
         pt_eval_model.eval()
 
         dataset_dir = resolve_dataset_dir()
@@ -170,11 +187,19 @@ def run_verification():
             pt_labels = np.argmax(pt_preds, axis=1)
 
             pt_acc = accuracy_score(y_test, pt_labels)
+            pt_macro_f1 = f1_score(
+                y_test,
+                pt_labels,
+                labels=list(range(len(classes))),
+                average="macro",
+                zero_division=0,
+            )
 
             print(f"   -> Liczba próbek testowych: {len(test_files)}")
             print(f"   -> Dokładność (Accuracy) na zbiorze testowym: {pt_acc * 100:.2f}% ({np.sum(pt_labels == y_test)}/{len(test_files)})")
+            print(f"   -> Macro F1 na zbiorze testowym: {pt_macro_f1 * 100:.2f}%")
             
-            # Weryfikacja bezbłędnej detekcji dysków sprawnych (klasa 'normal')
+            # Weryfikacja detekcji dysków sprawnych (klasa 'normal')
             normal_idx = classes.index("normal")
             normal_mask = (y_test == normal_idx)
             normal_correct = np.sum(pt_labels[normal_mask] == normal_idx)
@@ -182,6 +207,7 @@ def run_verification():
             print(f"   -> Wykrywanie dysków sprawnych ('normal'): {normal_correct}/{np.sum(normal_mask)} ({normal_recall * 100:.2f}% czułość)")
 
             assert pt_acc >= 0.50, f"Dokładność poniżej oczekiwanej: {pt_acc}"
+            assert pt_macro_f1 >= 0.40, f"Macro F1 poniżej oczekiwanej: {pt_macro_f1:.2%}"
             assert normal_recall >= 0.70, f"Zbyt niska czułość dla klasy 'normal': {normal_recall:.2%}"
             print("   [OK] Model PyTorch w 100% sprawny i zgodny ze specyfikacją projektu!\n")
         else:

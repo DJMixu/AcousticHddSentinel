@@ -53,7 +53,7 @@ DEVICE_INFO=$("${ADB_CMD}" devices -l | grep -w "device" | head -n 1)
 echo -e "-> Wykryto urządzenie: ${GREEN}${DEVICE_INFO}${NC}"
 
 # 3. Sprawdzenie lub przebudowa pliku APK
-if [ ! -f "${APK_PATH}" ] || [ "$1" == "--build" ] || [ "$1" == "-b" ]; then
+if [ ! -f "${APK_PATH}" ] || [ "${1:-}" == "--build" ] || [ "${1:-}" == "-b" ]; then
     echo -e "\n${YELLOW}-> Budowanie najnowszej wersji APK za pomocą Gradle...${NC}"
     cd "${PROJECT_ROOT}/android"
     ./gradlew assembleDebug

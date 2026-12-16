@@ -8,7 +8,7 @@ wycinków audio dysków HDD.
 Obsługuje tensory (128, 259, 3) oraz (3, 128, 259).
 """
 
-from typing import Tuple, Optional, Union, List, List
+from typing import Tuple, Optional, Union, List
 import numpy as np
 import torch
 import torch.nn as nn
@@ -49,11 +49,11 @@ class AcousticHddSentinelCNN(nn.Module):
         # Wejście: (B, 3, 128, 259) -> Wyjście po poolingu: (B, 32, 64, 129)
         # =========================================================================
         self.conv1_1 = nn.Conv2d(3, 32, kernel_size=3, padding=1, bias=False)
-        self.bn1_1 = nn.BatchNorm2d(32, eps=1e-3, momentum=0.01)
+        self.bn1_1 = nn.BatchNorm2d(32, eps=1e-3, momentum=0.1)
         self.relu1_1 = nn.ReLU(inplace=False)
 
         self.conv1_2 = nn.Conv2d(32, 32, kernel_size=3, padding=1, bias=False)
-        self.bn1_2 = nn.BatchNorm2d(32, eps=1e-3, momentum=0.01)
+        self.bn1_2 = nn.BatchNorm2d(32, eps=1e-3, momentum=0.1)
         self.relu1_2 = nn.ReLU(inplace=False)
 
         self.pool1 = nn.MaxPool2d(kernel_size=2, stride=2)
@@ -64,11 +64,11 @@ class AcousticHddSentinelCNN(nn.Module):
         # Wejście: (B, 32, 64, 129) -> Wyjście po poolingu: (B, 64, 32, 64)
         # =========================================================================
         self.conv2_1 = nn.Conv2d(32, 64, kernel_size=3, padding=1, bias=False)
-        self.bn2_1 = nn.BatchNorm2d(64, eps=1e-3, momentum=0.01)
+        self.bn2_1 = nn.BatchNorm2d(64, eps=1e-3, momentum=0.1)
         self.relu2_1 = nn.ReLU(inplace=False)
 
         self.conv2_2 = nn.Conv2d(64, 64, kernel_size=3, padding=1, bias=False)
-        self.bn2_2 = nn.BatchNorm2d(64, eps=1e-3, momentum=0.01)
+        self.bn2_2 = nn.BatchNorm2d(64, eps=1e-3, momentum=0.1)
         self.relu2_2 = nn.ReLU(inplace=False)
 
         self.pool2 = nn.MaxPool2d(kernel_size=2, stride=2)
@@ -79,11 +79,11 @@ class AcousticHddSentinelCNN(nn.Module):
         # Wejście: (B, 64, 32, 64) -> Wyjście po poolingu: (B, 128, 16, 32)
         # =========================================================================
         self.conv3_1 = nn.Conv2d(64, 128, kernel_size=3, padding=1, bias=False)
-        self.bn3_1 = nn.BatchNorm2d(128, eps=1e-3, momentum=0.01)
+        self.bn3_1 = nn.BatchNorm2d(128, eps=1e-3, momentum=0.1)
         self.relu3_1 = nn.ReLU(inplace=False)
 
         self.conv3_2 = nn.Conv2d(128, 128, kernel_size=3, padding=1, bias=False)
-        self.bn3_2 = nn.BatchNorm2d(128, eps=1e-3, momentum=0.01)
+        self.bn3_2 = nn.BatchNorm2d(128, eps=1e-3, momentum=0.1)
         self.relu3_2 = nn.ReLU(inplace=False)
 
         self.pool3 = nn.MaxPool2d(kernel_size=2, stride=2)
@@ -94,11 +94,11 @@ class AcousticHddSentinelCNN(nn.Module):
         # Wejście: (B, 128, 16, 32) -> Wyjście po poolingu: (B, 256, 8, 16)
         # =========================================================================
         self.conv4_1 = nn.Conv2d(128, 256, kernel_size=3, padding=1, bias=False)
-        self.bn4_1 = nn.BatchNorm2d(256, eps=1e-3, momentum=0.01)
+        self.bn4_1 = nn.BatchNorm2d(256, eps=1e-3, momentum=0.1)
         self.relu4_1 = nn.ReLU(inplace=False)
 
         self.conv4_2 = nn.Conv2d(256, 256, kernel_size=3, padding=1, bias=False)
-        self.bn4_2 = nn.BatchNorm2d(256, eps=1e-3, momentum=0.01)
+        self.bn4_2 = nn.BatchNorm2d(256, eps=1e-3, momentum=0.1)
         self.relu4_2 = nn.ReLU(inplace=False)
 
         self.pool4 = nn.MaxPool2d(kernel_size=2, stride=2)
@@ -111,7 +111,7 @@ class AcousticHddSentinelCNN(nn.Module):
 
         # Gęsta warstwa projekcyjna (Dense Projection Layer)
         self.dense_features = nn.Linear(256, 128, bias=False)
-        self.bn_dense = nn.BatchNorm1d(128, eps=1e-3, momentum=0.01)
+        self.bn_dense = nn.BatchNorm1d(128, eps=1e-3, momentum=0.1)
         self.relu_dense = nn.ReLU(inplace=False)
         self.dense_dropout = nn.Dropout(p=dropout_rate)
 
@@ -125,9 +125,14 @@ class AcousticHddSentinelCNN(nn.Module):
         if use_smpc_head:
             init_protos = torch.empty((num_classes, self.smpc_subcenters, 128), dtype=torch.float32)
             with torch.no_grad():
-                for k in range(num_classes):
-                    q, _ = torch.linalg.qr(torch.randn(128, self.smpc_subcenters))
-                    init_protos[k] = q.t()
+                total_protos = num_classes * self.smpc_subcenters
+                if total_protos <= 128:
+                    q, _ = torch.linalg.qr(torch.randn(128, total_protos))
+                    init_protos = q.t().reshape(num_classes, self.smpc_subcenters, 128).contiguous()
+                else:
+                    for k in range(num_classes):
+                        q, _ = torch.linalg.qr(torch.randn(128, self.smpc_subcenters))
+                        init_protos[k] = q.t()
             self.smpc_prototypes = nn.Parameter(init_protos)
             for p in self.predictions.parameters():
                 p.requires_grad = False
@@ -145,31 +150,65 @@ class AcousticHddSentinelCNN(nn.Module):
         self.register_buffer("fault_prototypes", torch.zeros((3, 128), dtype=torch.float32))
         self.register_buffer("fault_thresholds", torch.full((3,), 0.40, dtype=torch.float32))
         self.register_buffer("gamma", torch.tensor(12.0, dtype=torch.float32))
+        self.register_buffer("fault_class_indices", torch.tensor([0, 1, 3], dtype=torch.long))
+        self.register_buffer("normal_class_index", torch.tensor(2, dtype=torch.long))
+        self.register_buffer("normal_logit_bias", torch.tensor(0.0, dtype=torch.float32))
 
     def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs):
         """Dynamicznie dopasowuje kształty fault_prototypes oraz smpc_prototypes i zapewnia kompatybilność wsteczną."""
+        use_smpc_key = prefix + "use_smpc_head"
+        incoming_smpc = bool(state_dict[use_smpc_key].item()) if use_smpc_key in state_dict else False
+
         proto_key = prefix + "fault_prototypes"
         if proto_key in state_dict:
             proto_tensor = state_dict[proto_key]
             if proto_tensor.shape != self.fault_prototypes.shape:
                 self.register_buffer("fault_prototypes", torch.zeros_like(proto_tensor))
 
+        thresh_key = prefix + "fault_thresholds"
+        if thresh_key in state_dict:
+            thresh_tensor = state_dict[thresh_key]
+            if thresh_tensor.shape != self.fault_thresholds.shape:
+                self.register_buffer("fault_thresholds", torch.zeros_like(thresh_tensor))
+
+        fidx_key = prefix + "fault_class_indices"
+        if fidx_key in state_dict and state_dict[fidx_key].shape != self.fault_class_indices.shape:
+            self.register_buffer("fault_class_indices", torch.zeros_like(state_dict[fidx_key]))
+
         smpc_proto_key = prefix + "smpc_prototypes"
         if smpc_proto_key in state_dict:
             smpc_tensor = state_dict[smpc_proto_key]
-            if smpc_tensor.shape != self.smpc_prototypes.shape:
-                if isinstance(self.smpc_prototypes, nn.Parameter):
+            if smpc_tensor.shape != self.smpc_prototypes.shape or (
+                incoming_smpc and not isinstance(self.smpc_prototypes, nn.Parameter)
+            ):
+                if incoming_smpc or isinstance(self.smpc_prototypes, nn.Parameter):
+                    if "smpc_prototypes" in self._buffers:
+                        del self._buffers["smpc_prototypes"]
                     self.smpc_prototypes = nn.Parameter(
                         torch.zeros_like(smpc_tensor),
-                        requires_grad=self.smpc_prototypes.requires_grad
+                        requires_grad=True
                     )
+                    for p in self.predictions.parameters():
+                        p.requires_grad = False
                 else:
                     self.register_buffer("smpc_prototypes", torch.zeros_like(smpc_tensor))
                 if smpc_tensor.ndim == 3:
                     self.smpc_subcenters = int(smpc_tensor.shape[1])
 
-        # Kompatybilność wsteczna dla starszych checkpointów bez kluczy SMPC
-        for opt_name in ("use_smpc_head", "smpc_scale", "smpc_prototypes"):
+        # Kompatybilność wsteczna dla starszych checkpointów bez kluczy SMPC lub OOD
+        optional_keys = (
+            "use_smpc_head",
+            "smpc_scale",
+            "smpc_prototypes",
+            "use_open_set",
+            "fault_prototypes",
+            "fault_thresholds",
+            "gamma",
+            "fault_class_indices",
+            "normal_class_index",
+            "normal_logit_bias",
+        )
+        for opt_name in optional_keys:
             full_key = prefix + opt_name
             if full_key not in state_dict:
                 state_dict = dict(state_dict)
@@ -178,117 +217,138 @@ class AcousticHddSentinelCNN(nn.Module):
 
         super()._load_from_state_dict(state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs)
 
-    def forward(self, x: torch.Tensor, return_logits: bool = False) -> torch.Tensor:
-        """
-        Forward pass sieci.
-        Obsługuje przezroczyście tensory wejściowe:
-        - Channel-First (B, 3, 128, 259) - natywny PyTorch
-        - Channel-Last (B, 128, 259, 3) - zgodny z plikami .npy (automatyczna transpozycja)
-        """
-        if x.ndim == 4 and x.shape[-1] == 3 and x.shape[1] != 3:
-            x = x.permute(0, 3, 1, 2)
-        elif x.ndim == 3 and x.shape[-1] == 3:
-            x = x.permute(2, 0, 1).unsqueeze(0)
-        elif x.ndim == 3 and x.shape[0] == 3:
-            x = x.unsqueeze(0)
+    @staticmethod
+    def _normalize_input_layout(x: torch.Tensor) -> torch.Tensor:
+        """Konwertuje tensor wejściowy do formatu Channel-First (B, 3, H, W)."""
+        if x.ndim == 4:
+            if x.shape[1] == 3 and x.shape[2] == 128 and x.shape[3] == 259:
+                return x
+            if x.shape[-1] == 3 and x.shape[1] != 3:
+                return x.permute(0, 3, 1, 2)
+            if x.shape[-1] == 3 and x.shape[1] == 128 and x.shape[2] == 259:
+                return x.permute(0, 3, 1, 2)
+            if x.shape[1] == 3:
+                return x
+            raise ValueError(f"Nieoczekiwany kształt tensora 4D: {tuple(x.shape)} (oczekiwano (B,3,128,259) lub (B,128,259,3))")
+        if x.ndim == 3:
+            if x.shape[0] == 3 and x.shape[-1] != 3:
+                return x.unsqueeze(0)
+            if x.shape[0] == 3 and x.shape[1] == 128 and x.shape[2] == 259:
+                return x.unsqueeze(0)
+            if x.shape[-1] == 3:
+                return x.permute(2, 0, 1).unsqueeze(0)
+            if x.shape[0] == 3:
+                return x.unsqueeze(0)
+        raise ValueError(f"Nieobsługiwany kształt tensora wejściowego: {tuple(x.shape)}")
+
+    def _encode_backbone(self, x: torch.Tensor, apply_dropout: bool = True) -> torch.Tensor:
+        """Wspólny ekstraktor cech 128-d dla forward() i extract_features()."""
+        x = self._normalize_input_layout(x)
 
         # BLOK 1
-        x = self.conv1_1(x)
-        x = self.bn1_1(x)
-        x = self.relu1_1(x)
-
-        x = self.conv1_2(x)
-        x = self.bn1_2(x)
-        x = self.relu1_2(x)
-
+        x = self.relu1_1(self.bn1_1(self.conv1_1(x)))
+        x = self.relu1_2(self.bn1_2(self.conv1_2(x)))
         x = self.pool1(x)
-        x = self.s_dropout1(x)
+        if apply_dropout:
+            x = self.s_dropout1(x)
 
         # BLOK 2
-        x = self.conv2_1(x)
-        x = self.bn2_1(x)
-        x = self.relu2_1(x)
-
-        x = self.conv2_2(x)
-        x = self.bn2_2(x)
-        x = self.relu2_2(x)
-
+        x = self.relu2_1(self.bn2_1(self.conv2_1(x)))
+        x = self.relu2_2(self.bn2_2(self.conv2_2(x)))
         x = self.pool2(x)
-        x = self.s_dropout2(x)
+        if apply_dropout:
+            x = self.s_dropout2(x)
 
         # BLOK 3
-        x = self.conv3_1(x)
-        x = self.bn3_1(x)
-        x = self.relu3_1(x)
-
-        x = self.conv3_2(x)
-        x = self.bn3_2(x)
-        x = self.relu3_2(x)
-
+        x = self.relu3_1(self.bn3_1(self.conv3_1(x)))
+        x = self.relu3_2(self.bn3_2(self.conv3_2(x)))
         x = self.pool3(x)
-        x = self.s_dropout3(x)
+        if apply_dropout:
+            x = self.s_dropout3(x)
 
         # BLOK 4
-        x = self.conv4_1(x)
-        x = self.bn4_1(x)
-        x = self.relu4_1(x)
-
-        x = self.conv4_2(x)
-        x = self.bn4_2(x)
-        x = self.relu4_2(x)
-
+        x = self.relu4_1(self.bn4_1(self.conv4_1(x)))
+        x = self.relu4_2(self.bn4_2(self.conv4_2(x)))
         x = self.pool4(x)
-        x = self.dropout4(x)
+        if apply_dropout:
+            x = self.dropout4(x)
 
-        # GAP & Flatten
+        # GAP & Dense projection
         x = self.global_avg_pool(x)
         x = torch.flatten(x, 1)
+        x = self.dense_features(x)
+        x = self.bn_dense(x)
+        if not bool(self.use_smpc_head.item()):
+            x = self.relu_dense(x)
+        return x
 
-        # Dense projection
-        feat = self.dense_features(x)
-        feat = self.bn_dense(feat)
-        feat = self.relu_dense(feat)
-        dense_feat = feat
+    def forward(
+        self,
+        x: torch.Tensor,
+        return_logits: bool = False,
+        return_cosines: bool = False,
+    ) -> torch.Tensor:
+        """
+        Forward pass sieci.
+        Obsługuje w PyTorch tensory wejściowe (B, 3, 128, 259) oraz (B, 128, 259, 3).
+        Uwaga: wyeksportowane modele ONNX/TorchScript przyjmują wyłącznie układ NCHW (B, 3, 128, 259).
+        """
+        use_smpc = bool(self.use_smpc_head.item())
+        if return_cosines and not use_smpc:
+            raise ValueError("return_cosines=True wymaga aktywnej głowicy SMPC (use_smpc_head=True).")
 
-        # Regularyzacja dropout (aktywna tylko w treningu)
-        feat = self.dense_dropout(feat)
+        dense_feat = self._encode_backbone(x, apply_dropout=True)
+        feat = dense_feat if use_smpc else self.dense_dropout(dense_feat)
 
         # Klasyfikator (wbudowana głowica cosinusowa SMPC lub klasyczna warstwa liniowa)
-        if bool(self.use_smpc_head.item()):
+        cos_sims: Optional[torch.Tensor] = None
+        if use_smpc:
             cos_sims = self.compute_smpc_class_similarities(feat)
+            if return_cosines:
+                return cos_sims
             logits = cos_sims * self.smpc_scale
         else:
             logits = self.predictions(feat)
 
         # OOD Open-Set Rejection w fazie inferencji (działa również natywnie w ONNX!)
         if bool(self.use_open_set.item()) and not self.training:
-            # 1. Normalizacja cech L2
-            z_norm = F.normalize(dense_feat, p=2, dim=1)
-            # Obsługa zarówno unimodalnych (3, 128) jak i wielomodalnych SMPC (3, M, 128)
-            # Option A: MatMul + view + ReduceMax bez einsum (100% kompatybilne z ONNX i INT8)
-            if self.fault_prototypes.ndim == 3:
-                K, M, D = self.fault_prototypes.shape
-                p_norm = F.normalize(self.fault_prototypes, p=2, dim=-1)
-                p_flat = p_norm.view(K * M, D)
-                sims_flat = torch.matmul(z_norm, p_flat.t())
-                sims = sims_flat.view(-1, K, M)
-                cos_sim, _ = torch.max(sims, dim=2)
+            fault_idx_list = [int(i) for i in self.fault_class_indices.tolist()]
+            reuse_smpc = False
+            if (
+                use_smpc
+                and cos_sims is not None
+                and self.fault_prototypes.ndim == 3
+                and self.fault_prototypes.shape[0] == len(fault_idx_list)
+                and self.fault_prototypes.shape[1:] == self.smpc_prototypes.shape[1:]
+            ):
+                p_fault = F.normalize(self.fault_prototypes, p=2, dim=-1)
+                p_smpc = F.normalize(self.smpc_prototypes[fault_idx_list], p=2, dim=-1)
+                if torch.allclose(p_fault, p_smpc, atol=1e-4):
+                    reuse_smpc = True
+
+            if reuse_smpc and cos_sims is not None:
+                cos_sim = cos_sims[:, fault_idx_list]
             else:
-                p_norm = F.normalize(self.fault_prototypes, p=2, dim=1)
-                cos_sim = torch.matmul(z_norm, p_norm.t())  # (B, 3)
+                cos_sim = self.compute_smpc_cosine_similarities(dense_feat)
 
-            # 3. Bramka OOD Sigmoid: jeśli cos_sim < threshold, gating -> 0
-            gating = torch.sigmoid(self.gamma * (cos_sim - self.fault_thresholds))  # (B, 3)
-            # 4. Tłumienie logitów uszkodzeń (log(0.0001) = -9.21)
-            suppression = torch.log(gating + 1e-4)  # (B, 3)
+            # Bramka OOD Sigmoid + tłumienie logitów uszkodzeń (log(0.0001) = -9.21)
+            gating = torch.sigmoid(self.gamma * (cos_sim - self.fault_thresholds))
+            suppression = torch.log(gating + 1e-4)
 
-            # Indeksy klas w logitach: 0: beeping, 1: clicking, 2: normal, 3: scratching
-            b_supp = suppression[:, 0:1]
-            c_supp = suppression[:, 1:2]
-            s_supp = suppression[:, 2:3]
-            zero_pad = torch.zeros_like(b_supp)
-
-            full_suppression = torch.cat([b_supp, c_supp, zero_pad, s_supp], dim=1)  # (B, 4)
+            if self.num_classes == 4 and fault_idx_list == [0, 1, 3]:
+                b_supp = suppression[:, 0:1]
+                c_supp = suppression[:, 1:2]
+                s_supp = suppression[:, 2:3]
+                norm_bias_col = torch.zeros_like(b_supp) + self.normal_logit_bias
+                full_suppression = torch.cat([b_supp, c_supp, norm_bias_col, s_supp], dim=1)
+            else:
+                full_suppression = torch.zeros_like(logits)
+                for col, cls_idx in enumerate(fault_idx_list):
+                    if 0 <= cls_idx < self.num_classes:
+                        full_suppression[:, cls_idx] = suppression[:, col]
+                norm_idx = int(self.normal_class_index.item())
+                if 0 <= norm_idx < self.num_classes:
+                    full_suppression[:, norm_idx] = full_suppression[:, norm_idx] + self.normal_logit_bias
             logits = logits + full_suppression
 
         if return_logits:
@@ -302,28 +362,7 @@ class AcousticHddSentinelCNN(nn.Module):
         """
         Zwraca wektor cech 128-d (penultimate layer) przed klasyfikatorem.
         """
-        if x.ndim == 4 and x.shape[-1] == 3 and x.shape[1] != 3:
-            x = x.permute(0, 3, 1, 2)
-        elif x.ndim == 3 and x.shape[-1] == 3:
-            x = x.permute(2, 0, 1).unsqueeze(0)
-        elif x.ndim == 3 and x.shape[0] == 3:
-            x = x.unsqueeze(0)
-
-        x = self.relu1_2(self.bn1_2(self.conv1_2(self.relu1_1(self.bn1_1(self.conv1_1(x))))))
-        x = self.pool1(x)
-        x = self.relu2_2(self.bn2_2(self.conv2_2(self.relu2_1(self.bn2_1(self.conv2_1(x))))))
-        x = self.pool2(x)
-        x = self.relu3_2(self.bn3_2(self.conv3_2(self.relu3_1(self.bn3_1(self.conv3_1(x))))))
-        x = self.pool3(x)
-        x = self.relu4_2(self.bn4_2(self.conv4_2(self.relu4_1(self.bn4_1(self.conv4_1(x))))))
-        x = self.pool4(x)
-
-        x = self.global_avg_pool(x)
-        x = torch.flatten(x, 1)
-        x = self.dense_features(x)
-        x = self.bn_dense(x)
-        x = self.relu_dense(x)
-        return x
+        return self._encode_backbone(x, apply_dropout=False)
 
     def compute_smpc_class_similarities(self, z: torch.Tensor) -> torch.Tensor:
         """
@@ -362,15 +401,36 @@ class AcousticHddSentinelCNN(nn.Module):
             p_norm = F.normalize(self.fault_prototypes, p=2, dim=-1)
             return torch.matmul(z_norm, p_norm.t())
 
-    def set_fault_prototypes(self, prototypes: torch.Tensor, thresholds: torch.Tensor, gamma: float = 12.0):
+    def set_fault_prototypes(
+        self,
+        prototypes: torch.Tensor,
+        thresholds: torch.Tensor,
+        gamma: float = 12.0,
+        fault_class_indices: Optional[List[int]] = None,
+        normal_class_index: int = 2,
+        normal_logit_bias: float = 0.0,
+    ):
         """
-        Inicjalizuje prototypy cech dla znanych klas uszkodzeń (beeping, clicking, scratching)
+        Inicjalizuje prototypy cech dla znanych klas uszkodzeń (domyślnie [0, 1, 3])
         oraz progi podobieństwa cosinusowego do odrzucania próbek Out-Of-Distribution (OOD).
-        Transparentnie obsługuje zarówno prototypy unimodalne (3, 128), jak i wielomodalne SMPC (3, M, 128).
+        Transparentnie obsługuje zarówno prototypy unimodalne (K_f, 128), jak i wielomodalne SMPC (K_f, M, 128).
         """
         self.register_buffer("fault_prototypes", prototypes.detach().clone().float())
         self.register_buffer("fault_thresholds", thresholds.detach().clone().float())
         self.register_buffer("gamma", torch.tensor(gamma, dtype=torch.float32, device=prototypes.device))
+        if fault_class_indices is not None:
+            self.register_buffer(
+                "fault_class_indices",
+                torch.tensor(fault_class_indices, dtype=torch.long, device=prototypes.device),
+            )
+        self.register_buffer(
+            "normal_class_index",
+            torch.tensor(int(normal_class_index), dtype=torch.long, device=prototypes.device),
+        )
+        self.register_buffer(
+            "normal_logit_bias",
+            torch.tensor(float(normal_logit_bias), dtype=torch.float32, device=prototypes.device),
+        )
         self.use_open_set.fill_(True)
 
     @torch.no_grad()
@@ -412,13 +472,18 @@ class FusedEnsemblePyTorch(nn.Module):
     """
     def __init__(self, models: List[AcousticHddSentinelCNN]):
         super().__init__()
+        if not models:
+            raise ValueError("FusedEnsemblePyTorch wymaga co najmniej jednego modelu.")
         self.models = nn.ModuleList(models)
-        self.num_classes = models[0].num_classes if models else DEFAULT_NUM_CLASSES
+        self.num_classes = models[0].num_classes
 
     def forward(self, x: torch.Tensor, return_logits: bool = False) -> torch.Tensor:
         probs = [m(x, return_logits=False) for m in self.models]
         avg_prob = torch.stack(probs, dim=0).mean(dim=0)
         if return_logits:
+            if self.num_classes == 1:
+                p_clamped = torch.clamp(avg_prob, 1e-7, 1.0 - 1e-7)
+                return torch.log(p_clamped / (1.0 - p_clamped))
             return torch.log(avg_prob + 1e-9)
         return avg_prob
 
@@ -440,6 +505,8 @@ class FusedEnsemblePyTorch(nn.Module):
     @torch.no_grad()
     def predict(self, x: Union[np.ndarray, torch.Tensor]) -> np.ndarray:
         probs = self.predict_proba(x)
+        if self.num_classes == 1:
+            return (probs > 0.5).astype(np.int64)
         return np.argmax(probs, axis=-1)
 
 
@@ -450,7 +517,6 @@ def build_hdd_cnn_model(
     use_smpc_head: bool = False,
     smpc_subcenters: int = 3,
     smpc_scale: float = 16.0,
-    **kwargs
 ) -> AcousticHddSentinelCNN:
     """
     Główna funkcja fabryczna tworząca model 2D CNN w PyTorch.
@@ -518,9 +584,9 @@ class TransferLearningMobileNetV2(nn.Module):
 def build_transfer_learning_model(
     backbone_name: str = "mobilenetv2",
     num_classes: int = DEFAULT_NUM_CLASSES,
+    pretrained: bool = False,
     freeze_backbone: bool = True,
     dropout_rate: float = 0.3,
-    **kwargs
 ) -> nn.Module:
     """
     Tworzy model transfer learningu w PyTorch.
@@ -528,7 +594,7 @@ def build_transfer_learning_model(
     if backbone_name.lower() == "mobilenetv2":
         return TransferLearningMobileNetV2(
             num_classes=num_classes,
-            pretrained=False,
+            pretrained=pretrained,
             freeze_backbone=freeze_backbone,
             dropout_rate=dropout_rate
         )

@@ -146,21 +146,25 @@ def run_tests(dataset_dir: Path = PROJECT_ROOT / "dataset_encoded", unit_only: b
     # TEST 1: Składnia i AST wszystkich skryptów Python
     # -------------------------------------------------------------
     print("\n[TEST 1/6] Walidacja składniowa AST modułów Python...")
-    scripts = [
+    scripts = []
+    for folder in ("ml", "tests", "scripts"):
+        folder_path = PROJECT_ROOT / folder
+        if folder_path.exists():
+            scripts.extend(sorted(str(p.relative_to(PROJECT_ROOT)) for p in folder_path.glob("*.py")))
+    required_core = [
         "ml/hdd_audio_encoder.py",
         "ml/model_cnn.py",
         "ml/train_cnn.py",
         "ml/prepare_audio_dataset.py",
         "ml/dataset_pytorch.py",
-        "ml/train_ensemble.py",
-        "ml/calibrate_and_evaluate.py",
-        "ml/compare_ensembles.py",
-        "tests/verify_cnn_model.py",
-        "tests/profile_normalization_quality.py",
-        "tests/stress_test_vram.py",
-        "tests/verify_binary_verdict_and_real_drives.py",
+        "ml/export_model.py",
+        "ml/hybrid_acoustic_sentinel.py",
     ]
     all_ast_ok = True
+    for req in required_core:
+        if req not in scripts:
+            print(f"  [BŁĄD] Brak wymaganego modułu: {req}")
+            all_ast_ok = False
     for s in scripts:
         p = PROJECT_ROOT / s
         if not p.exists():
@@ -170,12 +174,12 @@ def run_tests(dataset_dir: Path = PROJECT_ROOT / "dataset_encoded", unit_only: b
         try:
             tree = ast.parse(p.read_text(encoding="utf-8"), filename=s)
             func_names = [n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]
-            print(f"  - {s:32s} [OK] ({len(func_names)} funkcji)")
+            print(f"  - {s:45s} [OK] ({len(func_names)} funkcji)")
         except SyntaxError as e:
-            print(f"  - {s:32s} [BŁĄD SKŁADNI]: {e}")
+            print(f"  - {s:45s} [BŁĄD SKŁADNI]: {e}")
             all_ast_ok = False
 
-    assert all_ast_ok, "Błąd składniowy w modułach Python!"
+    assert all_ast_ok, "Błąd składniowy lub brakujący moduł Python!"
     passed_tests += 1
     print("  -> Wynik Testu 1: ZDANY (Wszystkie skrypty poprawne syntaktycznie)")
 
@@ -268,22 +272,39 @@ def run_tests(dataset_dir: Path = PROJECT_ROOT / "dataset_encoded", unit_only: b
     # -------------------------------------------------------------
     print("\n[TEST 4/6] Weryfikacja bazy surowych nagrań audio (data/raw)...")
     raw_dir = PROJECT_ROOT / "data" / "raw"
-    audio_files = [p for p in raw_dir.rglob("*") if p.suffix.lower() in [".wav", ".mp3", ".flac"]]
+    audio_files = [p for p in raw_dir.rglob("*") if p.suffix.lower() in [".wav", ".mp3", ".flac", ".ogg"]]
     valid_audios = 0
+    invalid_files = []
     for w in audio_files:
-        if w.stat().st_size > 44:
-            with open(w, "rb") as f:
-                header = f.read(12)
-                # RIFF WAVE lub MP3 (ID3 / sync bits)
-                if (header[:4] == b"RIFF" and header[8:12] == b"WAVE") or header[:3] == b"ID3" or (len(header) >= 2 and header[0] == 0xFF and (header[1] & 0xE0) == 0xE0):
-                    valid_audios += 1
-                else:
-                    # fallback dla formatów MPEG audio z niestandardowym nagłówkiem
-                    valid_audios += 1
+        if w.stat().st_size <= 44:
+            invalid_files.append((str(w), "too_small"))
+            continue
+        with open(w, "rb") as f:
+            buf = f.read(4096)
+        header = buf[:12]
+        ext = w.suffix.lower()
+        is_wav = ext == ".wav" and header[:4] == b"RIFF" and header[8:12] == b"WAVE"
+        is_mp3 = ext == ".mp3" and (
+            header[:3] == b"ID3"
+            or any(
+                buf[i] == 0xFF
+                and (buf[i + 1] & 0xE0) == 0xE0
+                and (buf[i + 1] & 0x18) != 0x08
+                and (buf[i + 1] & 0x06) != 0x00
+                for i in range(len(buf) - 1)
+            )
+        )
+        is_flac = ext == ".flac" and header[:4] == b"fLaC"
+        is_ogg = ext == ".ogg" and header[:4] == b"OggS"
+        if is_wav or is_mp3 or is_flac or is_ogg:
+            valid_audios += 1
+        else:
+            invalid_files.append((str(w), f"bad_header:{header[:4]!r}"))
 
     print(f"  - Znaleziono plików audio: {len(audio_files)}")
     print(f"  - Prawidłowe pliki audio: {valid_audios}")
     assert len(audio_files) > 0, "Brak surowych plików audio!"
+    assert not invalid_files, f"Wykryto uszkodzone pliki audio: {invalid_files[:5]}"
     assert valid_audios == len(audio_files), "Wykryto uszkodzone pliki audio!"
     passed_tests += 1
     print("  -> Wynik Testu 4: ZDANY (Wszystkie surowe nagrania audio są sprawne)")

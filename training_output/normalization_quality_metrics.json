@@ -15,33 +15,33 @@
     "dc_offset_mean_abs": 0.009515011683106422
   },
   "encoded_tensors_profile": {
-    "total_tensors": 6840,
+    "total_tensors": 4683,
     "nan_tensors": 0,
     "inf_tensors": 0,
     "channel_0_log_mel": {
-      "mean_of_means": -5.163599027877533e-09,
-      "std_of_means": 1.6544700764419567e-07,
-      "mean_of_stds": 0.9999999864843854,
-      "std_of_stds": 3.541913484129647e-08,
-      "min_global": -7.433152675628662,
+      "mean_of_means": 1.2149715356030096e-09,
+      "std_of_means": 1.9146708672356484e-07,
+      "mean_of_stds": 0.9999999861520705,
+      "std_of_stds": 3.91778092055007e-08,
+      "min_global": -7.515253067016602,
       "max_global": 8.370783805847168
     },
     "channel_1_delta": {
-      "mean_of_means": 7.230943341107932e-11,
-      "std_of_means": 6.534331467283843e-09,
-      "mean_of_stds": 0.9999999858046833,
-      "std_of_stds": 3.368851189281981e-08,
+      "mean_of_means": 1.3015340015728566e-10,
+      "std_of_means": 6.4565749912758226e-09,
+      "mean_of_stds": 0.9999999860375197,
+      "std_of_stds": 3.601798298357809e-08,
       "min_global": -14.173884391784668,
       "max_global": 14.083597183227539
     },
     "channel_2_delta_delta": {
-      "mean_of_means": 1.9639825114984808e-10,
-      "std_of_means": 6.75219229163406e-09,
-      "mean_of_stds": 0.9999999865802408,
-      "std_of_stds": 3.330266172452777e-08,
+      "mean_of_means": -1.8500568493782176e-11,
+      "std_of_means": 6.809082550264341e-09,
+      "mean_of_stds": 0.9999999867502808,
+      "std_of_stds": 3.599234584570111e-08,
       "min_global": -11.286825180053711,
-      "max_global": 13.437917709350586
+      "max_global": 13.43791675567627
     },
-    "mean_3sigma_outlier_pct": 1.0011979789940317
+    "mean_3sigma_outlier_pct": 1.0673292263618976
   }
 }

@@ -90,7 +90,7 @@ public final class MelFilterBank {
             }
 
             startBins[i] = (firstNonZero != -1) ? firstNonZero : 0;
-            endBins[i] = (lastNonZero != -1) ? lastNonZero : (numFftBins - 1);
+            endBins[i] = (lastNonZero != -1) ? lastNonZero : -1;
         }
     }
 

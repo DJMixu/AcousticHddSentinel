@@ -105,21 +105,11 @@ class DSPAdversarialGuard:
         else:
             inter_event_cv = 1.0
 
-        # 7. Autokorelacja periodyczności (badanie powtarzalności dla okresów 20 - 70 klatek)
-        centered_rms = frame_rms - np.mean(frame_rms)
-        denom = np.sum(centered_rms ** 2) + self.eps
-        max_autocorr = 0.0
-        for lag in range(20, min(80, n_frames // 2)):
-            corr = np.sum(centered_rms[:-lag] * centered_rms[lag:]) / denom
-            if corr > max_autocorr:
-                max_autocorr = float(corr)
-        periodicity_score = max(0.0, max_autocorr)
-
-        # 8. Spójność widmowa impulsów (jeśli wykryto impulsy)
+        # 7. Spójność widmowa impulsów (wektorowo, jeśli wykryto impulsy)
         if num_events >= 2:
             peak_spectra = p[:, peak_indices]  # (128, K)
             norm_pk = peak_spectra / (np.linalg.norm(peak_spectra, axis=0, keepdims=True) + self.eps)
-            dot_products = [np.sum(norm_pk[:, i] * norm_pk[:, i + 1]) for i in range(num_events - 1)]
+            dot_products = np.sum(norm_pk[:, :-1] * norm_pk[:, 1:], axis=0)
             event_spectral_consistency = float(np.mean(dot_products))
         else:
             event_spectral_consistency = 0.0
@@ -130,17 +120,120 @@ class DSPAdversarialGuard:
             "mel_entropy": mel_entropy,
             "transient_density": transient_density,
             "inter_event_cv": inter_event_cv,
-            "periodicity_score": periodicity_score,
             "num_events": float(num_events),
             "event_spectral_consistency": event_spectral_consistency,
         }
 
-    def is_coil_whine(self, tensor: Union[np.ndarray, torch.Tensor]) -> Tuple[bool, str]:
+    @staticmethod
+    def _sanitize_zero_mean(waveform: np.ndarray) -> Tuple[np.ndarray, float]:
+        chunk = np.nan_to_num(np.asarray(waveform, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+        if chunk.size == 0:
+            return chunk, 0.0
+        chunk = chunk - float(np.mean(chunk))
+        rms = float(np.sqrt(np.mean(chunk ** 2)))
+        return chunk, rms
+
+    @staticmethod
+    def _count_transient_peaks(zero_mean_samples: np.ndarray, sr: int = TARGET_SR) -> int:
+        """Detekcja impulsów na obwiedni RMS (ramka 256, hop 128, MAD, odstęp 80 ms — parytet z DspPhysicalGuard.java)."""
+        frame_len = 256
+        hop = 128
+        if zero_mean_samples.size < frame_len:
+            return 0
+        n_frames = (zero_mean_samples.size - frame_len) // hop + 1
+        if n_frames < 4:
+            return 0
+
+        # Okienkowanie bez alokacji przez stride_tricks
+        frames = np.lib.stride_tricks.sliding_window_view(zero_mean_samples, frame_len)[::hop][:n_frames]
+        frame_rms = np.sqrt(np.mean(frames.astype(np.float64) ** 2, axis=1))
+        median = float(np.median(frame_rms))
+        mad_sigma = 1.4826 * float(np.median(np.abs(frame_rms - median)))
+        threshold = max(median * 1.6, median + 3.5 * mad_sigma)
+
+        min_dist = int(0.080 * sr / hop)
+        transient_count = 0
+        last_peak_frame = -min_dist
+        for f in range(1, n_frames - 1):
+            if frame_rms[f] > threshold and frame_rms[f] > frame_rms[f - 1] and frame_rms[f] > frame_rms[f + 1]:
+                if f - last_peak_frame >= min_dist:
+                    transient_count += 1
+                    last_peak_frame = f
+        return transient_count
+
+    @staticmethod
+    def _compute_spectral_bands(zero_mean_samples: np.ndarray, sr: int = TARGET_SR) -> Dict[str, Any]:
+        """Pojedynczy przebieg Welcha 2048-FFT (50-10000 Hz) — parytet z DspPhysicalGuard.computeSpectralBands."""
+        n_fft = 2048
+        hop = n_fft // 2
+        if zero_mean_samples.size < n_fft:
+            return {
+                "total_energy": 0.0,
+                "high_freq_fraction": 0.0,
+                "low_freq_ratio": 0.0,
+                "low_mid_ratio": 0.0,
+                "mid_high_ratio": 0.0,
+                "flatness_high": 1.0,
+                "spectral_slope": 0.0,
+                "avg_power": np.zeros(n_fft // 2 + 1, dtype=np.float64),
+            }
+
+        n_steps = (zero_mean_samples.size - n_fft) // hop + 1
+        hann = 0.5 * (1.0 - np.cos(2.0 * np.pi * np.arange(n_fft) / n_fft))
+        frames = np.lib.stride_tricks.sliding_window_view(zero_mean_samples, n_fft)[::hop][:n_steps]
+        specs = np.fft.rfft(frames.astype(np.float64) * hann, axis=1)
+        powers = specs.real ** 2 + specs.imag ** 2
+        avg_power = np.sum(powers, axis=0) / (max(1, n_steps) * float(n_fft))
+        freqs = np.fft.rfftfreq(n_fft, 1.0 / sr)
+
+        m_total = (freqs >= 50.0) & (freqs <= 10000.0)
+        m_low = (freqs >= 50.0) & (freqs <= 300.0)
+        m_low_mid = (freqs >= 100.0) & (freqs <= 1500.0)
+        m_high = (freqs >= 4000.0) & (freqs <= 10000.0)
+        m_mid_high = (freqs >= 1000.0) & (freqs <= 10000.0)
+
+        acc_total = float(np.sum(avg_power[m_total]))
+        denom = max(acc_total, 1e-12)
+        high_frac = float(np.sum(avg_power[m_high]) / denom) if acc_total > 1e-12 else 0.0
+        low_ratio = float(np.sum(avg_power[m_low]) / denom) if acc_total > 1e-12 else 0.0
+        low_mid_ratio = float(np.sum(avg_power[m_low_mid]) / denom) if acc_total > 1e-12 else 0.0
+        mid_high_ratio = float(np.sum(avg_power[m_mid_high]) / denom) if acc_total > 1e-12 else 0.0
+
+        p_high = avg_power[m_high] + 1e-12
+        if p_high.size > 0 and float(np.mean(p_high)) > 0.0:
+            flatness_high = float(np.clip(np.exp(np.mean(np.log(p_high))) / np.mean(p_high), 0.0, 1.0))
+        else:
+            flatness_high = 1.0
+
+        m_slope = (freqs >= 100.0) & (freqs <= 4000.0)
+        if int(np.sum(m_slope)) > 8:
+            log_f = np.log(freqs[m_slope])
+            log_p = np.log(avg_power[m_slope] + 1e-12)
+            slope, _, _, _, _ = scipy.stats.linregress(log_f, log_p)
+            spectral_slope = float(slope)
+        else:
+            spectral_slope = 0.0
+
+        return {
+            "total_energy": acc_total,
+            "high_freq_fraction": high_frac,
+            "low_freq_ratio": low_ratio,
+            "low_mid_ratio": low_mid_ratio,
+            "mid_high_ratio": mid_high_ratio,
+            "flatness_high": flatness_high,
+            "spectral_slope": spectral_slope,
+            "avg_power": avg_power,
+        }
+
+    def is_coil_whine(
+        self,
+        tensor: Union[np.ndarray, torch.Tensor],
+        _feats: Optional[Dict[str, float]] = None
+    ) -> Tuple[bool, str]:
         """
         Zwraca True, jeśli sygnał wykazuje cechy wąskopasmowego pisku przetwornicy PWM (GPU Coil Whine).
         """
-        feats = self.compute_features(tensor)
-        # Empirycznie zweryfikowane progi: coil whine ma brak mikrotransjentów, b. wysoką stabilność czasową i koncentrację
+        feats = _feats if _feats is not None else self.compute_features(tensor)
         is_narrowband = feats["narrowband_ratio"] > 0.22
         is_temporally_stable = feats["temporal_stability"] > 0.93
         low_transients = feats["transient_density"] < 0.012
@@ -150,11 +243,15 @@ class DSPAdversarialGuard:
             return True, reason
         return False, ""
 
-    def is_periodic_metronome(self, tensor: Union[np.ndarray, torch.Tensor]) -> Tuple[bool, str]:
+    def is_periodic_metronome(
+        self,
+        tensor: Union[np.ndarray, torch.Tensor],
+        _feats: Optional[Dict[str, float]] = None
+    ) -> Tuple[bool, str]:
         """
         Zwraca True, jeśli sygnał to idealnie regularny syntetyczny metronom (CV < 0.005, spójność widmowa > 0.96).
         """
-        feats = self.compute_features(tensor)
+        feats = _feats if _feats is not None else self.compute_features(tensor)
         has_regular_clicks = (feats["num_events"] >= 3) and (feats["inter_event_cv"] < 0.005)
         has_spectral_consistency = feats["event_spectral_consistency"] > 0.96
 
@@ -168,58 +265,49 @@ class DSPAdversarialGuard:
         tensor: Union[np.ndarray, torch.Tensor],
         waveform: Optional[np.ndarray] = None,
         sr: int = TARGET_SR,
+        _feats: Optional[Dict[str, float]] = None,
+        _bands: Optional[Dict[str, Any]] = None,
+        _transient_count: Optional[int] = None,
     ) -> Tuple[bool, str]:
         """
         Zwraca True, jeśli sygnał reprezentuje ciągły szum aerodynamiczny (wentylatory PC, turbiny, odkurzacz)
         o opadającym widmie 1/f i gaussowskiej kurtozie, bez transjentów mechanicznych HDD.
         """
-        # Jeśli dostarczono surowy chunk audio 1D (np. 66150 próbek)
-        if waveform is not None and len(waveform) >= 1024:
-            chunk = np.asarray(waveform, dtype=np.float32)
-            rms = float(np.sqrt(np.mean(chunk ** 2)))
+        if waveform is not None and len(waveform) >= 2048:
+            chunk, rms = self._sanitize_zero_mean(waveform)
             if rms < 0.002:
                 return False, ""
 
             peak = float(np.max(np.abs(chunk)))
             crest = peak / max(rms, 1e-12)
             kurt = float(scipy.stats.kurtosis(chunk, fisher=False))
+            tr_count = _transient_count if _transient_count is not None else self._count_transient_peaks(chunk, sr=sr)
 
-            # Analiza widmowa FFT
-            fft = np.abs(np.fft.rfft(chunk))
-            freqs = np.fft.rfftfreq(len(chunk), 1.0 / sr)
-
-            mask_slope = (freqs >= 100) & (freqs <= 4000)
-            if np.sum(mask_slope) > 8:
-                log_f = np.log(freqs[mask_slope])
-                log_p = np.log(fft[mask_slope] ** 2 + 1e-12)
-                slope, _, r_val, _, _ = scipy.stats.linregress(log_f, log_p)
-            else:
-                slope = 0.0
-
-            total_energy = np.sum(fft ** 2) + 1e-12
-            high_freq_ratio = float(np.sum(fft[freqs > 4000] ** 2) / total_energy)
-
-            # Safety Veto - jeśli sygnał ma ostre uderzenia lub wysoką energię tarcia >4kHz, to NIE jest wentylator!
-            if crest > 6.5 or kurt > 6.0:
-                return False, ""
-            if high_freq_ratio > 0.15:
-                return False, ""
-            mid_high_energy_ratio = float(np.sum(fft[freqs >= 1000] ** 2) / total_energy)
-            if mid_high_energy_ratio > 0.50:
+            if crest >= 4.2 or tr_count >= 1 or kurt >= 4.5:
                 return False, ""
 
-            # Pozytywne kryterium szumu aerodynamicznego (spadek 1/f i quasigaussowska kurtoza)
-            # Prawdziwe wentylatory komputerowe mają nachylenie slope <= -1.80 (średnio -2.29)
-            # oraz brak ostrych transjentów mechanicznych HDD (crest < 4.2).
-            if slope < -1.80 and kurt < 4.5 and crest < 4.2:
-                reason = f"Aerodynamic fan/turbulence (slope={slope:.2f}, kurtosis={kurt:.2f}, crest={crest:.2f}, high_freq={high_freq_ratio*100:.1f}%)"
+            bands = _bands if _bands is not None else self._compute_spectral_bands(chunk, sr=sr)
+            if bands["total_energy"] < 1e-12:
+                return False, ""
+
+            high_ratio = bands["high_freq_fraction"]
+            mid_high_ratio = bands["mid_high_ratio"]
+            low_mid_ratio = bands["low_mid_ratio"]
+            slope = bands["spectral_slope"]
+
+            if high_ratio > 0.15 or mid_high_ratio > 0.50:
+                return False, ""
+
+            if slope <= -1.80 or (low_mid_ratio > 0.70 and high_ratio < 0.04 and crest < 4.0):
+                reason = f"Aerodynamic fan/turbulence (slope={slope:.2f}, kurtosis={kurt:.2f}, crest={crest:.2f}, high_freq={high_ratio*100:.1f}%)"
                 return True, reason
+            # Brak fall-through do proxy Mel, gdy dostarczono surowy waveform
+            return False, ""
 
-        # Proxy fallback z tensora mel (jeśli brak surowego waveformu)
-        feats = self.compute_features(tensor)
+        # Proxy fallback z tensora mel wyłącznie wtedy, gdy brak surowego waveformu
+        feats = _feats if _feats is not None else self.compute_features(tensor)
         mel = self._prepare_mel_matrix(tensor)  # (128, 259)
-        # Opadanie widma po osi Mel
-        mel_mean = np.mean(mel, axis=1)  # (128,)
+        mel_mean = np.mean(mel, axis=1)
         mel_bins = np.arange(len(mel_mean))
         slope_proxy, _, _, _, _ = scipy.stats.linregress(mel_bins[10:90], mel_mean[10:90])
 
@@ -234,25 +322,21 @@ class DSPAdversarialGuard:
         tensor: Union[np.ndarray, torch.Tensor],
         waveform: Optional[np.ndarray] = None,
         sr: int = TARGET_SR,
+        _bands: Optional[Dict[str, Any]] = None,
     ) -> Tuple[bool, str]:
         """
-        Zwraca True, jeśli sygnał wykazuje nienaturalne przesterowanie toru mikrofonowego (Hard Clipping / Flat-Tops)
-        lub silne zniekształcenia harmoniczne (THD comb), które sieć 2D CNN mylnie interpretuje jako scratching.
-        Chroni autentyczne uszkodzenia HDD (gdzie Crest Factor > 3.2 i szerokopasmowe tarcie > 4 kHz).
+        Zwraca True, jeśli sygnał wykazuje nienaturalne przesterowanie toru mikrofonowego (Hard Clipping / Flat-Tops).
         """
         if waveform is not None and len(waveform) >= 1024:
-            chunk = np.asarray(waveform, dtype=np.float32)
-            rms = float(np.sqrt(np.mean(chunk ** 2)))
+            chunk, rms = self._sanitize_zero_mean(waveform)
             if rms < 0.002:
                 return False, ""
 
             peak = float(np.max(np.abs(chunk)))
-            # Wymóg minimalnej amplitudy bezwzględnej nasycenia przetwornika ADC (peak >= 0.35)
             if peak < 0.35:
                 return False, ""
 
             crest = peak / max(rms, 1e-12)
-
             is_rail = np.abs(chunk) >= (0.985 * peak)
             diff = np.diff(np.concatenate(([0], is_rail.astype(np.int8), [0])))
             starts = np.where(diff == 1)[0]
@@ -261,37 +345,18 @@ class DSPAdversarialGuard:
             max_run = int(np.max(run_lengths))
             clip_ratio = float(np.mean(is_rail))
 
-            # Analiza widmowa powyżej 4 kHz (badanie czy wysokie częstotliwości to szum tarcia, czy grzebień harmoniczny THD)
-            fft = np.abs(np.fft.rfft(chunk))
-            freqs = np.fft.rfftfreq(len(chunk), 1.0 / sr)
-            mask_high = (freqs >= 4000) & (freqs <= 10000)
-            power_high = (fft[mask_high] ** 2) + 1e-12
-            geom_mean = np.exp(np.mean(np.log(power_high)))
-            arith_mean = np.mean(power_high)
-            flatness_high = float(geom_mean / arith_mean)
+            bands = _bands if _bands is not None else self._compute_spectral_bands(chunk, sr=sr)
+            flatness_high = bands["flatness_high"]
+            high_e_frac = bands["high_freq_fraction"]
 
-            # Safety Veto dla autentycznego uszkodzenia HDD oraz Smart Clipping Bypass:
-            # Prawdziwe tarcie głowic o talerz (scratching) lub uderzenia (clicking)
-            # posiadają wysoką dynamikę impulsową (Crest > 3.2) oraz szerokopasmowe widmo tarcia (flatness > 0.18).
-            # Jeśli Crest >= 4.5 oraz energia > 4 kHz > 18%, przesterowanie jest bezpośrednim dowodem Crash Stop.
-            total_e = float(np.sum(fft ** 2) + 1e-12)
-            high_e_frac = float(np.sum(fft[freqs >= 4000] ** 2) / total_e)
             if crest >= 4.5 and high_e_frac > 0.18:
-                return False, ""  # Smart Clipping Bypass - autentyczna katastrofalna kolizja głowicy
+                return False, ""
 
             if crest >= 3.2 and flatness_high > 0.18 and clip_ratio < 0.05:
                 return False, ""
 
-            # Kryterium 1: Twarde obcięcie fali (Hard Clipping)
-            # Wymaga płaskich wierzchołków (max_run >= 3) ORAZ niskiej płaskości widmowej flatness_high < 0.08,
-            # dzięki czemu czysta sinusoida o peak >= 0.35 nie wyzwala fałszywego przesterowania.
             if max_run >= 3 and (clip_ratio > 0.02 or crest < 2.5) and flatness_high < 0.08:
                 reason = f"Microphone hard clipping (clip_ratio={clip_ratio*100:.1f}%, max_run={max_run}, crest={crest:.2f}, flatness_high={flatness_high:.4f})"
-                return True, reason
-
-            # Kryterium 2: Niskodynamiczny ton przesterowany z płaskimi szczytami (Crest < 2.0 i grzebień harmoniczny THD)
-            if max_run >= 3 and crest < 2.0 and flatness_high < 0.05:
-                reason = f"Distorted tone / harmonic comb (crest={crest:.2f}, flatness_high={flatness_high:.4f})"
                 return True, reason
 
         return False, ""
@@ -301,32 +366,34 @@ class DSPAdversarialGuard:
         tensor: Union[np.ndarray, torch.Tensor],
         waveform: Optional[np.ndarray] = None,
         sr: int = TARGET_SR,
+        _feats: Optional[Dict[str, float]] = None,
+        _bands: Optional[Dict[str, Any]] = None,
+        _transient_count: Optional[int] = None,
     ) -> Tuple[bool, str]:
         """
-        Zwraca True, jeśli sygnał reprezentuje ciągły szum obracających się talerzy dysku enterprise (10k / 15k RPM)
-        o stabilnych, ostrych harmonicznych obrotowych (166.7 Hz lub 250 Hz) na uśrednionym widmie Welcha
-        oraz niskim udziale tarcia wysokoczęstotliwościowego (> 4 kHz), bez fałszywego wyzwalania na szumie białym.
+        Zwraca True, jeśli sygnał reprezentuje ciągły szum obracających się talerzy dysku enterprise (10k / 15k RPM).
         """
-        feats = self.compute_features(tensor)
+        feats = _feats if _feats is not None else self.compute_features(tensor)
         if feats["temporal_stability"] < 0.80 or feats["transient_density"] > 0.12:
             return False, ""
 
-        if waveform is not None and len(waveform) >= 1024:
-            chunk = np.asarray(waveform, dtype=np.float32)
-            chunk = chunk - np.mean(chunk)
-            rms = float(np.sqrt(np.mean(chunk ** 2)))
+        if waveform is not None and len(waveform) >= 4096:
+            chunk, rms = self._sanitize_zero_mean(waveform)
             if rms < 0.002:
+                return False, ""
+
+            tr_count = _transient_count if _transient_count is not None else self._count_transient_peaks(chunk, sr=sr)
+            if tr_count > 8:
+                return False, ""
+
+            bands = _bands if _bands is not None else self._compute_spectral_bands(chunk, sr=sr)
+            if bands["high_freq_fraction"] > 0.12:
                 return False, ""
 
             from ml.rpm_harmonics_analyzer import compute_high_res_spectrum, verify_temporal_pitch_stationarity
 
             freqs, spec = compute_high_res_spectrum(chunk, sr=sr, n_fft=4096)
-            total_e = float(np.sum(spec ** 2) + 1e-12)
-            high_freq_ratio = float(np.sum(spec[freqs >= 4000] ** 2) / total_e)
-            if high_freq_ratio > 0.12:
-                return False, ""
 
-            # Sprawdzenie ostrych harmonicznych 10k RPM (~166.7 Hz) i 15k RPM (~250 Hz)
             for f_cand in [166.7, 250.0]:
                 m_f0 = (freqs >= f_cand - 6.0) & (freqs <= f_cand + 6.0)
                 m_f0_bg = (freqs >= f_cand - 25.0) & (freqs <= f_cand + 25.0) & ~m_f0
@@ -359,21 +426,18 @@ class DSPAdversarialGuard:
         tensor: Union[np.ndarray, torch.Tensor],
         waveform: Optional[np.ndarray] = None,
         sr: int = TARGET_SR,
+        _bands: Optional[Dict[str, Any]] = None,
     ) -> Tuple[bool, str]:
         """
-        Zwraca True, jeśli sygnał reprezentuje głośny szum otoczenia miejskiego / ruchu ulicznego
-        o dominacji energii w paśmie basowym < 300 Hz (> 75%) i znikomej energii wysokiej > 4 kHz (< 3.5%).
+        Zwraca True, jeśli sygnał reprezentuje głośny szum otoczenia miejskiego / ruchu ulicznego (50-300 Hz > 75%, >4kHz < 3.5%).
         """
-        if waveform is not None and len(waveform) >= 1024:
-            chunk = np.asarray(waveform, dtype=np.float32)
-            rms = float(np.sqrt(np.mean(chunk ** 2)))
+        if waveform is not None and len(waveform) >= 2048:
+            chunk, rms = self._sanitize_zero_mean(waveform)
             if rms < 0.002:
                 return False, ""
-            fft = np.abs(np.fft.rfft(chunk))
-            freqs = np.fft.rfftfreq(len(chunk), 1.0 / sr)
-            total_e = np.sum(fft ** 2) + 1e-12
-            p_sub300 = float(np.sum(fft[freqs < 300] ** 2) / total_e)
-            p_over4k = float(np.sum(fft[freqs > 4000] ** 2) / total_e)
+            bands = _bands if _bands is not None else self._compute_spectral_bands(chunk, sr=sr)
+            p_sub300 = bands["low_freq_ratio"]
+            p_over4k = bands["high_freq_fraction"]
 
             if p_sub300 > 0.75 and p_over4k < 0.035:
                 reason = f"City/Traffic ambient noise (sub300={p_sub300*100:.1f}%, over4k={p_over4k*100:.2f}%)"
@@ -386,186 +450,142 @@ class DSPAdversarialGuard:
         tensor: Union[np.ndarray, torch.Tensor],
         waveform: Optional[np.ndarray] = None,
         rpm_result: Optional[Dict[str, Any]] = None,
+        sr: int = TARGET_SR,
     ) -> Tuple[np.ndarray, bool, str]:
         """
-        Weryfikuje predykcję modelu. Jeśli wykryto fałszywy alarm adwersarialny,
-        bezpiecznie przekierowuje wynik do klasy 'normal' z wysokim zaufaniem.
-        Integruje analizę fizyczną RPM i harmonicznych stojana (ml/rpm_harmonics_analyzer.py).
+        Weryfikuje predykcję modelu (parytet z DspPhysicalGuard.java):
+        stosuje bramkę ciszy oraz 3 kumulatywne weta per klasa (clicking, scratching, beeping).
         """
         if isinstance(probs, torch.Tensor):
-            p = probs.detach().cpu().numpy().flatten()
+            p = probs.detach().cpu().numpy().flatten().astype(np.float32)
         else:
             p = np.array(probs, dtype=np.float32).flatten()
-
-        # Opcjonalna automatyczna integracja z analizą RPM / pisków stojana
-        if rpm_result is None and waveform is not None and len(waveform) >= 1024:
-            try:
-                from rpm_harmonics_analyzer import analyze_frequency_peaks
-                rpm_result = analyze_frequency_peaks(waveform, sr=TARGET_SR)
-            except Exception:
-                rpm_result = None
-
-        has_normal_rotation = bool(rpm_result.get("has_rotation", False)) if rpm_result else False
-        has_stall_tone = bool(rpm_result.get("has_stall_beep", False) and rpm_result.get("stall_beep_freq_hz", 0.0) >= 1050.0) if rpm_result else False
-        is_strong_stall_tone = has_stall_tone and not has_normal_rotation
-
-        is_cw, reason_cw = self.is_coil_whine(tensor)
-        is_metro, reason_metro = self.is_periodic_metronome(tensor)
-        is_fan, reason_fan = self.is_aerodynamic_fan(tensor, waveform=waveform)
-        is_clip, reason_clip = self.is_microphone_clipped_or_distorted(tensor, waveform=waveform)
-        is_city, reason_city = self.is_city_traffic_noise(tensor, waveform=waveform)
-        is_ent, reason_ent = self.is_enterprise_spindle_windage(tensor, waveform=waveform)
-        feats = self.compute_features(tensor)
 
         normal_idx = CLASSES.index("normal")
         scratching_idx = CLASSES.index("scratching")
         clicking_idx = CLASSES.index("clicking")
         beeping_idx = CLASSES.index("beeping")
 
-        # 1. Neutralizacja Coil Whine klasyfikowanego jako SCRATCHING
-        if is_cw and p[scratching_idx] > 0.25:
-            new_p = np.copy(p)
-            stolen = new_p[scratching_idx]
-            new_p[scratching_idx] = 0.02
-            new_p[normal_idx] += stolen * 0.98
-            new_p = new_p / np.sum(new_p)
-            return new_p, True, f"Odrzucono fałszywe drapanie (Coil Whine): {reason_cw}"
+        has_waveform = waveform is not None and len(waveform) >= 1024
+        chunk_zm: Optional[np.ndarray] = None
+        rms = 0.0
+        crest_factor = 0.0
+        kurt = 3.0
+        transient_count = 0
+        bands: Optional[Dict[str, Any]] = None
 
-        # 2. Neutralizacja Metronomu klasyfikowanego jako CLICKING / BEEPING
-        if is_metro and (p[clicking_idx] > 0.20 or p[beeping_idx] > 0.20):
-            new_p = np.copy(p)
-            stolen = new_p[clicking_idx] + new_p[beeping_idx]
-            new_p[clicking_idx] = 0.02
-            new_p[beeping_idx] = 0.02
-            new_p[normal_idx] += stolen * 0.96
-            new_p = new_p / np.sum(new_p)
-            return new_p, True, f"Odrzucono fałszywe klikanie (Metronom): {reason_metro}"
+        if has_waveform:
+            chunk_zm, rms = self._sanitize_zero_mean(waveform)
+            if rms < 0.002:
+                silent_probs = np.zeros_like(p, dtype=np.float32)
+                silent_probs[normal_idx] = 1.0
+                return silent_probs, True, f"Cisza / brak sygnału (RMS={rms:.5f} < 0.002)"
 
-        # 3. Neutralizacja Szumu Wentylatorów / Turbin PC klasyfikowanego jako CLICKING / SCRATCHING / BEEPING
-        # Ochrona pisku stojana (beeping): aktywny ton stojana (has_stall_tone) nie jest wetowany przez is_fan.
-        if is_fan:
-            veto_clicking = p[clicking_idx] > 0.15
-            veto_scratching = p[scratching_idx] > 0.15
-            veto_beeping = (not has_stall_tone) and (p[beeping_idx] > 0.15)
-            if veto_clicking or veto_scratching or veto_beeping:
-                new_p = np.copy(p)
-                stolen = 0.0
-                if veto_clicking:
-                    stolen += max(0.0, new_p[clicking_idx] - 0.02)
-                    new_p[clicking_idx] = 0.02
-                if veto_scratching:
-                    stolen += max(0.0, new_p[scratching_idx] - 0.02)
-                    new_p[scratching_idx] = 0.02
-                if veto_beeping:
-                    stolen += max(0.0, new_p[beeping_idx] - 0.02)
-                    new_p[beeping_idx] = 0.02
-                new_p[normal_idx] += stolen
-                new_p = new_p / np.sum(new_p)
-                return new_p, True, f"Odrzucono fałszywy alarm wentylatora/turbiny: {reason_fan}"
+            peak = float(np.max(np.abs(chunk_zm)))
+            crest_factor = peak / max(rms, 1e-12)
+            kurt = float(scipy.stats.kurtosis(chunk_zm, fisher=False))
+            transient_count = self._count_transient_peaks(chunk_zm, sr=sr)
+            bands = self._compute_spectral_bands(chunk_zm, sr=sr)
 
-        # 4. Neutralizacja Przesterowania Toru Mikrofonu / THD
-        # Ochrona pisku stojana (beeping): silny, wąskopasmowy ton stojana (1050-3500 Hz) bez rotacji wrzeciona
-        # NIE jest wetowany samym przesterowaniem!
-        if is_clip:
-            veto_scratching = p[scratching_idx] > 0.15
-            veto_clicking = p[clicking_idx] > 0.15
-            veto_beeping = (not is_strong_stall_tone) and (p[beeping_idx] > 0.15)
-            if veto_scratching or veto_clicking or veto_beeping:
-                new_p = np.copy(p)
-                stolen = 0.0
-                if veto_scratching:
-                    stolen += new_p[scratching_idx] - 0.01
-                    new_p[scratching_idx] = 0.01
-                if veto_clicking:
-                    stolen += new_p[clicking_idx] - 0.01
-                    new_p[clicking_idx] = 0.01
-                if veto_beeping:
-                    stolen += new_p[beeping_idx] - 0.01
-                    new_p[beeping_idx] = 0.01
-                new_p[normal_idx] += stolen
-                new_p = new_p / np.sum(new_p)
-                return new_p, True, f"Odrzucono fałszywy alarm przesterowania mikrofonu: {reason_clip}"
+        # Opcjonalna automatyczna integracja z analizą RPM / pisków stojana (czysty import pakietowy)
+        if rpm_result is None and has_waveform:
+            from ml.rpm_harmonics_analyzer import analyze_frequency_peaks
+            rpm_result = analyze_frequency_peaks(chunk_zm, sr=sr)
 
-        # 5. Neutralizacja Szumu Miasta / Ruchu Ulicznego (dominacja pasma < 300 Hz)
-        if is_city:
-            if waveform is not None and len(waveform) > 0:
-                w_arr = np.asarray(waveform, dtype=np.float32)
-                w_rms = max(float(np.sqrt(np.mean(w_arr ** 2))), 1e-12)
-                crest_val = float(np.max(np.abs(w_arr))) / w_rms
-                kurt_val = float(scipy.stats.kurtosis(w_arr, fisher=False))
-                fft_c = np.abs(np.fft.rfft(w_arr))
-                freqs_c = np.fft.rfftfreq(len(w_arr), 1.0 / TARGET_SR)
-                over4k_val = float(np.sum(fft_c[freqs_c > 4000] ** 2) / (np.sum(fft_c ** 2) + 1e-12))
-            else:
-                crest_val = 0.0
-                kurt_val = 0.0
-                over4k_val = 0.0
-            veto_scratching = (p[scratching_idx] > 0.15) and (p[scratching_idx] < 0.40)
-            veto_clicking = (p[clicking_idx] > 0.15) and (
-                crest_val < 4.0 or (crest_val < 5.0 and kurt_val < 4.5 and over4k_val < 0.005)
+        has_normal_rotation = bool(rpm_result.get("has_rotation", False)) if rpm_result else False
+        has_stall_tone = bool(rpm_result.get("has_stall_beep", False) and rpm_result.get("stall_beep_freq_hz", 0.0) >= 1050.0) if rpm_result else False
+        is_strong_stall_tone = has_stall_tone and not has_normal_rotation
+
+        feats = self.compute_features(tensor)
+        is_cw, reason_cw = self.is_coil_whine(tensor, _feats=feats)
+        is_metro, reason_metro = self.is_periodic_metronome(tensor, _feats=feats)
+        is_fan, reason_fan = self.is_aerodynamic_fan(
+            tensor, waveform=chunk_zm, sr=sr, _feats=feats, _bands=bands, _transient_count=transient_count
+        )
+        is_clip, reason_clip = self.is_microphone_clipped_or_distorted(
+            tensor, waveform=chunk_zm, sr=sr, _bands=bands
+        )
+        is_city, reason_city = self.is_city_traffic_noise(
+            tensor, waveform=chunk_zm, sr=sr, _bands=bands
+        )
+        is_ent = False
+        reason_ent = ""
+        if p[scratching_idx] > 0.25 and p[scratching_idx] > max(p[clicking_idx], p[beeping_idx]):
+            is_ent, reason_ent = self.is_enterprise_spindle_windage(
+                tensor, waveform=chunk_zm, sr=sr, _feats=feats, _bands=bands, _transient_count=transient_count
             )
-            veto_beeping = (not has_stall_tone) and (p[beeping_idx] > 0.15)
-            if veto_scratching or veto_clicking or veto_beeping:
-                new_p = np.copy(p)
-                stolen = 0.0
-                if veto_scratching:
-                    stolen += new_p[scratching_idx] - 0.01
-                    new_p[scratching_idx] = 0.01
-                if veto_clicking:
-                    stolen += new_p[clicking_idx] - 0.01
-                    new_p[clicking_idx] = 0.01
-                if veto_beeping:
-                    stolen += new_p[beeping_idx] - 0.01
-                    new_p[beeping_idx] = 0.01
-                new_p[normal_idx] += stolen
-                new_p = new_p / np.sum(new_p)
-                return new_p, True, f"Odrzucono fałszywy alarm szumu miejskiego: {reason_city}"
 
-        # 5b. Weto BEEPING przy potwierdzonej prawidłowej rotacji silnika
-        # Wirujący dysk nie może mieć zablokowanego stojana (beeping)!
-        if has_normal_rotation and p[beeping_idx] > 0.15:
-            new_p = np.copy(p)
+        high_freq_frac = bands["high_freq_fraction"] if bands is not None else 0.0
+        smart_clipping_bypass = has_waveform and (crest_factor >= 4.5 and high_freq_frac > 0.18)
+        effective_clipping_veto = is_clip and not smart_clipping_bypass
+
+        new_p = np.copy(p)
+        reasons = []
+        triggered = False
+
+        # WETO 1: CLICKING (parytet z DspPhysicalGuard.java + Fala 4c)
+        if has_waveform:
+            has_clicking_transients = (crest_factor >= 4.2 and transient_count >= 1) or (
+                crest_factor >= 3.2 and transient_count >= 2
+            )
+            city_click_false_alarm = is_city and (
+                crest_factor < 4.0 or (crest_factor < 5.0 and kurt < 4.5 and high_freq_frac < 0.005)
+            )
+            veto_clicking_cond = (
+                (not has_clicking_transients)
+                or is_fan
+                or is_metro
+                or effective_clipping_veto
+                or city_click_false_alarm
+            )
+        else:
+            veto_clicking_cond = is_fan or is_metro
+
+        if veto_clicking_cond and new_p[clicking_idx] > 0.05:
+            triggered = True
+            stolen = new_p[clicking_idx] - 0.01
+            new_p[clicking_idx] = 0.01
+            new_p[normal_idx] += stolen
+            detail = reason_fan if is_fan else (reason_metro if is_metro else (reason_clip if effective_clipping_veto else (reason_city if is_city else f"CF={crest_factor:.2f}, transients={transient_count}")))
+            reasons.append(f"Odrzucono klikanie ({detail})")
+
+        # WETO 2: SCRATCHING (parytet z DspPhysicalGuard.java)
+        veto_scratching_cond = (
+            effective_clipping_veto
+            or is_cw
+            or is_ent
+            or (is_city and new_p[scratching_idx] < 0.40)
+            or (is_fan and (not has_waveform or high_freq_frac < 0.15))
+        )
+        if veto_scratching_cond and new_p[scratching_idx] > 0.05:
+            triggered = True
+            stolen = new_p[scratching_idx] - 0.01
+            new_p[scratching_idx] = 0.01
+            new_p[normal_idx] += stolen
+            detail = reason_cw if is_cw else (reason_ent if is_ent else (reason_fan if is_fan else (reason_clip if effective_clipping_veto else reason_city)))
+            reasons.append(f"Odrzucono drapanie ({detail})")
+
+        # WETO 3: BEEPING (parytet z DspPhysicalGuard.java:401-417)
+        veto_beeping_cond = (
+            has_normal_rotation
+            or ((not has_stall_tone) and is_fan)
+            or is_metro
+            or ((not is_strong_stall_tone) and effective_clipping_veto)
+            or ((not has_stall_tone) and is_city)
+        )
+        if veto_beeping_cond and new_p[beeping_idx] > 0.05:
+            triggered = True
             stolen = new_p[beeping_idx] - 0.01
             new_p[beeping_idx] = 0.01
             new_p[normal_idx] += stolen
-            new_p = new_p / np.sum(new_p)
-            return new_p, True, "Odrzucono fałszywy pisk stojana (Potwierdzona prawidłowa rotacja wrzeciona HDD)"
+            detail = "Potwierdzona rotacja RPM" if has_normal_rotation else (reason_fan if is_fan else (reason_metro if is_metro else (reason_clip if effective_clipping_veto else reason_city)))
+            reasons.append(f"Odrzucono pisk stojana ({detail})")
 
-        # 5. Neutralizacja fałszywego klikania bez transjentów (Zero-transient false clicking)
-        # Fizyczny Click of Death wymaga uderzeń pozycjonera (num_events >= 2).
-        if waveform is not None and len(waveform) >= 1024:
-            if p[clicking_idx] > 0.20 and feats["num_events"] == 0 and feats["transient_density"] == 0.0:
-                peak_w = float(np.max(np.abs(waveform)))
-                rms_w = float(np.sqrt(np.mean(waveform ** 2)))
-                crest_w = peak_w / max(rms_w, 1e-12)
+        if not triggered:
+            return p, False, ""
 
-                # Bezpiecznik maskowania: jeśli w sygnale występuje wysoka dynamika impulsowa (zamaskowany click), zachowaj klikanie!
-                if crest_w <= 7.0:
-                    fft_t = np.abs(np.fft.rfft(waveform))
-                    freqs_t = np.fft.rfftfreq(len(waveform), 1.0 / TARGET_SR)
-                    mid_high = float(np.sum(fft_t[freqs_t >= 1000] ** 2) / (np.sum(fft_t ** 2) + 1e-12))
-                    if mid_high > 0.50:
-                        new_p = np.copy(p)
-                        stolen = new_p[clicking_idx]
-                        new_p[clicking_idx] = 0.02
-                        new_p[scratching_idx] += stolen * 0.98
-                        new_p = new_p / np.sum(new_p)
-                        return new_p, True, f"Przekierowano do drapania (Tarcie powierzchniowe bez kliknięć: mid_high={mid_high*100:.1f}%)"
-                    elif crest_w < 6.5:
-                        new_p = np.copy(p)
-                        stolen = new_p[clicking_idx]
-                        new_p[clicking_idx] = 0.02
-                        new_p[normal_idx] += stolen * 0.98
-                        new_p = new_p / np.sum(new_p)
-                        return new_p, True, "Odrzucono fałszywe klikanie (Brak fizycznych impulsów / transjentów: num_events=0)"
-
-        # 6. Neutralizacja szumu aerodynamicznego obrotu talerzy enterprise 10k/15k RPM
-        if is_ent and p[scratching_idx] > max(p[clicking_idx], p[beeping_idx]) and p[scratching_idx] > 0.25:
-            new_p = np.copy(p)
-            stolen = new_p[scratching_idx]
-            new_p[scratching_idx] = 0.02
-            new_p[normal_idx] += stolen * 0.98
-            new_p = new_p / np.sum(new_p)
-            return new_p, True, f"Odrzucono fałszywe drapanie (Enterprise Spindle Windage): {reason_ent}"
-
-        return p, False, ""
+        new_p = np.where(np.isfinite(new_p), np.maximum(new_p, 0.0), 0.0)
+        total_sum = float(np.sum(new_p))
+        if total_sum > 1e-8:
+            new_p = new_p / total_sum
+        return new_p.astype(np.float32), True, "; ".join(reasons)

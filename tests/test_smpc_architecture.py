@@ -66,6 +66,7 @@ if str(PROJECT_ROOT / "ml") not in sys.path:
 from ml.model_cnn import build_hdd_cnn_model, AcousticHddSentinelCNN
 from ml.dataset_pytorch import (
     calibrate_open_set_prototypes,
+    calibrate_normal_logit_bias,
     extract_recording_key_from_npy,
     create_pytorch_dataloaders,
     SpecAugmentPyTorch,
@@ -73,6 +74,8 @@ from ml.dataset_pytorch import (
 from ml.train_cnn import (
     SubCenterArcMarginLoss,
     compute_orthogonality_loss,
+    compute_inter_class_separation_loss,
+    max_inter_class_prototype_cosine,
     spherical_kmeans,
     train_one_epoch,
     evaluate_epoch,
@@ -84,6 +87,8 @@ from ml.hdd_audio_encoder import TARGET_SR, split_files, extract_recording_group
 class TestSmpcArchitecture(unittest.TestCase):
 
     def setUp(self):
+        np.random.seed(42)
+        torch.manual_seed(42)
         self.device = torch.device("cpu")
         self.model = build_hdd_cnn_model(num_classes=4, dropout_rate=0.2).to(self.device)
 
@@ -167,7 +172,7 @@ class TestSmpcArchitecture(unittest.TestCase):
         self.assertFalse(torch.isnan(cos_sims.grad).any())
 
     def test_compute_orthogonality_loss(self):
-        """Weryfikuje regularyzację ortogonalności sub-centrów (zapobieganie kolapsowi)."""
+        """Weryfikuje regularyzację ortogonalności sub-centrów (domyślne reduction='mean', M=2,3,4 i 'sum')."""
         K, D = 3, 128
 
         # Przypadek 1: Idealnie ortogonalne wektory (dot_product = 0.0 <= 0.30)
@@ -177,13 +182,22 @@ class TestSmpcArchitecture(unittest.TestCase):
         loss_zero = compute_orthogonality_loss(w_ortho, threshold=0.30)
         self.assertEqual(loss_zero.item(), 0.0)
 
-        # Przypadek 2: Skolapsowane wektory (dot_product = 1.0 > 0.30)
-        w_collinear = torch.zeros(K, 2, D)
-        w_collinear[:, 0, 0] = 1.0
-        w_collinear[:, 1, 0] = 1.0
-        loss_penalized = compute_orthogonality_loss(w_collinear, threshold=0.30)
-        expected_penalty = K * (1.0 - 0.30)  # 3 * 0.70 = 2.10
-        self.assertAlmostEqual(loss_penalized.item(), expected_penalty, places=5)
+        # Przypadek 2: Skolapsowane wektory (dot_product = 1.0 > 0.30) -> mean niezmiennicze względem M=2, 3, 4
+        expected_mean = 1.0 - 0.30
+        for m in (2, 3, 4):
+            w_collinear = torch.zeros(K, m, D)
+            w_collinear[:, :, 0] = 1.0
+            loss_default = compute_orthogonality_loss(w_collinear, threshold=0.30)
+            loss_mean = compute_orthogonality_loss(w_collinear, threshold=0.30, reduction="mean")
+            self.assertAlmostEqual(loss_default.item(), expected_mean, places=5)
+            self.assertAlmostEqual(loss_mean.item(), expected_mean, places=5)
+
+            loss_sum = compute_orthogonality_loss(w_collinear, threshold=0.30, reduction="sum")
+            num_pairs = K * m * (m - 1) / 2.0
+            self.assertAlmostEqual(loss_sum.item(), num_pairs * expected_mean, places=5)
+
+        with self.assertRaises(ValueError):
+            compute_orthogonality_loss(w_ortho, threshold=0.30, reduction="invalid")
 
     def test_spherical_kmeans_clustering(self):
         """Weryfikuje sferyczny algorytm K-Means generujący M znormalizowanych podcentrów."""
@@ -216,6 +230,43 @@ class TestSmpcArchitecture(unittest.TestCase):
         res_noise = sentinel.diagnose_chunk(white_noise)
         self.assertFalse(res_noise["is_anomaly"])
         self.assertIn(res_noise["decision"], ["ambient_pc", "normal"])
+
+        # 2. Weryfikacja Gałęzi D dla dodatniego oraz ujemnego dopasowania kosinusowego SMPC
+        from unittest.mock import patch
+        t_axis = np.linspace(0, 3.0, int(3.0 * TARGET_SR), endpoint=False)
+        impulsive_scrape = (0.05 * np.sin(2 * np.pi * 1200.0 * t_axis) * np.exp(-((t_axis % 0.25) * 40.0))).astype(np.float32)
+        fake_no_rot = {
+            "status": "ANALYZED",
+            "has_rotation": False,
+            "detected_rpm": None,
+            "rpm_nominal": None,
+            "rpm_confidence": 0.0,
+            "rpm_details": {},
+            "has_stall_beep": False,
+            "stall_beep_freq_hz": None,
+        }
+        high_scratch_probs = torch.tensor([[0.01, 0.02, 0.02, 0.95]], dtype=torch.float32)
+        fake_feat = torch.ones((1, 128), dtype=torch.float32)
+
+        with patch("ml.hybrid_acoustic_sentinel.analyze_frequency_peaks", return_value=fake_no_rot), \
+             patch.object(sentinel.dsp_guard, "protect_and_sanitize_predictions", return_value=(high_scratch_probs[0].numpy(), False, "")), \
+             patch.object(sentinel.cnn_model, "forward", return_value=high_scratch_probs), \
+             patch.object(sentinel.cnn_model, "extract_features", return_value=fake_feat), \
+             patch.object(sentinel.cnn_model, "compute_smpc_cosine_similarities", return_value=torch.tensor([[0.10, 0.10, 0.85]])), \
+             patch.object(sentinel.cnn_model, "fault_thresholds", torch.tensor([0.45, 0.45, 0.40])):
+            res_pos = sentinel.diagnose_chunk(impulsive_scrape)
+        self.assertTrue(res_pos["is_anomaly"])
+        self.assertEqual(res_pos["decision"], "scratching")
+
+        with patch("ml.hybrid_acoustic_sentinel.analyze_frequency_peaks", return_value=fake_no_rot), \
+             patch.object(sentinel.dsp_guard, "protect_and_sanitize_predictions", return_value=(high_scratch_probs[0].numpy(), False, "")), \
+             patch.object(sentinel.cnn_model, "forward", return_value=high_scratch_probs), \
+             patch.object(sentinel.cnn_model, "extract_features", return_value=fake_feat), \
+             patch.object(sentinel.cnn_model, "compute_smpc_cosine_similarities", return_value=torch.tensor([[0.10, 0.10, 0.15]])), \
+             patch.object(sentinel.cnn_model, "fault_thresholds", torch.tensor([0.45, 0.45, 0.40])):
+            res_ood = sentinel.diagnose_chunk(impulsive_scrape)
+        self.assertFalse(res_ood["is_anomaly"])
+        self.assertEqual(res_ood["decision"], "ambient_pc")
 
     def test_smpc_embedded_head_forward_and_training_loop(self):
         """Weryfikuje wbudowaną głowicę SMPC (4, M, 128) w forward(), przepływ gradientów oraz train/eval."""
@@ -308,16 +359,16 @@ class TestSmpcArchitecture(unittest.TestCase):
             self.assertGreaterEqual(float(smpc_model.fault_thresholds.min().item()), 0.35 - 1e-6)
             self.assertLessEqual(float(smpc_model.fault_thresholds.max().item()), 0.65 + 1e-6)
 
-            # Test grupowania split_files po kluczu fizycznego nagrania
+            # Test grupowania split_files po kluczu fizycznego nagrania (unikalne ID per klasa)
             cat_dir = tmp_path / "dataset_categorized"
-            for cls in classes:
+            for cls_idx, cls in enumerate(classes):
                 (cat_dir / cls).mkdir(parents=True, exist_ok=True)
-                (cat_dir / cls / "freesound_99999_copyA.wav").write_bytes(b"RIFF")
-                (cat_dir / cls / "freesound_99999_copyB.wav").write_bytes(b"RIFF")
-                (cat_dir / cls / "study_HGST_idle_part1.wav").write_bytes(b"RIFF")
-                (cat_dir / cls / "study_HGST_idle_part2.wav").write_bytes(b"RIFF")
-                (cat_dir / cls / "independent_drive_a.wav").write_bytes(b"RIFF")
-                (cat_dir / cls / "independent_drive_b.wav").write_bytes(b"RIFF")
+                (cat_dir / cls / f"freesound_{99990 + cls_idx}_copyA.wav").write_bytes(b"RIFF")
+                (cat_dir / cls / f"freesound_{99990 + cls_idx}_copyB.wav").write_bytes(b"RIFF")
+                (cat_dir / cls / f"{cls}_study_HGST_idle_part1.wav").write_bytes(b"RIFF")
+                (cat_dir / cls / f"{cls}_study_HGST_idle_part2.wav").write_bytes(b"RIFF")
+                (cat_dir / cls / f"{cls}_independent_drive_a.wav").write_bytes(b"RIFF")
+                (cat_dir / cls / f"{cls}_independent_drive_b.wav").write_bytes(b"RIFF")
 
             splits = split_files(cat_dir)
             groups_by_split = {
@@ -372,6 +423,227 @@ class TestSmpcArchitecture(unittest.TestCase):
                 cls_sum = float(sum(float(sampler_weights[i].item()) for i, lbl in enumerate(train_labels) if lbl == c_idx))
                 expected = 0.52 if c_name == "normal" else (1.0 - 0.52) / (len(cls_out) - 1)
                 self.assertAlmostEqual(cls_sum, expected, places=5)
+
+    def test_smpc_signed_embeddings_margin_warmup_and_unit_prototypes(self):
+        """Weryfikuje znakowane embeddingi SMPC (brak ReLU), legacy >= 0, set_margin oraz normalizację prototypów."""
+        torch.manual_seed(99)
+        x = torch.randn(4, 3, 128, 259)
+        y = torch.tensor([0, 1, 2, 3], dtype=torch.long)
+
+        legacy_model = build_hdd_cnn_model(num_classes=4, use_smpc_head=False).to(self.device)
+        legacy_model.eval()
+        with torch.no_grad():
+            legacy_feats = legacy_model.extract_features(x)
+        self.assertGreaterEqual(float(legacy_feats.min().item()), 0.0)
+
+        smpc_model = build_hdd_cnn_model(
+            num_classes=4, use_smpc_head=True, smpc_subcenters=3, smpc_scale=16.0
+        ).to(self.device)
+        smpc_model.eval()
+        with torch.no_grad():
+            smpc_feats = smpc_model.extract_features(x)
+        self.assertLess(float(smpc_feats.min().item()), 0.0)
+        self.assertGreater(float(smpc_feats.max().item()), 0.0)
+
+        criterion = SubCenterArcMarginLoss(scale=16.0, margin=0.20, label_smoothing=0.03)
+        for m_val in (0.0, 0.20):
+            criterion.set_margin(m_val)
+            self.assertAlmostEqual(criterion.margin, m_val, places=6)
+            cos_sims = torch.tensor(
+                [[0.7, 0.1, -0.2, 0.0], [0.0, 0.8, 0.1, -0.1]],
+                dtype=torch.float32,
+                requires_grad=True,
+            )
+            loss = criterion(cos_sims, torch.tensor([0, 1], dtype=torch.long))
+            self.assertTrue(torch.isfinite(loss))
+            loss.backward()
+            self.assertIsNotNone(cos_sims.grad)
+            self.assertTrue(torch.isfinite(cos_sims.grad).all())
+
+        optimizer = torch.optim.AdamW([
+            {"params": [p for n, p in smpc_model.named_parameters() if p.requires_grad and n != "smpc_prototypes"], "lr": 1e-3},
+            {"params": [smpc_model.smpc_prototypes], "lr": 3e-3, "weight_decay": 0.0},
+        ])
+        loader = DataLoader(TensorDataset(x, y), batch_size=4, shuffle=False)
+        criterion.set_margin(0.0)
+        tr_loss, _ = train_one_epoch(smpc_model, loader, criterion, optimizer, self.device)
+        self.assertTrue(np.isfinite(tr_loss))
+        proto_norms = torch.norm(smpc_model.smpc_prototypes.detach(), p=2, dim=-1)
+        self.assertTrue(torch.allclose(proto_norms, torch.ones_like(proto_norms), atol=1e-5))
+
+    def test_inter_class_separation_loss_and_global_qr_init(self):
+        """Weryfikuje globalną inicjalizację QR prototypów oraz karę separacji międzyklasowej (mean/sum)."""
+        smpc_model = build_hdd_cnn_model(
+            num_classes=4, use_smpc_head=True, smpc_subcenters=3, smpc_scale=16.0
+        ).to(self.device)
+        max_inter = max_inter_class_prototype_cosine(smpc_model.smpc_prototypes)
+        self.assertLess(abs(max_inter), 1e-4)
+        init_loss = compute_inter_class_separation_loss(smpc_model.smpc_prototypes, threshold=0.10)
+        self.assertAlmostEqual(float(init_loss.item()), 0.0, places=6)
+
+        expected_mean = (1.0 - 0.10) ** 2
+        for m in (2, 3, 4):
+            w_same = torch.zeros((2, m, 128), dtype=torch.float32)
+            w_same[:, :, 0] = 1.0
+            sep_default = compute_inter_class_separation_loss(w_same, threshold=0.10)
+            sep_mean = compute_inter_class_separation_loss(w_same, threshold=0.10, reduction="mean")
+            self.assertAlmostEqual(float(sep_default.item()), expected_mean, places=5)
+            self.assertAlmostEqual(float(sep_mean.item()), expected_mean, places=5)
+
+            sep_sum = compute_inter_class_separation_loss(w_same, threshold=0.10, reduction="sum")
+            self.assertAlmostEqual(float(sep_sum.item()), (m * m) * expected_mean, places=4)
+
+        with self.assertRaises(ValueError):
+            compute_inter_class_separation_loss(smpc_model.smpc_prototypes, threshold=0.10, reduction="invalid")
+
+    def test_normal_logit_bias_buffer_and_calibration(self):
+        """Weryfikuje bufor normal_logit_bias, kompatybilność wsteczną oraz walidacyjną kalibrację biasu."""
+        base_model = build_hdd_cnn_model(num_classes=4, use_smpc_head=False)
+        trainable_params = sum(p.numel() for p in base_model.parameters() if p.requires_grad)
+        self.assertEqual(trainable_params, 1206756)
+        self.assertAlmostEqual(float(base_model.normal_logit_bias.item()), 0.0, places=6)
+
+        legacy_state = {k: v for k, v in base_model.state_dict().items() if k != "normal_logit_bias"}
+        reloaded = build_hdd_cnn_model(num_classes=4, use_smpc_head=False)
+        reloaded.load_state_dict(legacy_state, strict=True)
+        self.assertAlmostEqual(float(reloaded.normal_logit_bias.item()), 0.0, places=6)
+
+        smpc_model = build_hdd_cnn_model(
+            num_classes=4, use_smpc_head=True, smpc_subcenters=3, smpc_scale=12.0
+        ).to(self.device)
+        smpc_model.set_fault_prototypes(
+            F.normalize(smpc_model.smpc_prototypes[[0, 1, 3]].detach(), p=2, dim=-1),
+            torch.tensor([0.30, 0.30, 0.30], dtype=torch.float32),
+            gamma=12.0,
+            fault_class_indices=[0, 1, 3],
+            normal_class_index=2,
+        )
+        smpc_model.eval()
+
+        torch.manual_seed(7)
+        x = torch.randn(6, 3, 128, 259, device=self.device)
+        with torch.no_grad():
+            p_zero = smpc_model(x, return_logits=False)[:, 2]
+            smpc_model.normal_logit_bias.fill_(2.0)
+            p_biased = smpc_model(x, return_logits=False)[:, 2]
+        self.assertTrue(torch.all(p_biased > p_zero))
+
+        y = torch.tensor([2, 2, 2, 0, 1, 3], dtype=torch.long)
+        synth_loader = DataLoader(TensorDataset(x.cpu(), y), batch_size=3, shuffle=False)
+        stats = calibrate_normal_logit_bias(
+            smpc_model,
+            synth_loader,
+            normal_idx=2,
+            fault_prob_threshold=0.70,
+            target_val_fpr=0.10,
+            max_bias=6.0,
+            step=0.2,
+            device=self.device,
+        )
+        self.assertGreaterEqual(stats["normal_logit_bias"], 0.0)
+        self.assertAlmostEqual(
+            float(smpc_model.normal_logit_bias.item()), stats["normal_logit_bias"], places=5
+        )
+        self.assertLessEqual(stats["val_fpr"], 0.10 + 1e-6)
+
+    def test_return_cosines_flag(self):
+        """Weryfikuje return_cosines=True (ValueError dla non-SMPC oraz surowe cosinusy przed scale/OOD dla SMPC)."""
+        x = torch.randn(3, 3, 128, 259, device=self.device)
+
+        non_smpc_model = build_hdd_cnn_model(num_classes=4, use_smpc_head=False).to(self.device)
+        non_smpc_model.eval()
+        with self.assertRaises(ValueError):
+            non_smpc_model(x, return_cosines=True)
+
+        smpc_model = build_hdd_cnn_model(
+            num_classes=4, use_smpc_head=True, smpc_subcenters=3, smpc_scale=16.0
+        ).to(self.device)
+        smpc_model.set_fault_prototypes(
+            F.normalize(smpc_model.smpc_prototypes[[0, 1, 3]].detach(), p=2, dim=-1),
+            torch.tensor([0.55, 0.55, 0.55], dtype=torch.float32),
+            gamma=12.0,
+            fault_class_indices=[0, 1, 3],
+            normal_class_index=2,
+        )
+        smpc_model.normal_logit_bias.fill_(2.5)
+
+        smpc_model.eval()
+        with torch.no_grad():
+            cos_eval = smpc_model(x, return_cosines=True)
+            ref_cos = smpc_model.compute_smpc_class_similarities(
+                smpc_model._encode_backbone(x, apply_dropout=False)
+            )
+            logits_eval = smpc_model(x, return_logits=True)
+        self.assertEqual(cos_eval.shape, (3, 4))
+        self.assertTrue(torch.all(cos_eval >= -1.0 - 1e-6) and torch.all(cos_eval <= 1.0 + 1e-6))
+        self.assertTrue(torch.allclose(cos_eval, ref_cos, atol=1e-6))
+        self.assertFalse(torch.allclose(cos_eval, logits_eval))
+
+        smpc_model.train()
+        cos_train = smpc_model(x, return_cosines=True)
+        self.assertEqual(cos_train.shape, (3, 4))
+        self.assertTrue(torch.all(cos_train >= -1.0 - 1e-6) and torch.all(cos_train <= 1.0 + 1e-6))
+
+    def test_spherical_kmeans_unnormalized_input(self):
+        """Weryfikuje spherical_kmeans na nieznormalizowanym wejściu o różnych skalach."""
+        torch.manual_seed(7)
+        base = torch.randn(20, 128, device=self.device)
+        scales = torch.cat([torch.full((10, 1), 15.0), torch.full((10, 1), 0.02)], dim=0)
+        unnorm_data = base * scales
+
+        centroids = spherical_kmeans(unnorm_data, k=3, max_iters=25)
+        self.assertEqual(centroids.shape, (3, 128))
+        self.assertEqual(centroids.device, unnorm_data.device)
+        norms = torch.norm(centroids, p=2, dim=-1)
+        self.assertTrue(torch.allclose(norms, torch.ones(3, device=self.device), atol=1e-5))
+
+    def test_recording_grouping_v1_v2_and_balance_modes(self):
+        """Weryfikuje grupowanie _v1/_v2 oraz wagi klas dla balance_by_recording=True i False."""
+        self.assertEqual(extract_recording_key_from_npy(Path("driveA_v1_chunk000.npy")), "driveA")
+        self.assertEqual(extract_recording_key_from_npy(Path("driveA_v2_chunk001.npy")), "driveA")
+        self.assertEqual(extract_recording_key_from_npy(Path("driveA_V1_chunk002.npy")), "driveA")
+        self.assertEqual(extract_recording_key_from_npy(Path("driveA_aug2_chunk003.npy")), "driveA")
+        self.assertEqual(extract_recording_key_from_npy(Path("driveA_pitch1_chunk004.npy")), "driveA")
+
+        classes = ["clicking", "normal"]
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            ds_dir = Path(tmp_dir) / "dataset_encoded"
+            rng = np.random.default_rng(12)
+            for split in ("train", "validate", "test"):
+                click_dir = ds_dir / split / "clicking"
+                norm_dir = ds_dir / split / "normal"
+                click_dir.mkdir(parents=True, exist_ok=True)
+                norm_dir.mkdir(parents=True, exist_ok=True)
+                if split == "train":
+                    for i in range(3):
+                        np.save(click_dir / f"base_drive_v1_chunk{i:03d}.npy", rng.normal(0.0, 1.0, (128, 259, 3)).astype(np.float32))
+                        np.save(click_dir / f"base_drive_v2_chunk{i:03d}.npy", rng.normal(0.0, 1.0, (128, 259, 3)).astype(np.float32))
+                    np.save(click_dir / "other_drive_chunk000.npy", rng.normal(0.0, 1.0, (128, 259, 3)).astype(np.float32))
+                    np.save(norm_dir / "healthy_drive_chunk000.npy", rng.normal(0.0, 1.0, (128, 259, 3)).astype(np.float32))
+                else:
+                    np.save(click_dir / "val_click_chunk000.npy", rng.normal(0.0, 1.0, (128, 259, 3)).astype(np.float32))
+                    np.save(norm_dir / "val_norm_chunk000.npy", rng.normal(0.0, 1.0, (128, 259, 3)).astype(np.float32))
+
+            p = 0.85
+            tr_bal, _, _, cls_bal, w_bal = create_pytorch_dataloaders(
+                ds_dir, batch_size=4, balance_by_recording=True, recording_power=p, normal_target_share=0.52
+            )
+            self.assertEqual(cls_bal, classes)
+            self.assertIsInstance(tr_bal.sampler, torch.utils.data.WeightedRandomSampler)
+            self.assertTrue(torch.allclose(w_bal, torch.ones(len(classes), dtype=torch.float32)))
+
+            sw = tr_bal.sampler.weights
+            fpaths = tr_bal.dataset.file_paths
+            base_mass = sum(float(sw[i].item()) for i, fp in enumerate(fpaths) if fp.name.startswith("base_drive_"))
+            other_mass = sum(float(sw[i].item()) for i, fp in enumerate(fpaths) if fp.name.startswith("other_drive_"))
+            self.assertAlmostEqual(base_mass / other_mass, 6.0 ** (1.0 - p), places=5)
+
+            tr_unbal, _, _, cls_unbal, w_unbal = create_pytorch_dataloaders(
+                ds_dir, batch_size=4, balance_by_recording=False
+            )
+            self.assertEqual(cls_unbal, classes)
+            self.assertNotIsInstance(tr_unbal.sampler, torch.utils.data.WeightedRandomSampler)
+            self.assertFalse(torch.allclose(w_unbal, torch.ones(len(classes), dtype=torch.float32)))
 
 
 if __name__ == "__main__":

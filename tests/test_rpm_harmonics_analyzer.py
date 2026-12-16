@@ -36,6 +36,7 @@ from ml.rpm_harmonics_analyzer import analyze_frequency_peaks, TARGET_SR
 class TestRpmHarmonicsAnalyzer(unittest.TestCase):
 
     def setUp(self):
+        np.random.seed(42)
         self.sr = TARGET_SR
         self.duration = 3.0
         self.num_samples = int(self.duration * self.sr)

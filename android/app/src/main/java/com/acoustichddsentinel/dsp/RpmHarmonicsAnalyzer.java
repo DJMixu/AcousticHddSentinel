@@ -9,8 +9,10 @@ import java.util.Arrays;
  */
 public class RpmHarmonicsAnalyzer {
 
-    private static final int FFT_SIZE = 4096;
-    private static final float FREQ_BIN_WIDTH = (float) DspConstants.SAMPLE_RATE / FFT_SIZE; // ~5.3833 Hz
+    private static final int FFT_SIZE = 8192;
+    private static final int STATIONARITY_FFT_SIZE = 4096;
+    private static final float FREQ_BIN_WIDTH = (float) DspConstants.SAMPLE_RATE / FFT_SIZE; // ~2.6917 Hz
+    private static final float STATIONARITY_BIN_WIDTH = (float) DspConstants.SAMPLE_RATE / STATIONARITY_FFT_SIZE; // ~5.3833 Hz
 
     private static final float[] MULTIPLIERS_5400 = {2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 8.0f, 9.0f, 10.0f, 12.0f};
     private static final float[] MULTIPLIERS_7200 = {2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 9.0f, 12.0f};
@@ -20,6 +22,7 @@ public class RpmHarmonicsAnalyzer {
     private static final float[] STATIONARITY_OFFSETS_FRAC = {0.0f, 0.37f, 0.83f, 1.41f, 2.11f};
 
     private final float[] hannWindow = new float[FFT_SIZE];
+    private final float[] hannWindowStationarity = new float[STATIONARITY_FFT_SIZE];
     private final float[] realBuffer = new float[FFT_SIZE];
     private final float[] imagBuffer = new float[FFT_SIZE];
     private final float[] avgPowerBuffer = new float[FFT_SIZE / 2 + 1];
@@ -37,6 +40,9 @@ public class RpmHarmonicsAnalyzer {
     public RpmHarmonicsAnalyzer() {
         for (int i = 0; i < FFT_SIZE; i++) {
             hannWindow[i] = (float) (0.5 * (1.0 - Math.cos(2.0 * Math.PI * i / FFT_SIZE)));
+        }
+        for (int i = 0; i < STATIONARITY_FFT_SIZE; i++) {
+            hannWindowStationarity[i] = (float) (0.5 * (1.0 - Math.cos(2.0 * Math.PI * i / STATIONARITY_FFT_SIZE)));
         }
     }
 
@@ -88,21 +94,25 @@ public class RpmHarmonicsAnalyzer {
             return new RpmResult(false, null, 0, 0f, 0f, false, 0f, 0f);
         }
 
-        // 1. Usunięcie DC offsetu (obliczenie średniej bez alokacji) i zero-mean RMS
+        // 1. Usunięcie DC offsetu (obliczenie średniej bez alokacji) i zero-mean RMS z sanityzacją IEEE 754
         double sum = 0.0;
+        int finiteCount = 0;
         for (float s : samples) {
-            sum += s;
+            if (Float.isFinite(s)) {
+                sum += s;
+                finiteCount++;
+            }
         }
-        float dcMean = (float) (sum / samples.length);
+        float dcMean = finiteCount > 0 ? (float) (sum / finiteCount) : 0.0f;
 
         double sumSq = 0.0;
         for (float s : samples) {
-            float d = s - dcMean;
-            sumSq += d * d;
+            float d = Float.isFinite(s) ? (s - dcMean) : 0.0f;
+            sumSq += (double) d * d;
         }
         float rms = (float) Math.sqrt(sumSq / samples.length);
-        if (rms < DspConstants.RMS_SILENCE_THRESHOLD) {
-            return new RpmResult(false, null, 0, 0f, 0f, false, 0f, rms);
+        if (!Float.isFinite(rms) || rms < DspConstants.RMS_SILENCE_THRESHOLD) {
+            return new RpmResult(false, null, 0, 0f, 0f, false, 0f, Float.isFinite(rms) ? rms : 0f);
         }
 
         // 2. Obliczenie widma średniego Welcha oraz Max-Hold (Zero GC)
@@ -387,8 +397,9 @@ public class RpmHarmonicsAnalyzer {
         float beta = spectrum[peakBin];
         float gamma = spectrum[peakBin + 1];
         float denom = 2.0f * (2.0f * beta - alpha - gamma);
-        float delta = (Math.abs(denom) > 1e-12f) ? ((gamma - alpha) / denom) : 0.0f;
-        delta = Math.max(-0.5f, Math.min(0.5f, delta));
+        float delta = (beta >= alpha && beta >= gamma && denom > 1e-12f)
+                ? Math.max(-0.5f, Math.min(0.5f, (gamma - alpha) / denom))
+                : 0.0f;
         return (peakBin + delta) * FREQ_BIN_WIDTH;
     }
 
@@ -414,7 +425,8 @@ public class RpmHarmonicsAnalyzer {
 
         if (samples.length < nFft) {
             for (int i = 0; i < samples.length; i++) {
-                realBuffer[i] = (samples[i] - dcMean) * hannWindow[i];
+                float s = samples[i];
+                realBuffer[i] = (Float.isFinite(s) ? (s - dcMean) : 0f) * hannWindow[i];
                 imagBuffer[i] = 0f;
             }
             for (int i = samples.length; i < nFft; i++) {
@@ -431,7 +443,8 @@ public class RpmHarmonicsAnalyzer {
         } else {
             for (int offset = 0; offset + nFft <= samples.length; offset += hop) {
                 for (int i = 0; i < nFft; i++) {
-                    realBuffer[i] = (samples[offset + i] - dcMean) * hannWindow[i];
+                    float s = samples[offset + i];
+                    realBuffer[i] = (Float.isFinite(s) ? (s - dcMean) : 0f) * hannWindow[i];
                     imagBuffer[i] = 0f;
                 }
 
@@ -514,9 +527,9 @@ public class RpmHarmonicsAnalyzer {
             return true;
         }
 
-        int nFft = FFT_SIZE;
-        int kMin = Math.max(1, (int) Math.floor((f0Found - 5.0f) / FREQ_BIN_WIDTH));
-        int kMax = Math.min(nFft / 2 - 2, (int) Math.ceil((f0Found + 5.0f) / FREQ_BIN_WIDTH));
+        int nFft = STATIONARITY_FFT_SIZE;
+        int kMin = Math.max(1, (int) Math.floor((f0Found - 5.0f) / STATIONARITY_BIN_WIDTH));
+        int kMax = Math.min(nFft / 2 - 2, (int) Math.ceil((f0Found + 5.0f) / STATIONARITY_BIN_WIDTH));
         if (kMin > kMax) {
             return true;
         }
@@ -532,7 +545,8 @@ public class RpmHarmonicsAnalyzer {
             }
 
             for (int i = 0; i < nFft; i++) {
-                realBuffer[i] = (samples[offset + i] - dcMean) * hannWindow[i];
+                float s = samples[offset + i];
+                realBuffer[i] = (Float.isFinite(s) ? (s - dcMean) : 0f) * hannWindowStationarity[i];
                 imagBuffer[i] = 0f;
             }
 
@@ -553,9 +567,10 @@ public class RpmHarmonicsAnalyzer {
                 float beta = maxVal;
                 float gamma = (float) Math.sqrt(realBuffer[bestK + 1] * realBuffer[bestK + 1] + imagBuffer[bestK + 1] * imagBuffer[bestK + 1]);
                 float denom = 2.0f * (2.0f * beta - alpha - gamma);
-                float delta = (Math.abs(denom) > 1e-12f) ? ((gamma - alpha) / denom) : 0.0f;
-                delta = Math.max(-0.5f, Math.min(0.5f, delta));
-                float fSub = (bestK + delta) * FREQ_BIN_WIDTH;
+                float delta = (beta >= alpha && beta >= gamma && denom > 1e-12f)
+                        ? Math.max(-0.5f, Math.min(0.5f, (gamma - alpha) / denom))
+                        : 0.0f;
+                float fSub = (bestK + delta) * STATIONARITY_BIN_WIDTH;
 
                 if (fSub < minFSub) minFSub = fSub;
                 if (fSub > maxFSub) maxFSub = fSub;

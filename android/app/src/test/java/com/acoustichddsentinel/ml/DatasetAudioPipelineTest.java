@@ -191,12 +191,12 @@ public class DatasetAudioPipelineTest {
 
     @Test
     public void testBeepingDriveAudioChunk() throws Exception {
-        // Przy pełnej parzystości DSP Python<->Java (C5: zero-padding + MIN_STD_*) pierwsze okno
-        // Beeping Seagate HDD.wav ma surowy rozkład [beeping=0.421, clicking=0.444] (identyczny z Pythonem),
-        // więc używamy nagrania z wyraźnym tonem stojana (Beeping Seagate Hard Drive.wav).
-        File wavFile = new File(repoRoot, "dataset_categorized/beeping/Beeping Seagate Hard Drive.wav");
+        // Niewidziane nagranie laboratoryjne ze splitu test (Seagate spindle lock, stall @ ~1521 Hz);
+        // okno 0 (0-3s) w Beeping Seagate Hard Drive.wav to ciche intro (rms=0.004), podczas gdy
+        // okna 3-11 tego pliku dają P(fault) = 0.71-0.92.
+        File wavFile = new File(repoRoot, "dataset_categorized/beeping/seagate_spindle_lock2.wav");
         if (!wavFile.exists()) {
-            wavFile = new File(repoRoot, "dataset_categorized/beeping/Beeping Seagate HDD.wav");
+            wavFile = new File(repoRoot, "dataset_categorized/beeping/Beeping Seagate Hard Drive.wav");
         }
         assertTrue("Plik awarii beeping musi istnieć: " + wavFile.getAbsolutePath(), wavFile.exists());
 

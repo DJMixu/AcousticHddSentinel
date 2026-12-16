@@ -119,7 +119,7 @@ public final class AudioPreprocessor {
      * @return macierz [128][259] zawierająca wartości w skali dB (zakres ok. [-80.0, 0.0])
      */
     public synchronized float[][] extractLogMelForVisualization(float[] rawSamples) {
-        float[] chunk = prepareFixedChunk(rawSamples, DspConstants.CHUNK_SAMPLES);
+        float[] chunk = prepareFixedChunk(rawSamples, DspConstants.CHUNK_SAMPLES, preallocatedChunk);
         normalizeWaveformPeak(chunk);
         computeLogMelSpectrogramInternal(chunk);
 

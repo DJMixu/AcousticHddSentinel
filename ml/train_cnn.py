@@ -5,16 +5,18 @@ Single Source of Truth: ADR-001, AGENTS.md
 Główny potok treningowy sieci 2D CNN w PyTorch z:
 1. Dataset & DataLoader wczytującym tensory .npy z dataset_encoded/{train,validate,test}.
 2. Augmentacją SpecAugment (Time & Frequency Masking) w locie.
-3. Ważeniem klas (balanced class weights) w funkcji straty CrossEntropyLoss.
-4. Mechanizmem EarlyStopping oraz ReduceLROnPlateau.
+3. Ważeniem klas: WeightedRandomSampler z jednostkowymi wagami straty przy balance_by_recording=True
+   lub zrównoważonymi wagami klas w funkcji straty przy wyłączonym samplerze.
+4. Mechanizmem EarlyStopping oraz harmonogramem CosineAnnealingLR.
 5. Pełną ewaluacją na zbiorze testowym, generowaniem macierzy pomyłek i raportów metryk.
 """
 
-import os
+import csv
 import sys
 import json
 import time
 import math
+import random
 import argparse
 from pathlib import Path
 from typing import Dict, List, Tuple, Optional
@@ -27,7 +29,7 @@ from sklearn.metrics import confusion_matrix, classification_report, f1_score
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.optim.lr_scheduler import ReduceLROnPlateau
+from torch.optim.lr_scheduler import CosineAnnealingLR
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
@@ -56,25 +58,23 @@ class SubCenterArcMarginLoss(nn.Module):
     ):
         super().__init__()
         self.scale = scale
-        self.margin = margin
         self.easy_margin = easy_margin
         self.register_buffer("class_weights", class_weights if class_weights is not None else None)
         self.label_smoothing = label_smoothing
+        self.set_margin(margin)
 
-        self.cos_m = math.cos(margin)
-        self.sin_m = math.sin(margin)
-        self.th = math.cos(math.pi - margin)
-        self.mm = math.sin(math.pi - margin) * margin
+    def set_margin(self, margin: float) -> None:
+        self.margin = float(margin)
+        self.cos_m = math.cos(self.margin)
+        self.sin_m = math.sin(self.margin)
+        self.th = math.cos(math.pi - self.margin)
+        self.mm = math.sin(math.pi - self.margin) * self.margin
 
     def forward(self, cosine_similarities: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
-        if cosine_similarities.max() > 1.05 or cosine_similarities.min() < -1.05:
-            cosine = cosine_similarities / self.scale
-        else:
-            cosine = cosine_similarities
-
-        eps = 1e-7
+        cosine = cosine_similarities
+        eps = 1e-6
         cosine_clamped = torch.clamp(cosine, -1.0 + eps, 1.0 - eps)
-        sine = torch.sqrt(1.0 - torch.pow(cosine_clamped, 2))
+        sine = torch.sqrt(torch.clamp(1.0 - torch.pow(cosine_clamped, 2), min=1e-6))
 
         phi = cosine_clamped * self.cos_m - sine * self.sin_m
 
@@ -94,46 +94,93 @@ class SubCenterArcMarginLoss(nn.Module):
         return loss
 
 
-def compute_orthogonality_loss(prototypes_weight: torch.Tensor, threshold: float = 0.30) -> torch.Tensor:
+def compute_orthogonality_loss(
+    prototypes_weight: torch.Tensor,
+    threshold: float = 0.30,
+    reduction: str = "mean",
+) -> torch.Tensor:
     """
-    Wylicza karę ortogonalności sub-centrów:
-        L_ortho = sum_{k=0}^{K-1} sum_{m1 < m2} max(0, W_{k,m1} · W_{k,m2} - threshold)
-    na znormalizowanych sferycznie prototypach (K, M, D).
+    Wylicza karę ortogonalności sub-centrów na znormalizowanych sferycznie prototypach (K, M, D).
+    Obsługuje reduction="mean" (średnia po K * M * (M - 1) / 2 parach) oraz reduction="sum".
     """
+    if reduction not in ("mean", "sum"):
+        raise ValueError(f"Nieobsługiwana redukcja '{reduction}'. Oczekiwano 'mean' lub 'sum'.")
+
     w_norm = F.normalize(prototypes_weight, p=2, dim=-1)  # (K, M, D)
-    K, M, D = w_norm.shape
+    K, M, _ = w_norm.shape
 
     if M < 2:
         return torch.tensor(0.0, device=prototypes_weight.device, dtype=prototypes_weight.dtype)
 
-    if M == 2:
-        w1 = w_norm[:, 0, :]
-        w2 = w_norm[:, 1, :]
-        dot_prods = (w1 * w2).sum(dim=-1)
-        penalties = torch.clamp(dot_prods - threshold, min=0.0)
+    dot_prods = torch.bmm(w_norm, w_norm.transpose(1, 2))  # (K, M, M)
+    triu_mask = torch.triu(
+        torch.ones((M, M), device=prototypes_weight.device, dtype=torch.bool),
+        diagonal=1,
+    )
+    pair_dots = dot_prods[:, triu_mask]  # (K, M * (M - 1) / 2)
+    penalties = torch.clamp(pair_dots - threshold, min=0.0)
+
+    if reduction == "sum":
         return penalties.sum()
+    num_pairs = K * M * (M - 1) / 2.0
+    return penalties.sum() / num_pairs
 
-    total_penalty = torch.tensor(0.0, device=prototypes_weight.device, dtype=prototypes_weight.dtype)
-    for k in range(K):
-        for m1 in range(M):
-            for m2 in range(m1 + 1, M):
-                dot_prod = torch.dot(w_norm[k, m1], w_norm[k, m2])
-                total_penalty = total_penalty + torch.clamp(dot_prod - threshold, min=0.0)
 
-    return total_penalty
+def compute_inter_class_separation_loss(
+    prototypes_weight: torch.Tensor,
+    threshold: float = 0.10,
+    reduction: str = "mean",
+) -> torch.Tensor:
+    """
+    Kara separacji międzyklasowej dla prototypów SMPC (K, M, D):
+    odpycha dowolne pary podcentrów z różnych klas (k1 < k2), których cos > threshold,
+    eliminując kolaps międzyklasowy w SubCenterArcMarginLoss.
+    Obsługuje reduction="mean" (średnia po parach międzyklasowych) oraz reduction="sum".
+    """
+    if reduction not in ("mean", "sum"):
+        raise ValueError(f"Nieobsługiwana redukcja '{reduction}'. Oczekiwano 'mean' lub 'sum'.")
+
+    w_norm = F.normalize(prototypes_weight, p=2, dim=-1)  # (K, M, D)
+    K, M, D = w_norm.shape
+    if K < 2:
+        return torch.tensor(0.0, device=prototypes_weight.device, dtype=prototypes_weight.dtype)
+    w_flat = w_norm.view(K * M, D)
+    sim_mat = torch.matmul(w_flat, w_flat.t())  # (K*M, K*M)
+    cls_ids = torch.arange(K, device=prototypes_weight.device).repeat_interleave(M)
+    inter_mask = cls_ids.unsqueeze(1) < cls_ids.unsqueeze(0)
+    inter_sims = sim_mat[inter_mask]
+    penalties = torch.clamp(inter_sims - threshold, min=0.0).pow(2)
+    if reduction == "sum":
+        return penalties.sum()
+    return penalties.mean()
+
+
+@torch.no_grad()
+def max_inter_class_prototype_cosine(prototypes_weight: torch.Tensor) -> float:
+    """Zwraca maksymalne podobieństwo cosinusowe między prototypami różnych klas."""
+    w_norm = F.normalize(prototypes_weight, p=2, dim=-1)
+    K, M, D = w_norm.shape
+    if K < 2:
+        return 0.0
+    w_flat = w_norm.view(K * M, D)
+    sim_mat = torch.matmul(w_flat, w_flat.t())
+    cls_ids = torch.arange(K, device=prototypes_weight.device).repeat_interleave(M)
+    inter_mask = cls_ids.unsqueeze(1) < cls_ids.unsqueeze(0)
+    return float(sim_mat[inter_mask].max().item())
 
 
 def spherical_kmeans(features: torch.Tensor, k: int, max_iters: int = 50) -> torch.Tensor:
     """Sferyczny K-Means na hipersferze S^{D-1}."""
+    features = F.normalize(features, p=2, dim=-1)
     n, d = features.shape
     if n <= k:
-        centroids = F.normalize(features, p=2, dim=-1)
+        centroids = features
         if n < k:
             pad = torch.randn(k - n, d, device=features.device)
             centroids = torch.cat([centroids, F.normalize(pad, p=2, dim=-1)], dim=0)
         return centroids
 
-    indices = torch.randperm(n)[:k]
+    indices = torch.randperm(n, device=features.device)[:k]
     centroids = F.normalize(features[indices].clone(), p=2, dim=-1)
     for _ in range(max_iters):
         sims = torch.matmul(features, centroids.t())
@@ -144,7 +191,7 @@ def spherical_kmeans(features: torch.Tensor, k: int, max_iters: int = 50) -> tor
             if mask.sum() > 0:
                 new_centroids[j] = features[mask].sum(dim=0)
             else:
-                new_centroids[j] = features[torch.randint(0, n, (1,))[0]]
+                new_centroids[j] = features[torch.randint(0, n, (1,), device=features.device)[0]]
         new_centroids = F.normalize(new_centroids, p=2, dim=-1)
         if torch.allclose(centroids, new_centroids, atol=1e-4):
             break
@@ -159,7 +206,7 @@ def plot_and_save_confusion_matrix(
     output_path: Path
 ):
     """Generuje i zapisuje wykres macierzy pomyłek."""
-    cm = confusion_matrix(y_true, y_pred)
+    cm = confusion_matrix(y_true, y_pred, labels=list(range(len(class_names))))
     cm_norm = cm.astype("float") / (cm.sum(axis=1)[:, np.newaxis] + 1e-9)
 
     fig, ax = plt.subplots(figsize=(8, 7))
@@ -198,8 +245,11 @@ def plot_and_save_confusion_matrix(
 
 
 def plot_and_save_training_curves(history: Dict[str, List[float]], output_path: Path):
-    """Zapisuje wykres krzywych funkcji straty i dokładności (Train vs Val)."""
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 5))
+    """Zapisuje wykres krzywych funkcji straty, dokładności i val_macro_f1."""
+    has_f1 = "val_macro_f1" in history and len(history["val_macro_f1"]) > 0
+    ncols = 3 if has_f1 else 2
+    fig, axes = plt.subplots(1, ncols, figsize=(6.5 * ncols, 5))
+    ax1, ax2 = axes[0], axes[1]
 
     epochs = range(1, len(history["train_loss"]) + 1)
 
@@ -207,7 +257,7 @@ def plot_and_save_training_curves(history: Dict[str, List[float]], output_path: 
     ax1.plot(epochs, history["val_loss"], "r--s", label="Val Loss")
     ax1.set_title("Krzywa funkcji straty (Loss)")
     ax1.set_xlabel("Epoka")
-    ax1.set_ylabel("CrossEntropy Loss")
+    ax1.set_ylabel("Loss")
     ax1.legend()
     ax1.grid(True, alpha=0.3)
 
@@ -218,6 +268,15 @@ def plot_and_save_training_curves(history: Dict[str, List[float]], output_path: 
     ax2.set_ylabel("Accuracy")
     ax2.legend()
     ax2.grid(True, alpha=0.3)
+
+    if has_f1:
+        ax3 = axes[2]
+        ax3.plot(epochs, history["val_macro_f1"], "g-^", label="Val Macro F1")
+        ax3.set_title("Krzywa Val Macro F1")
+        ax3.set_xlabel("Epoka")
+        ax3.set_ylabel("Macro F1")
+        ax3.legend()
+        ax3.grid(True, alpha=0.3)
 
     fig.tight_layout()
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -234,6 +293,8 @@ def train_one_epoch(
     device: torch.device,
     ortho_lambda: float = 0.10,
     ortho_threshold: float = 0.30,
+    inter_lambda: float = 2.0,
+    inter_threshold: float = 0.10,
     mixup_alpha: float = 0.0
 ) -> Tuple[float, float]:
     model.train()
@@ -242,18 +303,25 @@ def train_one_epoch(
     total = 0
 
     is_smpc_loss = isinstance(criterion, SubCenterArcMarginLoss)
+    use_smpc = bool(
+        is_smpc_loss
+        and getattr(model, "use_smpc_head", None) is not None
+        and bool(model.use_smpc_head.item())
+    )
+
     for x_batch, y_batch in loader:
         x_batch = x_batch.to(device, non_blocking=True)
         y_batch = y_batch.to(device, non_blocking=True)
 
         optimizer.zero_grad()
-        if is_smpc_loss and getattr(model, "use_smpc_head", None) is not None and bool(model.use_smpc_head.item()):
-            logits = model(x_batch, return_logits=True)
-            scale = torch.clamp(model.smpc_scale, min=1e-6)
-            margin_loss = criterion(logits / scale, y_batch)
+        if use_smpc:
+            cos_sims = model(x_batch, return_cosines=True)
+            margin_loss = criterion(cos_sims, y_batch)
             ortho_loss = compute_orthogonality_loss(model.smpc_prototypes, threshold=ortho_threshold)
-            loss = margin_loss + ortho_lambda * ortho_loss
+            inter_loss = compute_inter_class_separation_loss(model.smpc_prototypes, threshold=inter_threshold)
+            loss = margin_loss + ortho_lambda * ortho_loss + inter_lambda * inter_loss
             acc_targets = y_batch
+            preds = torch.argmax(cos_sims, dim=-1)
         elif mixup_alpha > 0.0 and x_batch.size(0) > 1:
             lam = float(np.random.beta(mixup_alpha, mixup_alpha))
             perm = torch.randperm(x_batch.size(0), device=device)
@@ -261,16 +329,21 @@ def train_one_epoch(
             logits = model(mixed_x, return_logits=True)
             loss = lam * criterion(logits, y_batch) + (1.0 - lam) * criterion(logits, y_batch[perm])
             acc_targets = y_batch if lam >= 0.5 else y_batch[perm]
+            preds = torch.argmax(logits, dim=-1)
         else:
             logits = model(x_batch, return_logits=True)
             loss = criterion(logits, y_batch)
             acc_targets = y_batch
+            preds = torch.argmax(logits, dim=-1)
 
         loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=5.0)
         optimizer.step()
+        if use_smpc:
+            with torch.no_grad():
+                model.smpc_prototypes.data.copy_(F.normalize(model.smpc_prototypes.data, p=2, dim=-1))
 
         running_loss += loss.item() * x_batch.size(0)
-        preds = torch.argmax(logits, dim=-1)
         correct += (preds == acc_targets).sum().item()
         total += x_batch.size(0)
 
@@ -292,14 +365,17 @@ def evaluate_epoch(
     all_targets = []
 
     is_smpc_loss = isinstance(criterion, SubCenterArcMarginLoss)
+    class_weights = getattr(criterion, "class_weights", None) if is_smpc_loss else None
+    label_smoothing = float(getattr(criterion, "label_smoothing", 0.0)) if is_smpc_loss else 0.0
+
     for x_batch, y_batch in loader:
         x_batch = x_batch.to(device, non_blocking=True)
         y_batch = y_batch.to(device, non_blocking=True)
 
         logits = model(x_batch, return_logits=True)
-        if is_smpc_loss and getattr(model, "use_smpc_head", None) is not None and bool(model.use_smpc_head.item()):
-            scale = torch.clamp(model.smpc_scale, min=1e-6)
-            loss = criterion(logits / scale, y_batch)
+        if is_smpc_loss:
+            # W ewaluacji liczymy czyste CrossEntropy bez treningowego marginesu ArcFace i bez podwójnego skalowania po OOD
+            loss = F.cross_entropy(logits, y_batch, weight=class_weights, label_smoothing=label_smoothing)
         else:
             loss = criterion(logits, y_batch)
 
@@ -314,6 +390,17 @@ def evaluate_epoch(
     return running_loss / max(total, 1), correct / max(total, 1), np.array(all_targets), np.array(all_preds)
 
 
+def seed_everything(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+    if hasattr(torch.backends, "cudnn"):
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
+
+
 def run_training(
     dataset_dir: Path,
     output_dir: Path,
@@ -321,22 +408,29 @@ def run_training(
     batch_size: int = 32,
     lr: float = 1e-3,
     weight_decay: float = 3e-4,
-    patience: int = 12,
+    patience: int = 15,
+    min_epochs: int = 15,
     device_name: Optional[str] = None,
     use_smpc: bool = False,
     smpc_subcenters: int = 3,
-    smpc_margin: float = 0.25,
+    smpc_margin: float = 0.10,
+    smpc_margin_warmup_epochs: int = 5,
+    smpc_proto_lr_mult: float = 0.5,
     smpc_scale: float = 16.0,
     smpc_ortho_lambda: float = 0.10,
     smpc_ortho_threshold: float = 0.30,
+    smpc_inter_lambda: float = 2.0,
+    smpc_inter_threshold: float = 0.10,
+    normal_target_share: float = 0.40,
+    ood_threshold_min: float = 0.20,
+    target_val_fpr: float = 0.09,
+    label_smoothing: float = 0.03,
     mixup_alpha: float = 0.0,
     dropout_rate: float = 0.35,
-    balance_by_recording: bool = True
+    balance_by_recording: bool = True,
+    seed: int = 777,
 ):
-    torch.manual_seed(777)
-    np.random.seed(777)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(777)
+    seed_everything(seed)
 
     print("=" * 70)
     print("TRENING MODELU 2D CNN W PYTORCH (ACOUSTIC HDD SENTINEL)")
@@ -359,15 +453,27 @@ def run_training(
     else:
         print(f"[1/6] Urządzenie obliczeniowe: {device}")
 
-    print(f"[2/6] Przygotowywanie DataLoaderów z: {dataset_dir} (balance_by_recording={balance_by_recording})")
+    print(
+        f"[2/6] Przygotowywanie DataLoaderów z: {dataset_dir} "
+        f"(balance_by_recording={balance_by_recording}, normal_target_share={normal_target_share})"
+    )
     train_loader, val_loader, test_loader, classes, class_weights = create_pytorch_dataloaders(
         dataset_dir=dataset_dir,
         batch_size=batch_size,
-        num_workers=2,
+        num_workers=0,
         augment_train=True,
+        preload=True,
         balance_by_recording=balance_by_recording,
+        normal_target_share=normal_target_share,
+        seed=seed,
     )
     num_classes = len(classes)
+    label_ids = list(range(num_classes))
+    if balance_by_recording and isinstance(train_loader.sampler, torch.utils.data.WeightedRandomSampler):
+        assert torch.allclose(class_weights, torch.ones_like(class_weights)), (
+            "Wykryto próbę podwójnego ważenia klas: przy WeightedRandomSampler wagi straty muszą być jednostkowe."
+        )
+        class_weights = torch.ones_like(class_weights)
     print(f"      Wykryto {num_classes} klas: {classes}")
     print(f"      Zbalansowane wagi klas: {class_weights.tolist()}")
 
@@ -388,7 +494,7 @@ def run_training(
             scale=smpc_scale,
             margin=smpc_margin,
             class_weights=weights_tensor,
-            label_smoothing=0.03
+            label_smoothing=label_smoothing
         )
         backbone_params = [
             p for name, p in model.named_parameters()
@@ -396,13 +502,13 @@ def run_training(
         ]
         optimizer = torch.optim.AdamW([
             {"params": backbone_params, "lr": lr, "weight_decay": weight_decay},
-            {"params": [model.smpc_prototypes], "lr": lr, "weight_decay": 0.0}
+            {"params": [model.smpc_prototypes], "lr": lr * smpc_proto_lr_mult, "weight_decay": 0.0}
         ])
     else:
-        criterion = nn.CrossEntropyLoss(weight=weights_tensor, label_smoothing=0.03)
+        criterion = nn.CrossEntropyLoss(weight=weights_tensor, label_smoothing=label_smoothing)
         optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
 
-    scheduler = ReduceLROnPlateau(optimizer, mode="max", factor=0.5, patience=4)
+    scheduler = CosineAnnealingLR(optimizer, T_max=max(1, epochs), eta_min=lr * 0.02)
 
     history = {
         "train_loss": [],
@@ -416,27 +522,42 @@ def run_training(
     best_val_macro_f1 = -1.0
     best_val_loss = float("inf")
     patience_counter = 0
+    saved_best = False
     best_model_path = output_dir / "best_hdd_cnn_model.pt"
     output_dir.mkdir(parents=True, exist_ok=True)
 
     eff_mixup = 0.0 if use_smpc else float(mixup_alpha)
-    print(f"[4/6] Rozpoczęcie pętli treningowej ({epochs} epok, mixup_alpha={eff_mixup})...")
+    print(f"[4/6] Rozpoczęcie pętli treningowej ({epochs} epok, mixup_alpha={eff_mixup}, seed={seed})...")
     start_time = time.time()
 
+    eff_warmup = smpc_margin_warmup_epochs if use_smpc else 0
     for epoch in range(1, epochs + 1):
         t0 = time.time()
+        if use_smpc:
+            if smpc_margin_warmup_epochs > 1 and epoch <= smpc_margin_warmup_epochs:
+                curr_margin = smpc_margin * ((epoch - 1) / float(smpc_margin_warmup_epochs - 1))
+            else:
+                curr_margin = smpc_margin
+            criterion.set_margin(curr_margin)
+            if epochs > smpc_margin_warmup_epochs and epoch == smpc_margin_warmup_epochs:
+                best_val_macro_f1 = -1.0
+                best_val_loss = float("inf")
+                patience_counter = 0
+                saved_best = False
+
         train_loss, train_acc = train_one_epoch(
             model, train_loader, criterion, optimizer, device,
             ortho_lambda=smpc_ortho_lambda, ortho_threshold=smpc_ortho_threshold,
+            inter_lambda=smpc_inter_lambda, inter_threshold=smpc_inter_threshold,
             mixup_alpha=eff_mixup,
         )
         val_loss, val_acc, val_targets, val_preds = evaluate_epoch(
             model, val_loader, criterion, device
         )
-        val_macro_f1 = float(f1_score(val_targets, val_preds, average="macro", zero_division=0))
+        val_macro_f1 = float(f1_score(val_targets, val_preds, labels=label_ids, average="macro", zero_division=0))
         curr_lr = optimizer.param_groups[0]["lr"]
 
-        scheduler.step(val_macro_f1)
+        scheduler.step()
 
         history["train_loss"].append(train_loss)
         history["train_acc"].append(train_acc)
@@ -446,29 +567,41 @@ def run_training(
         history["lr"].append(curr_lr)
 
         elapsed = time.time() - t0
+        if use_smpc:
+            max_inter_cos = max_inter_class_prototype_cosine(model.smpc_prototypes)
+            margin_info = f" - m: {criterion.margin:.3f} - inter_cos: {max_inter_cos:.3f}"
+        else:
+            margin_info = ""
         print(
             f"Epoka {epoch:2d}/{epochs:2d} [{elapsed:.1f}s] - "
             f"loss: {train_loss:.4f} - acc: {train_acc:.4f} - "
             f"val_loss: {val_loss:.4f} - val_acc: {val_acc:.4f} - "
-            f"val_macro_f1: {val_macro_f1:.4f} - lr: {curr_lr:.2e}"
+            f"val_macro_f1: {val_macro_f1:.4f} - lr: {curr_lr:.2e}{margin_info}"
         )
 
-        improved = (val_macro_f1 > best_val_macro_f1 + 1e-6) or (
-            abs(val_macro_f1 - best_val_macro_f1) <= 1e-6 and val_loss < best_val_loss
+        improved = np.isfinite(val_loss) and (
+            (val_macro_f1 > best_val_macro_f1 + 1e-6) or (
+                abs(val_macro_f1 - best_val_macro_f1) <= 1e-6 and val_loss < best_val_loss
+            )
         )
         if improved:
             best_val_macro_f1 = val_macro_f1
             best_val_loss = val_loss
             patience_counter = 0
+            saved_best = True
             checkpoint = {
                 "epoch": epoch,
+                "seed": seed,
                 "state_dict": model.state_dict(),
                 "val_loss": val_loss,
                 "val_acc": val_acc,
                 "val_macro_f1": val_macro_f1,
                 "classes": classes,
                 "num_classes": num_classes,
-                "use_smpc": use_smpc
+                "use_smpc": use_smpc,
+                "smpc_subcenters": int(smpc_subcenters),
+                "smpc_scale": float(smpc_scale),
+                "dropout_rate": float(dropout_rate),
             }
             if use_smpc:
                 checkpoint["smpc_prototypes"] = model.smpc_prototypes.data.cpu()
@@ -478,10 +611,14 @@ def run_training(
                 f"(val_macro_f1: {val_macro_f1:.4f}, val_loss: {val_loss:.4f})"
             )
         else:
-            patience_counter += 1
-            if patience_counter >= patience:
-                print(f"      [EarlyStopping] Brak poprawy val_macro_f1 przez {patience} epok. Zatrzymanie treningu.")
-                break
+            if epoch > max(min_epochs, eff_warmup):
+                patience_counter += 1
+                if patience_counter >= patience:
+                    print(f"      [EarlyStopping] Brak poprawy val_macro_f1 przez {patience} epok. Zatrzymanie treningu.")
+                    break
+
+    if not saved_best:
+        raise RuntimeError("Trening nie zapisał żadnego poprawnego checkpointu (NaN w loss lub epochs=0).")
 
     total_time = time.time() - start_time
     print(f"\nTrening zakończony w {total_time:.1f} s.")
@@ -490,28 +627,45 @@ def run_training(
     best_checkpoint = torch.load(best_model_path, map_location=device, weights_only=True)
     model.load_state_dict(best_checkpoint["state_dict"])
 
-    print(f"[5.5/6] Kalibracja prototypów Open-Set OOD bez SpecAugment...")
+    print(f"[5.5/6] Kalibracja prototypów Open-Set OOD bez SpecAugment (threshold_min={ood_threshold_min:.2f})...")
     calibrate_open_set_prototypes(
         model=model,
-        dataset_dir=dataset_dir,
         classes=classes,
         batch_size=batch_size,
-        num_workers=2,
+        num_workers=0,
         device=device,
         percentile=5.0,
-        threshold_min=0.35,
+        threshold_min=ood_threshold_min,
         threshold_max=0.65,
         gamma=12.0,
         use_smpc=use_smpc,
         smpc_subcenters=smpc_subcenters,
         spherical_kmeans_fn=spherical_kmeans,
+        train_ds=train_loader.dataset,
+        val_ds=val_loader.dataset,
+        target_val_fpr=(target_val_fpr if target_val_fpr > 0 else None),
     )
 
-    # Aktualizacja zapisanego checkpointu o skalibrowane prototypy OOD
+    val_loss_post, val_acc_post, val_targets_post, val_preds_post = evaluate_epoch(
+        model, val_loader, criterion, device
+    )
+    val_macro_f1_post = float(f1_score(val_targets_post, val_preds_post, labels=label_ids, average="macro", zero_division=0))
+
+    # Aktualizacja zapisanego checkpointu o skalibrowane prototypy OOD oraz metryki post-OOD
     best_checkpoint["state_dict"] = model.state_dict()
     best_checkpoint["open_set_calibrated"] = True
+    best_checkpoint["normal_logit_bias"] = float(model.normal_logit_bias.item())
+    best_checkpoint["val_loss_post_ood"] = float(val_loss_post)
+    best_checkpoint["val_acc_post_ood"] = float(val_acc_post)
+    best_checkpoint["val_macro_f1_post_ood"] = float(val_macro_f1_post)
     torch.save(best_checkpoint, best_model_path)
-    print(f"      -> Zapisano checkpoint ze skalibrowanymi prototypami OOD: {best_model_path}")
+    print(
+        f"      -> Porównanie walidacji (pre-OOD vs post-OOD): "
+        f"val_macro_f1 {best_val_macro_f1:.4f} -> {val_macro_f1_post:.4f} | "
+        f"val_acc {best_checkpoint['val_acc']:.4f} -> {val_acc_post:.4f} | "
+        f"val_loss {best_val_loss:.4f} -> {val_loss_post:.4f}"
+    )
+    print(f"      -> Zapisano checkpoint z OOD: {best_model_path}")
 
     print(f"[6/6] Finalna ewaluacja na zbiorze testowym...")
     test_loss, test_acc, y_true, y_pred = evaluate_epoch(
@@ -522,8 +676,12 @@ def run_training(
     print(f"  Test Loss:     {test_loss:.4f}")
     print(f"  Test Accuracy: {test_acc:.4f}")
 
-    report = classification_report(y_true, y_pred, target_names=classes, digits=4, output_dict=True, zero_division=0)
-    report_text = classification_report(y_true, y_pred, target_names=classes, digits=4, zero_division=0)
+    report = classification_report(
+        y_true, y_pred, labels=label_ids, target_names=classes, digits=4, output_dict=True, zero_division=0
+    )
+    report_text = classification_report(
+        y_true, y_pred, labels=label_ids, target_names=classes, digits=4, zero_division=0
+    )
     print("\n" + report_text)
 
     with open(output_dir / "classification_report.txt", "w", encoding="utf-8") as f:
@@ -534,6 +692,13 @@ def run_training(
             "loss": float(test_loss),
             "accuracy": float(test_acc)
         },
+        "validation_metrics": {
+            "val_macro_f1": float(best_val_macro_f1),
+            "val_acc": float(best_checkpoint["val_acc"]),
+            "val_macro_f1_post_ood": float(val_macro_f1_post),
+            "val_acc_post_ood": float(val_acc_post),
+        },
+        "normal_logit_bias": float(model.normal_logit_bias.item()),
         "detailed_metrics": report,
         "classes": classes,
         "total_test_samples": int(len(y_true))
@@ -541,17 +706,20 @@ def run_training(
     with open(output_dir / "test_evaluation_summary.json", "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2)
 
-    # Zapis mapowania klas i historii epok
+    # Zapis mapowania klas i historii epok (standardowy moduł csv)
     classes_info = {
         "classes": classes,
-        "input_shape": [128, 259, 3]
+        "input_shape": list(INPUT_SHAPE)
     }
     with open(output_dir / "classes.json", "w", encoding="utf-8") as f:
         json.dump(classes_info, f, indent=2)
 
-    import pandas as pd
-    history_df = pd.DataFrame(history)
-    history_df.to_csv(output_dir / "training_history.csv", index=False)
+    history_keys = list(history.keys())
+    with open(output_dir / "training_history.csv", "w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow(history_keys)
+        for row_idx in range(len(history["train_loss"])):
+            writer.writerow([history[k][row_idx] for k in history_keys])
 
     plot_and_save_confusion_matrix(y_true, y_pred, classes, output_dir / "confusion_matrix.png")
     plot_and_save_training_curves(history, output_dir / "training_curves.png")
@@ -570,13 +738,23 @@ def main():
     parser.add_argument("--no-recording-balance", action="store_true", default=False, help="Wyłącz WeightedRandomSampler równoważący nagrania")
     parser.add_argument("--dataset-dir", type=str, default="dataset_encoded", help="Ścieżka do dataset_encoded")
     parser.add_argument("--output-dir", type=str, default="training_output", help="Katalog wyjściowy")
-    parser.add_argument("--patience", type=int, default=12, help="Cierpliwość EarlyStopping (wg val_macro_f1)")
+    parser.add_argument("--patience", type=int, default=15, help="Cierpliwość EarlyStopping (wg val_macro_f1)")
+    parser.add_argument("--min-epochs", type=int, default=15, help="Minimalna liczba epok przed uruchomieniem EarlyStopping")
+    parser.add_argument("--seed", type=int, default=777, help="Ziarno losowości RNG")
     parser.add_argument("--use-smpc", action="store_true", default=False, help="Włącz architekturę Sub-Center Multi-Prototype Cosine (SMPC)")
     parser.add_argument("--smpc-subcenters", type=int, default=3, help="Liczba podcentrów na klasę uszkodzenia (M)")
-    parser.add_argument("--smpc-margin", type=float, default=0.25, help="Margines kątowy ArcFace m (w radianach)")
+    parser.add_argument("--smpc-margin", type=float, default=0.10, help="Margines kątowy ArcFace m (w radianach)")
+    parser.add_argument("--smpc-margin-warmup-epochs", type=int, default=5, help="Liczba epok liniowego warmup marginesu ArcFace")
+    parser.add_argument("--smpc-proto-lr-mult", type=float, default=0.5, help="Mnożnik LR dla prototypów SMPC")
     parser.add_argument("--smpc-scale", type=float, default=16.0, help="Czynnik skalowania s dla podobieństw cosinusowych")
     parser.add_argument("--smpc-ortho-lambda", type=float, default=0.10, help="Waga straty ortogonalności podcentrów")
     parser.add_argument("--smpc-ortho-threshold", type=float, default=0.30, help="Próg odpychania podcentrów w stracie ortogonalności")
+    parser.add_argument("--smpc-inter-lambda", type=float, default=2.0, help="Waga kary separacji międzyklasowej prototypów")
+    parser.add_argument("--smpc-inter-threshold", type=float, default=0.10, help="Próg odpychania międzyklasowego prototypów")
+    parser.add_argument("--normal-target-share", type=float, default=0.40, help="Docelowy udział klasy 'normal' w samplerze")
+    parser.add_argument("--ood-threshold-min", type=float, default=0.20, help="Dolny próg przycinania kalibracji OOD")
+    parser.add_argument("--target-val-fpr", type=float, default=0.09, help="Docelowy maksymalny FPR walidacyjny dla kalibracji normal_logit_bias (<= 0 wyłącza)")
+    parser.add_argument("--label-smoothing", type=float, default=0.03, help="Wygładzanie etykiet w funkcji straty")
     args = parser.parse_args()
 
     ds_dir = resolve_dataset_dir(args.dataset_dir)
@@ -592,15 +770,25 @@ def main():
         lr=args.lr,
         weight_decay=args.weight_decay,
         patience=args.patience,
+        min_epochs=args.min_epochs,
         use_smpc=args.use_smpc,
         smpc_subcenters=args.smpc_subcenters,
         smpc_margin=args.smpc_margin,
+        smpc_margin_warmup_epochs=args.smpc_margin_warmup_epochs,
+        smpc_proto_lr_mult=args.smpc_proto_lr_mult,
         smpc_scale=args.smpc_scale,
         smpc_ortho_lambda=args.smpc_ortho_lambda,
         smpc_ortho_threshold=args.smpc_ortho_threshold,
+        smpc_inter_lambda=args.smpc_inter_lambda,
+        smpc_inter_threshold=args.smpc_inter_threshold,
+        normal_target_share=args.normal_target_share,
+        ood_threshold_min=args.ood_threshold_min,
+        target_val_fpr=args.target_val_fpr,
+        label_smoothing=args.label_smoothing,
         mixup_alpha=args.mixup_alpha,
         dropout_rate=args.dropout,
         balance_by_recording=not args.no_recording_balance,
+        seed=args.seed,
     )
 
 

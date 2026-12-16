@@ -148,7 +148,7 @@ Przyjmujemy następującą architekturę pipeline'u przetwarzania danych (zaimpl
     
       
     
-2. **Podział na poziomie plików źródłowych (File-Level Stratified Split):** Podział w proporcji `70% Train / 15% Validate / 15% Test` wykonywany jest na całych nagraniach źródłowych przed ich pocięciem na 3-sekundowe okna. Całkowicie eliminuje to wyciek danych (_Data Leakage_).
+2. **Podział na poziomie plików źródłowych (File-Level Stratified Group Split):** Podział w proporcji `68% Train / 14% Validate / 18% Test` wykonywany jest na całych nagraniach źródłowych przed ich pocięciem na 3-sekundowe okna (a pliki syntetyczne `synth_*`/`oe_*` trafiają wyłącznie do `train`). Całkowicie eliminuje to wyciek danych (_Data Leakage_).
     
       
     
@@ -179,7 +179,7 @@ Przyjmujemy następującą architekturę pipeline'u przetwarzania danych (zaimpl
 - **Utrata informacji o bezwzględnej głośności:** Normalizacja każdego 3-sekundowego wycinka z osobna sprawia, że bardzo cichy szum sprawnego dysku zostanie wzmocniony do takiego samego poziomu szczytowego jak głośne zgrzytanie.
     
       
-    - _Mitygacja:_ Rozróżnienie opiera się na strukturze widmowej (płaskość widma, centroida) oraz kanałach `Delta` / `Delta-Delta`, a całkowicie puste (ciche) okna są odrzucane progiem energetycznym `RMS < 1e-4` przed normalizacją.
+    - _Mitygacja:_ Rozróżnienie opiera się na strukturze widmowej (płaskość widma, centroida) oraz kanałach `Delta` / `Delta-Delta`, a całkowicie puste (ciche) okna są odrzucane progiem energetycznym `RMS < 0.002` przed normalizacją.
         
           
         

@@ -32,36 +32,134 @@ RPM_PROFILES = {
         "nominal_rpm": 7200,
         "f0": 120.0,
         "f_range": (114.0, 126.0),  # +/- 6.0 Hz (tolerancja degradacji łożysk)
-        "multipliers": [2.0, 3.0, 4.0, 5.0, 6.0, 12.0],
+        "multipliers": [2.0, 3.0, 4.0, 5.0, 6.0, 9.0, 12.0],
     },
     "10000_rpm": {
         "nominal_rpm": 10000,
         "f0": 166.67,
-        "f_range": (160.0, 173.0),
-        "multipliers": [2.0, 3.0, 4.0, 6.0, 12.0],
-    }
+        "f_range": (160.67, 172.67),
+        "multipliers": [2.0, 3.0, 4.0, 5.0, 6.0, 12.0],
+    },
+    "15000_rpm": {
+        "nominal_rpm": 15000,
+        "f0": 250.0,
+        "f_range": (243.5, 256.5),
+        "multipliers": [2.0, 3.0, 4.0, 5.0, 6.0],
+    },
 }
 
 
+def _sanitize_zero_mean(y: np.ndarray) -> Tuple[np.ndarray, float]:
+    """Usuwa NaN/Inf oraz DC offset i zwraca (y_clean, zero_mean_rms)."""
+    arr = np.asarray(y, dtype=np.float32)
+    if arr.size == 0:
+        return arr, 0.0
+    arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
+    arr = arr - float(np.mean(arr))
+    rms = float(np.sqrt(np.mean(arr ** 2)))
+    return arr, rms
+
+
+def _interpolate_peak_freq_hz(spec: np.ndarray, peak_bin: int, bin_width: float) -> float:
+    """Paraboliczna interpolacja szczytu widma z kontrolą lokalnego maksimum."""
+    if peak_bin <= 0 or peak_bin >= len(spec) - 1:
+        return float(peak_bin * bin_width)
+    alpha = float(spec[peak_bin - 1])
+    beta = float(spec[peak_bin])
+    gamma = float(spec[peak_bin + 1])
+    denom = 2.0 * (2.0 * beta - alpha - gamma)
+    if beta >= alpha and beta >= gamma and denom > 1e-12:
+        delta = max(-0.5, min(0.5, (gamma - alpha) / denom))
+    else:
+        delta = 0.0
+    return float((peak_bin + delta) * bin_width)
+
+
+def compute_welch_avg_and_max_spectra(
+    y: np.ndarray,
+    sr: int = TARGET_SR,
+    n_fft: int = 8192
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Oblicza widmo średnie Welcha oraz widmo Max-Hold (parytet z RpmHarmonicsAnalyzer.java).
+    """
+    arr = np.nan_to_num(np.asarray(y, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+    if arr.size == 0:
+        freqs = np.fft.rfftfreq(n_fft, 1.0 / sr)
+        zeros = np.zeros_like(freqs, dtype=np.float32)
+        return freqs, zeros, zeros
+
+    arr = arr - float(np.mean(arr))
+    hann = (0.5 * (1.0 - np.cos(2.0 * np.pi * np.arange(n_fft) / n_fft))).astype(np.float64)
+    hop = n_fft // 2
+
+    if len(arr) < n_fft:
+        padded = np.zeros(n_fft, dtype=np.float64)
+        padded[:len(arr)] = arr
+        spec_c = np.fft.rfft(padded * hann)
+        pwr = (spec_c.real ** 2 + spec_c.imag ** 2) / float(n_fft)
+        amp = np.sqrt(pwr).astype(np.float32)
+        freqs = np.fft.rfftfreq(n_fft, 1.0 / sr)
+        return freqs, amp, amp.copy()
+
+    n_segs = (len(arr) - n_fft) // hop + 1
+    avg_pwr = np.zeros(n_fft // 2 + 1, dtype=np.float64)
+    max_pwr = np.zeros(n_fft // 2 + 1, dtype=np.float64)
+
+    for s in range(n_segs):
+        off = s * hop
+        seg = arr[off:off + n_fft].astype(np.float64) * hann
+        spec_c = np.fft.rfft(seg)
+        pwr = spec_c.real ** 2 + spec_c.imag ** 2
+        avg_pwr += pwr
+        max_pwr = np.maximum(max_pwr, pwr)
+
+    avg_spec = np.sqrt(avg_pwr / (max(1, n_segs) * float(n_fft))).astype(np.float32)
+    max_spec = np.sqrt(max_pwr / float(n_fft)).astype(np.float32)
+    freqs = np.fft.rfftfreq(n_fft, 1.0 / sr)
+    return freqs, avg_spec, max_spec
+
+
 def compute_high_res_spectrum(y: np.ndarray, sr: int = TARGET_SR, n_fft: int = 8192) -> Tuple[np.ndarray, np.ndarray]:
-    """
-    Oblicza widmo amplitudowe o wysokiej rozdzielczości (krok ~2.69 Hz przy 8192 i SR 22050).
-    Stosuje okno Flattop lub Hann z uśrednianiem segmentów (Welch).
-    """
-    if len(y) < n_fft:
-        pad_len = n_fft - len(y)
-        y = np.pad(y, (0, pad_len), mode="constant")
-    
-    freqs, psd = signal.welch(
-        y,
-        fs=sr,
-        window="hann",
-        nperseg=n_fft,
-        noverlap=n_fft // 2,
-        scaling="spectrum"
-    )
-    amplitude_spectrum = np.sqrt(psd)
-    return freqs, amplitude_spectrum
+    """Oblicza uśrednione widmo amplitudowe Welcha (domyślnie n_fft=8192, krok ~2.69 Hz przy 22050 Hz)."""
+    freqs, avg_spec, _ = compute_welch_avg_and_max_spectra(y, sr=sr, n_fft=n_fft)
+    return freqs, avg_spec
+
+
+def _compute_local_median_background(
+    spec: np.ndarray,
+    freqs: np.ndarray,
+    center_freq: float,
+    radius_hz: float,
+    exclude_hz: float
+) -> float:
+    mask = (freqs >= center_freq - radius_hz) & (freqs <= center_freq + radius_hz) & (np.abs(freqs - center_freq) > exclude_hz)
+    vals = spec[mask]
+    return float(np.median(vals)) if vals.size > 0 else 1e-6
+
+
+def _is_mains_hum_confounder(
+    spec: np.ndarray,
+    freqs: np.ndarray,
+    nominal_rpm: int,
+    f0_peak_val: float
+) -> bool:
+    """Odrzuca przydźwięk sieciowy (60 Hz -> 120 Hz; 50/100 Hz -> 250 Hz)."""
+    if nominal_rpm == 7200:
+        bin_60 = int(np.argmin(np.abs(freqs - 60.0)))
+        if 1 <= bin_60 < len(spec) - 1:
+            bg_60 = _compute_local_median_background(spec, freqs, float(freqs[bin_60]), 20.0, 5.5)
+            if (spec[bin_60] / max(bg_60, 1e-6)) >= 3.0 and spec[bin_60] >= 0.75 * f0_peak_val:
+                return True
+    elif nominal_rpm == 15000:
+        bin_50 = int(np.argmin(np.abs(freqs - 50.0)))
+        bin_100 = int(np.argmin(np.abs(freqs - 100.0)))
+        if 1 <= bin_50 < len(spec) - 1 and 1 <= bin_100 < len(spec) - 1:
+            p50 = spec[bin_50] / max(_compute_local_median_background(spec, freqs, float(freqs[bin_50]), 20.0, 5.5), 1e-6)
+            p100 = spec[bin_100] / max(_compute_local_median_background(spec, freqs, float(freqs[bin_100]), 20.0, 5.5), 1e-6)
+            if p50 >= 3.0 and p100 >= 2.5:
+                return True
+    return False
 
 
 def evaluate_harmonic_comb(
@@ -70,77 +168,95 @@ def evaluate_harmonic_comb(
     f0_target: float,
     f_range: Tuple[float, float],
     multipliers: List[float],
-    bandwidth_hz: float = 3.5
+    bandwidth_hz: float = 3.5,
+    sr: int = TARGET_SR,
+    nominal_rpm: Optional[int] = None,
 ) -> Dict[str, Any]:
     """
-    Dynamic Harmonic Tracking via Pitch Harmonizer:
-    Wyszukuje optymalny f0 w przedziale f_range (uwzględniając spadek prędkości obrotowej wywołany uszkodzeniem łożysk),
+    Dynamic Harmonic Tracking via Pitch Harmonizer (parytet z RpmHarmonicsAnalyzer.java):
+    Wyszukuje optymalny f0 w przedziale f_range z interpolacją paraboliczną,
     a następnie dynamicznie śledzi wyższe harmoniczne h_freq = m * f0_exact_freq.
     """
-    total_energy = np.sum(spec**2) + 1e-12
-    
+    total_energy = float(np.sum(spec ** 2)) + 1e-12
+    bin_width = float(freqs[1] - freqs[0]) if len(freqs) > 1 else (float(sr) / 4096.0)
+
     # 1. Sprawdzenie piku podstawowego f0 w dynamicznym oknie f_range
     f_min, f_max = f_range
     idx_f0 = np.where((freqs >= f_min) & (freqs <= f_max))[0]
     if len(idx_f0) == 0:
         return {"detected": False, "score": 0.0, "f0_found": 0.0, "prominence": 0.0}
-    
-    f0_max_idx = idx_f0[np.argmax(spec[idx_f0])]
-    f0_peak_val = spec[f0_max_idx]
-    f0_exact_freq = freqs[f0_max_idx]
-    
+
+    # Preferuj prawdziwe lokalne maksimum, fallback do maksimum w przedziale
+    best_f0_bin = int(idx_f0[0])
+    f0_peak_val = 0.0
+    found_local_peak = False
+    for b in idx_f0:
+        bi = int(b)
+        if 1 <= bi < len(spec) - 1 and spec[bi] >= spec[bi - 1] and spec[bi] >= spec[bi + 1]:
+            if not found_local_peak or spec[bi] > f0_peak_val:
+                found_local_peak = True
+                f0_peak_val = float(spec[bi])
+                best_f0_bin = bi
+        elif not found_local_peak and spec[bi] > f0_peak_val:
+            f0_peak_val = float(spec[bi])
+            best_f0_bin = bi
+
+    f0_exact_freq = _interpolate_peak_freq_hz(spec, best_f0_bin, bin_width)
+
+    if nominal_rpm is None:
+        nominal_rpm = int(round(f0_target * 60.0))
+    if _is_mains_hum_confounder(spec, freqs, nominal_rpm, f0_peak_val):
+        return {
+            "detected": False,
+            "score": 0.0,
+            "f0_found": float(f0_exact_freq),
+            "f0_prominence": 0.0,
+            "f0_sharpness": 1.0,
+            "harmonics_matched": 0,
+            "harmonics_total": len(multipliers),
+            "harmonic_energy_ratio": 0.0,
+        }
+
     # Tło lokalne wokół f0 (poza pasmem piku)
-    local_bg_idx = np.where((freqs >= f0_target - 25.0) & (freqs <= f0_target + 25.0))[0]
-    local_bg_idx = [i for i in local_bg_idx if abs(freqs[i] - f0_exact_freq) > bandwidth_hz]
-    local_bg = np.median(spec[local_bg_idx]) if len(local_bg_idx) > 0 else 1e-6
-    
-    f0_prominence = f0_peak_val / (local_bg + 1e-9)
-    
+    local_bg = _compute_local_median_background(spec, freqs, float(freqs[best_f0_bin]), 25.0, bandwidth_hz)
+    f0_prominence = f0_peak_val / max(local_bg, 1e-6)
+
     # 2. Dynamiczne śledzenie wyższych harmonicznych proporcjonalnie do f0_exact_freq
     harmonic_hits = 0
-    harmonic_energy = (f0_peak_val ** 2)
+    harmonic_energy = f0_peak_val ** 2
     has_2nd_harmonic_hit = False
     spec_mean = float(np.mean(spec))
-    
+
     for m in multipliers:
         h_freq = f0_exact_freq * m
-        if h_freq >= (TARGET_SR / 2.0) - 60.0:
+        if h_freq >= (float(sr) / 2.0) - 60.0:
             continue
 
         h_tol = max(bandwidth_hz * 1.5, h_freq * 0.025)
         idx_h = np.where((freqs >= h_freq - h_tol) & (freqs <= h_freq + h_tol))[0]
         if len(idx_h) > 0:
-            h_peak = np.max(spec[idx_h])
-            # Tło lokalne dla danej harmonicznej: dynamiczne skalowanie promienia okna
-            # zapobiega wyzerowaniu liczby binów tła gdy h_tol przekracza sztywne 30 Hz (dla f > 1200 Hz)
+            h_peak = float(np.max(spec[idx_h]))
             h_bg_window = max(40.0, h_tol * 2.0)
             h_bg_idx = np.where((freqs >= h_freq - h_bg_window) & (freqs <= h_freq + h_bg_window))[0]
-            h_bg_idx = [i for i in h_bg_idx if abs(freqs[i] - h_freq) > h_tol]
-            h_bg = np.median(spec[h_bg_idx]) if len(h_bg_idx) > 0 else 1e-6
-            
-            # Wymóg: wyrazistość względem lokalnego tła (> 1.6x) ORAZ bezwzględna energia względem średniej widma (> 5%)
-            if (h_peak / (h_bg + 1e-9) > 1.6) and (h_peak > spec_mean * 0.05):
+            h_bg_idx = h_bg_idx[np.abs(freqs[h_bg_idx] - h_freq) > h_tol]
+            h_bg = float(np.median(spec[h_bg_idx])) if len(h_bg_idx) > 0 else 1e-6
+
+            if (h_peak / max(h_bg, 1e-6) > 1.6) and (h_peak > spec_mean * 0.05):
                 harmonic_hits += 1
-                harmonic_energy += (h_peak ** 2)
+                harmonic_energy += h_peak ** 2
                 if abs(m - 2.0) < 0.01:
                     has_2nd_harmonic_hit = True
-                
+
     # Wyznaczenie ostrości piku f0 względem bocznych ramion (+/- 2 biny widma)
-    if f0_max_idx >= 2 and f0_max_idx + 2 < len(spec):
-        skirt = (spec[f0_max_idx - 2] + spec[f0_max_idx + 2]) / 2.0
-        f0_sharpness = float(f0_peak_val / (skirt + 1e-9))
+    if best_f0_bin >= 2 and best_f0_bin + 2 < len(spec):
+        skirt = (float(spec[best_f0_bin - 2]) + float(spec[best_f0_bin + 2])) / 2.0
+        f0_sharpness = float(f0_peak_val / max(skirt, 1e-9))
     else:
         f0_sharpness = 1.0
 
-    comb_score = (f0_prominence * 0.4) + (harmonic_hits / len(multipliers) * 6.0)
+    comb_score = (min(f0_prominence, 10.0) * 0.4) + (harmonic_hits / len(multipliers) * 6.0)
     energy_ratio = float(harmonic_energy / total_energy)
 
-    # Kryteria detekcji rotacji HDD:
-    # 1. Multi-harmonic comb: harmonic_hits >= 2 i comb_score >= 3.0 oraz f0_prominence >= 2.2
-    #    (lub f0_prominence >= 1.8 przy min. 3 harmonicznych i comb_score >= 3.8)
-    # 2. Silny 2-tonowy rotor z f0 i 2f0 (np. autentyczne silniki FDB): harmonic_hits >= 1,
-    #    f0_prominence >= 3.0, comb_score >= 3.0, POD WARUNKIEM że trafienie przypada na 2. harmoniczną (m=2.0)
-    #    oraz ostrość piku f0_sharpness >= 6.0 (wyklucza szerokie wybrzuszenia modulacji wibrato głosu)
     multi_hit_comb = (
         harmonic_hits >= 2
         and comb_score >= 3.0
@@ -161,7 +277,7 @@ def evaluate_harmonic_comb(
         (multi_hit_comb or single_2nd_harmonic_comb)
         and (energy_ratio >= 0.005 or harmonic_hits >= 4)
     )
-    
+
     return {
         "detected": bool(comb_detected),
         "score": float(comb_score),
@@ -183,39 +299,30 @@ def verify_temporal_pitch_stationarity(
 ) -> bool:
     """
     Weryfikacja stacjonarności częstotliwości podstawowej f0 w czasie.
-    Autentyczny silnik HDD wykazuje sztywną mechaniczną stabilność obrotów (wow & flutter < 0.05%, dryf < 0.2 Hz).
-    Głos ludzki (wibrato) oraz syreny charakteryzują się dynamiczną modulacją częstotliwości (FM delta >= 3.0 Hz).
-    Odrzuca sygnały, jeśli różnica częstotliwości f0 pomiędzy oknami przekracza max_delta_hz.
     """
     if len(y) < sr * 2.5:
         return True
 
-    # 5 niespójnych (incommensurate) przesunięć czasowych w oknie 3.0s,
-    # eliminujących ryzyko rezonansu fazowego ze standardowymi częstotliwościami wibrato mowy (3, 5, 8 Hz)
+    y_clean, _ = _sanitize_zero_mean(y)
     offsets = [0, int(0.37 * sr), int(0.83 * sr), int(1.41 * sr), int(2.11 * sr)]
     hann = 0.5 * (1.0 - np.cos(2.0 * np.pi * np.arange(n_fft) / n_fft))
     bin_width = sr / n_fft
 
-    k_min = max(1, int(np.ceil((f0_found - 5.0) / bin_width)))
-    k_max = min(n_fft // 2 - 1, int(np.floor((f0_found + 5.0) / bin_width)))
+    k_min = max(1, int(np.floor((f0_found - 5.0) / bin_width)))
+    k_max = min(n_fft // 2 - 2, int(np.ceil((f0_found + 5.0) / bin_width)))
     if k_min > k_max:
         k_min = max(1, int(np.round((f0_found - 5.0) / bin_width)))
-        k_max = min(n_fft // 2 - 1, int(np.round((f0_found + 5.0) / bin_width)))
+        k_max = min(n_fft // 2 - 2, int(np.round((f0_found + 5.0) / bin_width)))
 
     f_subs = []
     for off in offsets:
-        if off + n_fft > len(y):
+        if off + n_fft > len(y_clean):
             continue
-        chunk = y[off : off + n_fft] * hann
+        chunk = y_clean[off:off + n_fft] * hann
         spec = np.abs(np.fft.rfft(chunk, n=n_fft))
 
-        k_peak = k_min + int(np.argmax(spec[k_min : k_max + 1]))
-        alpha = float(spec[k_peak - 1])
-        beta = float(spec[k_peak])
-        gamma = float(spec[k_peak + 1])
-        denom = 2.0 * (2.0 * beta - alpha - gamma)
-        delta = (gamma - alpha) / denom if denom != 0.0 else 0.0
-        f_sub = (k_peak + delta) * bin_width
+        k_peak = k_min + int(np.argmax(spec[k_min:k_max + 1]))
+        f_sub = _interpolate_peak_freq_hz(spec, k_peak, bin_width)
         f_subs.append(f_sub)
 
     if len(f_subs) < 3:
@@ -225,34 +332,74 @@ def verify_temporal_pitch_stationarity(
     return bool(delta_f <= max_delta_hz)
 
 
+def _detect_stall_beep_freq(
+    spec: np.ndarray,
+    freqs: np.ndarray,
+    mean_energy: float,
+    min_prominence: float
+) -> float:
+    """Pasmowa detekcja pisku stojana (1050-3500 Hz) zgodna z RpmHarmonicsAnalyzer.java."""
+    bin_width = float(freqs[1] - freqs[0]) if len(freqs) > 1 else (TARGET_SR / 4096.0)
+    m_band = (freqs >= 1050.0) & (freqs <= 3500.0)
+    total_e = float(np.sum(spec ** 2)) + 1e-12
+    if float(np.sum(spec[m_band] ** 2)) / total_e < 0.005:
+        return 0.0
+
+    bin_min = max(1, int(1050.0 / bin_width))
+    bin_max = min(len(spec) - 2, int(3500.0 / bin_width))
+    max_peak_val = 0.0
+    max_peak_bin = -1
+
+    for b in range(bin_min, bin_max + 1):
+        val = float(spec[b])
+        if val > max_peak_val and val > mean_energy * 2.0 and val > spec[b - 1] and val > spec[b + 1]:
+            bg_low = max(0, b - 12)
+            bg_high = min(len(spec) - 1, b + 12)
+            bg_vals = [float(spec[k]) for k in range(bg_low, bg_high + 1) if abs(k - b) > 2]
+            local_bg = float(np.median(bg_vals)) if bg_vals else mean_energy
+            if (val / max(local_bg, 1e-12)) >= min_prominence:
+                max_peak_val = val
+                max_peak_bin = b
+
+    if max_peak_bin <= 0:
+        return 0.0
+    return _interpolate_peak_freq_hz(spec, max_peak_bin, bin_width)
+
+
 def analyze_frequency_peaks(y: np.ndarray, sr: int = TARGET_SR) -> Dict[str, Any]:
     """
-    Główna funkcja analizy częstotliwościowej nagrania audio.
-    Zwraca:
-    - Wykryty profil RPM ('5400_rpm', '7200_rpm', '10000_rpm' lub None)
-    - Obecność ostrych pików częstotliwościowych (Piszczenie silnika, pisk głowic)
-    - Czy sygnał jest stacjonarny mechanicznie (HDD) czy jest szumem wentylatora / mową
+    Główna funkcja analizy częstotliwościowej nagrania audio (parytet z RpmHarmonicsAnalyzer.java).
     """
-    rms = float(np.sqrt(np.mean(y ** 2)))
-    if rms < 0.002:
+    y_clean, rms = _sanitize_zero_mean(y)
+    if not np.isfinite(rms) or rms < 0.002 or y_clean.size == 0:
         return {
             "status": "SILENCE",
             "detected_rpm": None,
             "rpm_confidence": 0.0,
             "has_rotation": False,
-            "rms": rms,
+            "has_stall_beep": False,
+            "stall_beep_freq_hz": 0.0,
+            "rms": rms if np.isfinite(rms) else 0.0,
             "dominant_peaks": []
         }
 
-    freqs, spec = compute_high_res_spectrum(y, sr=sr, n_fft=8192)
-    
+    freqs, avg_spec, max_spec = compute_welch_avg_and_max_spectra(y_clean, sr=sr, n_fft=8192)
+
     # 1. Weryfikacja profili RPM z dynamicznym śledzeniem harmonicznych
     best_rpm = None
     best_rpm_data = None
     best_score = 0.0
-    
+
     for rpm_key, profile in RPM_PROFILES.items():
-        res = evaluate_harmonic_comb(freqs, spec, profile["f0"], profile["f_range"], profile["multipliers"])
+        res = evaluate_harmonic_comb(
+            freqs,
+            avg_spec,
+            profile["f0"],
+            profile["f_range"],
+            profile["multipliers"],
+            sr=sr,
+            nominal_rpm=profile["nominal_rpm"],
+        )
         if res["detected"] and res["score"] > best_score:
             best_score = res["score"]
             best_rpm = rpm_key
@@ -261,49 +408,38 @@ def analyze_frequency_peaks(y: np.ndarray, sr: int = TARGET_SR) -> Dict[str, Any
     # Weryfikacja stacjonarności rotacji wrzeciona (odrzucenie modulacji głosu i syren)
     if best_rpm is not None and best_rpm_data is not None:
         f0_detected = best_rpm_data["f0_found"]
-        if not verify_temporal_pitch_stationarity(y, f0_detected, sr=sr):
+        if not verify_temporal_pitch_stationarity(y_clean, f0_detected, sr=sr):
             best_rpm = None
             best_rpm_data = None
             best_score = 0.0
 
-    # 2. Wykrywanie dominujących ostrych pików w całym paśmie (np. pisk stojana 1000 - 3000 Hz)
-    peaks, properties = signal.find_peaks(spec, prominence=np.mean(spec) * 2.5, distance=15)
+    # 2. Wykrywanie dominujących ostrych pików w całym paśmie (diagnostyka)
+    peaks, properties = signal.find_peaks(avg_spec, prominence=np.mean(avg_spec) * 2.5, distance=8)
     top_peaks = []
     if len(peaks) > 0:
-        sorted_indices = np.argsort(spec[peaks])[::-1][:8]
+        sorted_indices = np.argsort(avg_spec[peaks])[::-1][:8]
         for idx in sorted_indices:
             p_idx = peaks[idx]
             top_peaks.append({
                 "frequency_hz": round(float(freqs[p_idx]), 1),
-                "amplitude": float(spec[p_idx]),
+                "amplitude": float(avg_spec[p_idx]),
                 "prominence": round(float(properties["prominences"][idx]), 4)
             })
 
-    # 3. Sprawdzenie charakteru sygnału (Wentylator PC vs Wirujący HDD)
+    # 3. Sprawdzenie charakteru sygnału
     has_hdd_rotation = (best_rpm is not None)
 
-    # 4. Test obecności pisku stojana (Stall Beep) przy zatartym silniku:
-    # Zatarte silniki wrzeciona (Seized Spindle) emitują ostry pisk między 1050 a 3500 Hz
-    # przy braku prawidłowej, stabilnej rotacji silnika (has_rotation == False)!
-    # Wymóg min. 0.5% energii w paśmie 1050 - 3500 Hz chroni przed cichymi szumami tła i cewkami zasilaczy.
+    # 4. Pasmowy test obecności pisku stojana (Stall Beep 1050-3500 Hz) na avg i max_spec
     has_high_stall_beep = False
     stall_beep_freq = 0.0
     if not has_hdd_rotation:
-        m_band = (freqs >= 1050.0) & (freqs <= 3500.0)
-        beep_band_energy_ratio = float(np.sum(spec[m_band]**2) / (np.sum(spec**2) + 1e-12))
-        if beep_band_energy_ratio >= 0.005:
-            for p in top_peaks:
-                f_p = p["frequency_hz"]
-                if 1050.0 <= f_p <= 3500.0:
-                    # Weryfikacja wyrazistości piku względem lokalnego tła w otoczeniu +/- 65 Hz
-                    m_bg = (freqs >= f_p - 65.0) & (freqs <= f_p + 65.0) & (np.abs(freqs - f_p) > 12.0)
-                    local_bg = float(np.median(spec[m_bg])) if np.sum(m_bg) > 0 else float(np.mean(spec))
-                    prominence_ratio = p["amplitude"] / (local_bg + 1e-9)
-                    if (p["prominence"] > np.mean(spec) * 1.5 or p["amplitude"] > np.mean(spec) * 2.0) and prominence_ratio >= 2.0:
-                        has_high_stall_beep = True
-                        stall_beep_freq = f_p
-                        break
-    
+        mean_avg = float(np.mean(avg_spec))
+        stall_beep_freq = _detect_stall_beep_freq(avg_spec, freqs, mean_avg, 2.0)
+        if stall_beep_freq <= 0.0:
+            mean_max = float(np.mean(max_spec))
+            stall_beep_freq = _detect_stall_beep_freq(max_spec, freqs, mean_max, 2.5)
+        has_high_stall_beep = (stall_beep_freq > 0.0)
+
     return {
         "status": "ANALYZED",
         "rms": round(rms, 5),

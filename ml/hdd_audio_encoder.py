@@ -17,7 +17,6 @@ Zgodność z ADR-001:
 7. Zbiory validate i test w 100% czyste, bez nakładania okien (step=3.0s).
 """
 
-import os
 import re
 import sys
 import random
@@ -26,18 +25,11 @@ import argparse
 from pathlib import Path
 from typing import Tuple, List, Dict, Callable, Optional
 import numpy as np
-import soundfile as sf
 import librosa
 from tqdm import tqdm
 import warnings
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
-if str(PROJECT_ROOT / "ml") not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT / "ml"))
-
-warnings.filterwarnings("ignore")
 
 # =====================================================================
 # 1. KONFIGURACJA PIPELINE'U
@@ -57,6 +49,8 @@ HOP_LENGTH = 256
 N_MELS = 128
 FMIN = 50.0
 FMAX = 10000.0
+MIN_AUDIO_DURATION = 1.5
+CROSSFADE_MS = 20.0
 
 AUDIO_EXTENSIONS = {".wav", ".mp3", ".flac", ".ogg"}
 
@@ -67,20 +61,26 @@ AUDIO_EXTENSIONS = {".wav", ".mp3", ".flac", ".ogg"}
 
 def normalize_waveform_peak(y: np.ndarray, eps: float = 1e-6) -> np.ndarray:
     """Normalizacja szczytowa (Peak Normalization) fali audio do zakresu [-1.0, 1.0]."""
-    y = y - np.mean(y)  # Usunięcie DC offsetu
-    peak = np.max(np.abs(y))
+    y = np.nan_to_num(np.asarray(y, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+    if y.size == 0:
+        return y
+    y = y - float(np.mean(y))  # Usunięcie DC offsetu
+    peak = float(np.max(np.abs(y)))
     if peak > eps:
-        return y / peak
+        return (y / peak).astype(np.float32)
     return y
 
 
 def normalize_waveform_rms(y: np.ndarray, target_rms: float = 0.05, eps: float = 1e-6) -> np.ndarray:
     """Alternatywna normalizacja energii (RMS) surowego sygnału audio."""
-    y = y - np.mean(y)
-    current_rms = np.sqrt(np.mean(y ** 2))
+    y = np.nan_to_num(np.asarray(y, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+    if y.size == 0:
+        return y
+    y = y - float(np.mean(y))
+    current_rms = float(np.sqrt(np.mean(y ** 2)))
     if current_rms > eps:
         y_norm = y * (target_rms / current_rms)
-        return np.clip(y_norm, -1.0, 1.0)
+        return np.clip(y_norm, -1.0, 1.0).astype(np.float32)
     return y
 
 
@@ -140,11 +140,48 @@ def normalize_tensor_minmax(tensor: np.ndarray, channel_axis: int = -1, eps: flo
 # 3. EKSTRAKCJA CECH CZASOWO-CZĘSTOTLIWOŚCIOWYCH
 # =====================================================================
 
+def loop_pad_with_crossfade(
+    y: np.ndarray,
+    target_samples: int,
+    sr: int = TARGET_SR,
+    crossfade_ms: float = CROSSFADE_MS,
+) -> np.ndarray:
+    """
+    Dopełnia sygnał krótszy niż `target_samples` przez cykliczne zapętlenie
+    z krótkim raised-cosine crossfade na łączeniach, bez skoków amplitudy.
+    """
+    if target_samples <= 0:
+        return np.zeros(0, dtype=np.float32)
+
+    y_arr = np.nan_to_num(np.asarray(y, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+    if len(y_arr) == 0:
+        return np.zeros(target_samples, dtype=np.float32)
+
+    if len(y_arr) >= target_samples:
+        return y_arr[:target_samples].astype(np.float32)
+
+    fade_samples = min(int(round(sr * crossfade_ms / 1000.0)), len(y_arr) // 2)
+    out = y_arr.copy()
+    if fade_samples > 0:
+        t_fade = np.linspace(0.0, np.pi, fade_samples, dtype=np.float32)
+        fade_in = 0.5 * (1.0 - np.cos(t_fade))
+        fade_out = 1.0 - fade_in
+
+    while len(out) < target_samples:
+        if fade_samples > 0:
+            out[-fade_samples:] = out[-fade_samples:] * fade_out + y_arr[:fade_samples] * fade_in
+            out = np.concatenate((out, y_arr[fade_samples:]))
+        else:
+            out = np.concatenate((out, y_arr))
+
+    return out[:target_samples].astype(np.float32)
+
+
 def encode_audio_chunk(
     y_chunk: np.ndarray,
     sr: int = TARGET_SR,
-    waveform_norm_fn: Callable[[np.ndarray], np.ndarray] = normalize_waveform_peak,
-    tensor_norm_fn: Callable[[np.ndarray], np.ndarray] = normalize_tensor_zscore,
+    waveform_norm_fn: Optional[Callable[[np.ndarray], np.ndarray]] = normalize_waveform_peak,
+    tensor_norm_fn: Optional[Callable[..., np.ndarray]] = normalize_tensor_zscore,
     tensor_format: str = "tf"
 ) -> np.ndarray:
     """
@@ -155,8 +192,7 @@ def encode_audio_chunk(
     """
     target_samples = int(CHUNK_DURATION * sr)  # 66 150 próbek
     if len(y_chunk) < target_samples:
-        pad_width = target_samples - len(y_chunk)
-        y_chunk = np.pad(y_chunk, (0, pad_width), mode="constant")
+        y_chunk = loop_pad_with_crossfade(y_chunk, target_samples, sr=sr, crossfade_ms=CROSSFADE_MS)
     elif len(y_chunk) > target_samples:
         y_chunk = y_chunk[:target_samples]
 
@@ -211,43 +247,60 @@ def slice_waveform(
     Dzieli sygnał na 3-sekundowe okna.
     - Dla zbioru train: 50% overlap (krok 1.5s).
     - Dla zbiorów validate/test: 0% overlap (krok 3.0s).
-    - Filtruje martwe fragmenty o znikomej energii RMS < 0.002.
+    - Filtruje martwe fragmenty o znikomej energii zero-mean RMS < 0.002.
     """
+    y_arr = np.nan_to_num(np.asarray(y, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+    if y_arr.size == 0:
+        return []
+
     step_dur = (chunk_dur - overlap_dur) if (is_train and overlap_dur > 0) else chunk_dur
     chunk_samples = int(chunk_dur * sr)
     step_samples = int(step_dur * sr)
+    min_samples = int(MIN_AUDIO_DURATION * sr)
 
-    if len(y) < chunk_samples:
-        rms = np.sqrt(np.mean(y ** 2))
-        return [y] if rms >= 0.002 else []
+    if len(y_arr) < min_samples:
+        return []
+
+    if len(y_arr) < chunk_samples:
+        c_zm = y_arr - float(np.mean(y_arr))
+        rms = float(np.sqrt(np.mean(c_zm ** 2)))
+        if rms >= 0.002:
+            return [loop_pad_with_crossfade(y_arr, chunk_samples, sr=sr, crossfade_ms=CROSSFADE_MS)]
+        return []
 
     chunks = []
-    for start in range(0, len(y) - chunk_samples + 1, step_samples):
-        chunk = y[start:start + chunk_samples]
-        rms = np.sqrt(np.mean(chunk ** 2))
-        if rms >= 0.002:  # Odrzucanie szumu mikrofonu i ciszy
+    for start in range(0, len(y_arr) - chunk_samples + 1, step_samples):
+        chunk = y_arr[start:start + chunk_samples]
+        c_zm = chunk - float(np.mean(chunk))
+        rms = float(np.sqrt(np.mean(c_zm ** 2)))
+        if rms >= 0.002:  # Odrzucanie szumu mikrofonu i ciszy (ADR-001)
             chunks.append(chunk)
 
-    if not chunks and len(y) >= chunk_samples:
-        chunks.append(y[:chunk_samples])
-
     return chunks
+
+
+_SESSION_ID_CLUSTERS = {
+    "114172": "freesound_session_114172",
+    "114173": "freesound_session_114172",
+    "114174": "freesound_session_114172",
+}
 
 
 def extract_recording_group_key(path: Path) -> str:
     """
     Wyodrębnia kanoniczny klucz grupy fizycznego nagrania/źródła (np. Freesound ID lub bazę nazwy
-    bez przyrostków _partN / _loadN / _loop_N / _vN / _chunkN), aby wszystkie fragmenty
-    tego samego nagrania trafiały wyłącznie do jednego splitu (Zero Data Leakage).
+    bez przyrostków segmentacji), aby wszystkie fragmenty tego samego nagrania trafiały
+    wyłącznie do jednego splitu (Zero Data Leakage).
     """
     stem = path.stem.lower()
     fs_match = re.search(r"freesound_(\d+)", stem)
     if fs_match:
-        return f"freesound_{fs_match.group(1)}"
+        fid = fs_match.group(1)
+        return _SESSION_ID_CLUSTERS.get(fid, f"freesound_{fid}")
 
-    # Usunięcie typowych sufiksów segmentacji jednego nagrania lub augmentacji
-    base = re.sub(r"(_part\d+|_load\d+|_loop_?\d+|_loop|_v\d+|_chunk\d+)$", "", stem)
+    base = re.sub(r"(_part\d+|_load\d+|_loop_?\d+|_loop|_v\d+|_chunk\d+|_\d+)$", "", stem)
     base = re.sub(r"(_mp3|_m4a)$", "", base)
+    base = re.sub(r"([a-z]{4,})\d$", r"\1", base)
     return base
 
 
@@ -258,7 +311,8 @@ def split_files(
 ) -> Dict[str, List[Tuple[Path, str]]]:
     """
     Dzieli zbiór na poziomie grup fizycznych nagrań źródłowych (Group Split — Zero Data Leakage).
-    Gwarantuje rozłączność kluczy grup między train, validate i test.
+    Pliki syntetyczne (synth_*, oe_*, github_hdds_*) kieruje wyłącznie do train, utrzymując validate i test
+    w 100% na autentycznych nagraniach. Gwarantuje globalną rozłączność kluczy grup.
     """
     rng = random.Random(seed)
 
@@ -266,25 +320,35 @@ def split_files(
     classes.sort()
 
     splits: Dict[str, List[Tuple[Path, str]]] = {"train": [], "validate": [], "test": []}
+    train_groups_global: set = set()
+    val_groups_global: set = set()
+    test_groups_global: set = set()
 
     for cls in classes:
         cls_dir = input_dir / cls
         files = [p for p in cls_dir.rglob("*") if p.is_file() and p.suffix.lower() in AUDIO_EXTENSIONS]
         files.sort()
 
-        groups: Dict[str, List[Path]] = {}
+        real_groups: Dict[str, List[Path]] = {}
+        train_only_files: List[Path] = []
         for f in files:
+            if f.name.lower().startswith(("synth_", "oe_", "github_hdds_")):
+                train_only_files.append(f)
+                continue
             gkey = extract_recording_group_key(f)
-            groups.setdefault(gkey, []).append(f)
+            real_groups.setdefault(gkey, []).append(f)
 
-        group_keys = sorted(groups.keys())
+        for f in train_only_files:
+            splits["train"].append((f, cls))
+            train_groups_global.add(extract_recording_group_key(f))
+
+        group_keys = sorted(real_groups.keys())
         rng.shuffle(group_keys)
 
         n_groups = len(group_keys)
         n_train = int(n_groups * ratios[0])
         n_val = int(n_groups * ratios[1])
 
-        # Gwarancja reprezentacji rzadkich klas w zbiorze testowym i walidacyjnym
         if n_groups >= 3:
             if (n_groups - (n_train + n_val)) == 0 and n_train > 1:
                 n_train -= 1
@@ -301,14 +365,22 @@ def split_files(
         assert not (set(val_keys) & set(test_keys))
 
         for k in train_keys:
-            for f in groups[k]:
+            train_groups_global.add(k)
+            for f in real_groups[k]:
                 splits["train"].append((f, cls))
         for k in val_keys:
-            for f in groups[k]:
+            val_groups_global.add(k)
+            for f in real_groups[k]:
                 splits["validate"].append((f, cls))
         for k in test_keys:
-            for f in groups[k]:
+            test_groups_global.add(k)
+            for f in real_groups[k]:
                 splits["test"].append((f, cls))
+
+    # Globalna weryfikacja rozłączności grup ponad wszystkimi klasami
+    if (train_groups_global & val_groups_global) or (train_groups_global & test_groups_global) or (val_groups_global & test_groups_global):
+        overlap = (train_groups_global & val_groups_global) | (train_groups_global & test_groups_global) | (val_groups_global & test_groups_global)
+        raise RuntimeError(f"Wykryto przeciek kluczy grup między splitami: {sorted(overlap)}")
 
     return splits
 
@@ -340,7 +412,9 @@ def process_dataset(
             out_class_dir.mkdir(parents=True, exist_ok=True)
 
             try:
-                y, sr = librosa.load(str(fpath), sr=TARGET_SR, mono=True)
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    y, sr = librosa.load(str(fpath), sr=TARGET_SR, mono=True)
             except Exception as e:
                 print(f"Błąd odczytu {fpath.name}: {e}")
                 continue
@@ -348,23 +422,20 @@ def process_dataset(
             audio_variants = [y]
 
             # Augmentacja audio WYŁĄCZNIE w zbiorze treningowym dla klas mniejszościowych
+            # (bez pitch_shift dla 'normal', aby zachować fizyczną dokładność częstotliwości RPM 90/120 Hz)
             if is_train and label in ["scratching", "beeping"]:
                 try:
                     y_up = librosa.effects.pitch_shift(y, sr=sr, n_steps=1.5)
                     y_down = librosa.effects.pitch_shift(y, sr=sr, n_steps=-1.5)
                     audio_variants.extend([y_up, y_down])
-                except Exception:
-                    pass
-            elif is_train and label == "normal":
-                try:
-                    y_shift = librosa.effects.pitch_shift(y, sr=sr, n_steps=1.0)
-                    audio_variants.append(y_shift)
-                except Exception:
-                    pass
+                except Exception as e:
+                    print(f"[Ostrzeżenie] Błąd pitch_shift dla {fpath.name}: {e}")
 
             for v_idx, y_var in enumerate(audio_variants):
                 var_tag = f"_v{v_idx}" if v_idx > 0 else ""
                 chunks = slice_waveform(y_var, sr, is_train=is_train)
+                if v_idx == 0 and not chunks:
+                    print(f"[Ostrzeżenie] Pominięto plik ciszy (0 ramek >= 0.002 RMS): {fpath.name}")
 
                 for c_idx, chunk in enumerate(chunks):
                     tensor = encode_audio_chunk(chunk, sr=sr, tensor_format="tf")
@@ -379,6 +450,11 @@ def process_dataset(
 
 
 if __name__ == "__main__":
+    if str(PROJECT_ROOT) not in sys.path:
+        sys.path.insert(0, str(PROJECT_ROOT))
+    if str(PROJECT_ROOT / "ml") not in sys.path:
+        sys.path.insert(0, str(PROJECT_ROOT / "ml"))
+
     parser = argparse.ArgumentParser(description="Enkoder audio do tensorów .npy (ADR-001).")
     parser.add_argument("--input-dir", type=str, default=str(INPUT_DIR), help="Katalog wejściowy dataset_categorized")
     parser.add_argument("--output-dir", type=str, default=str(OUTPUT_DIR), help="Katalog wyjściowy dataset_encoded")

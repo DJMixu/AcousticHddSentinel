@@ -159,7 +159,7 @@ def run_full_evaluation():
         is_train = (split_name == "train")
 
         # Aby test nie trwał zbyt długo, dla zbioru train próbkujemy reprezentatywny podzbiór
-        # (do 120 plików: po max 30 na klasę), a zbiór testowy badamy w 100% (wszystkie 74 pliki)!
+        # (do 80 plików: po max 20 na klasę), a zbiór testowy badamy w 100%!
         if is_train:
             selected_files = []
             class_counts = {c: 0 for c in CLASSES}
@@ -392,8 +392,8 @@ def run_full_evaluation():
                     amb_raw_false_alarms += 1
                 if eval_res["dsp_is_fault"]:
                     amb_dsp_false_alarms += 1
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"  [WARN] Błąd odczytu pliku tła {af.name}: {e}")
 
     amb_raw_fpr = (amb_raw_false_alarms / amb_total * 100.0) if amb_total > 0 else 0.0
     amb_dsp_fpr = (amb_dsp_false_alarms / amb_total * 100.0) if amb_total > 0 else 0.0

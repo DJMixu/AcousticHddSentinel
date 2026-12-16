@@ -27,6 +27,7 @@ if str(PROJECT_ROOT / "ml") not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT / "ml"))
 
 from ml.hdd_audio_encoder import encode_audio_chunk
+from ml.rpm_harmonics_analyzer import analyze_frequency_peaks
 
 SAMPLE_RATE = 22050
 CHUNK_SAMPLES = 66150
@@ -166,6 +167,7 @@ def compile_java_parity_runner(javac: Path, build_dir: Path) -> None:
         dsp_src_dir / "StftTransformer.java",
         dsp_src_dir / "MelFilterBank.java",
         dsp_src_dir / "AudioPreprocessor.java",
+        dsp_src_dir / "RpmHarmonicsAnalyzer.java",
     ]
     for src in required_sources:
         if not src.is_file():
@@ -183,22 +185,37 @@ import java.nio.file.Files;
 
 public final class ParityRunner {
     public static void main(String[] args) throws Exception {
-        if (args.length != 2) {
-            throw new IllegalArgumentException("Usage: ParityRunner <inRawFloat32> <outRawFloat32>");
+        if (args.length != 3 || (!"tensor".equals(args[0]) && !"rpm".equals(args[0]))) {
+            throw new IllegalArgumentException("Usage: ParityRunner <tensor|rpm> <inRawFloat32> <outFile>");
         }
-        byte[] inBytes = Files.readAllBytes(new File(args[0]).toPath());
+        byte[] inBytes = Files.readAllBytes(new File(args[1]).toPath());
         FloatBuffer fb = ByteBuffer.wrap(inBytes).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer();
         float[] samples = new float[fb.remaining()];
         fb.get(samples);
 
-        AudioPreprocessor preprocessor = new AudioPreprocessor();
-        float[] flatTensor = preprocessor.processAudioChunkToFlatTensor(samples);
-
-        ByteBuffer outBb = ByteBuffer.allocate(flatTensor.length * Float.BYTES).order(ByteOrder.LITTLE_ENDIAN);
-        for (float v : flatTensor) {
-            outBb.putFloat(v);
+        if ("tensor".equals(args[0])) {
+            AudioPreprocessor preprocessor = new AudioPreprocessor();
+            float[] flatTensor = preprocessor.processAudioChunkToFlatTensor(samples);
+            ByteBuffer outBb = ByteBuffer.allocate(flatTensor.length * Float.BYTES).order(ByteOrder.LITTLE_ENDIAN);
+            for (float v : flatTensor) {
+                outBb.putFloat(v);
+            }
+            Files.write(new File(args[2]).toPath(), outBb.array());
+        } else {
+            RpmHarmonicsAnalyzer rpmAnalyzer = new RpmHarmonicsAnalyzer();
+            RpmHarmonicsAnalyzer.RpmResult r = rpmAnalyzer.analyzeChunk(samples);
+            String line = String.format(
+                    java.util.Locale.US,
+                    "%s|%s|%d|%.2f|%s|%.2f",
+                    r.hasRotation ? "1" : "0",
+                    r.detectedRpm != null ? r.detectedRpm : "NONE",
+                    r.nominalRpm,
+                    r.f0FoundHz,
+                    r.hasStallBeep ? "1" : "0",
+                    r.stallBeepFreqHz
+            );
+            Files.writeString(new File(args[2]).toPath(), line);
         }
-        Files.write(new File(args[1]).toPath(), outBb.array());
     }
 }
 """,
@@ -252,6 +269,7 @@ def verify_dsp_parity() -> bool:
                     "-cp",
                     str(build_dir),
                     "com.acoustichddsentinel.dsp.ParityRunner",
+                    "tensor",
                     str(in_raw),
                     str(out_raw),
                 ],
@@ -298,6 +316,66 @@ def verify_dsp_parity() -> bool:
         return False
 
     print("\n[OK] Pełna parzystość numeryczna DSP Python <-> Java 17 potwierdzona (< 1e-4)!")
+    print("=" * 88)
+
+    # 4. Parytet logiczny i częstotliwościowy RpmHarmonicsAnalyzer Python <-> Java 17
+    print("\n" + "=" * 88)
+    print("TEST PARZYSTOŚCI RPM HARMONICS ANALYZER: PYTHON vs ANDROID (Java 17)")
+    print("=" * 88)
+    rng_rpm = np.random.default_rng(77)
+    t_rpm = np.linspace(0.0, 3.0, CHUNK_SAMPLES, endpoint=False, dtype=np.float32)
+
+    rpm_cases: List[Tuple[str, np.ndarray]] = [
+        ("rpm:5400", (0.30 * np.sin(2 * np.pi * 90 * t_rpm) + 0.18 * np.sin(2 * np.pi * 180 * t_rpm) + 0.10 * np.sin(2 * np.pi * 270 * t_rpm) + 0.015 * rng_rpm.standard_normal(CHUNK_SAMPLES)).astype(np.float32)),
+        ("rpm:7200", (0.35 * np.sin(2 * np.pi * 120 * t_rpm) + 0.20 * np.sin(2 * np.pi * 240 * t_rpm) + 0.12 * np.sin(2 * np.pi * 360 * t_rpm) + 0.015 * rng_rpm.standard_normal(CHUNK_SAMPLES)).astype(np.float32)),
+        ("rpm:10000", (0.30 * np.sin(2 * np.pi * 166.67 * t_rpm) + 0.18 * np.sin(2 * np.pi * 333.34 * t_rpm) + 0.10 * np.sin(2 * np.pi * 500.0 * t_rpm) + 0.015 * rng_rpm.standard_normal(CHUNK_SAMPLES)).astype(np.float32)),
+        ("rpm:pc_fan_140hz", (0.08 * np.sin(2 * np.pi * 140 * t_rpm) + 0.05 * rng_rpm.standard_normal(CHUNK_SAMPLES)).astype(np.float32)),
+        ("rpm:voice_vibrato_120hz", (0.35 * np.sin(2 * np.pi * np.cumsum(120.0 + 15.0 * np.sin(2 * np.pi * 5.0 * t_rpm)) / SAMPLE_RATE) + 0.25 * np.sin(4 * np.pi * np.cumsum(120.0 + 15.0 * np.sin(2 * np.pi * 5.0 * t_rpm)) / SAMPLE_RATE)).astype(np.float32)),
+        ("rpm:stall_beep_1500hz", (0.25 * np.sin(2 * np.pi * 1500 * t_rpm) + 0.08 * np.sin(2 * np.pi * 3000 * t_rpm) + 0.01 * rng_rpm.standard_normal(CHUNK_SAMPLES)).astype(np.float32)),
+        ("rpm:silence", np.zeros(CHUNK_SAMPLES, dtype=np.float32)),
+    ]
+
+    rpm_all_passed = True
+    with tempfile.TemporaryDirectory(prefix="acoustic_rpm_parity_") as tmp:
+        build_dir = Path(tmp)
+        compile_java_parity_runner(javac, build_dir)
+        for idx, (r_name, sig) in enumerate(rpm_cases):
+            sig_f32 = np.ascontiguousarray(sig, dtype=np.float32)
+            py_res = analyze_frequency_peaks(sig_f32, sr=SAMPLE_RATE)
+
+            in_raw = build_dir / f"rpm_in_{idx}.raw"
+            out_txt = build_dir / f"rpm_out_{idx}.txt"
+            sig_f32.tofile(str(in_raw))
+            run_res = subprocess.run(
+                [str(java), "-cp", str(build_dir), "com.acoustichddsentinel.dsp.ParityRunner", "rpm", str(in_raw), str(out_txt)],
+                capture_output=True,
+                text=True,
+            )
+            if run_res.returncode != 0:
+                raise RuntimeError(f"Java RPM ParityRunner błąd ({r_name}): {run_res.stderr}")
+
+            parts = out_txt.read_text(encoding="utf-8").strip().split("|")
+            j_rot = (parts[0] == "1")
+            j_rpm = None if parts[1] == "NONE" else parts[1]
+            j_stall = (parts[4] == "1")
+            j_stall_freq = float(parts[5])
+
+            py_rot = bool(py_res["has_rotation"])
+            py_rpm = py_res["detected_rpm"]
+            py_stall = bool(py_res.get("has_stall_beep", False))
+            py_stall_freq = float(py_res.get("stall_beep_freq_hz", 0.0))
+
+            freq_ok = (not py_stall and not j_stall) or abs(py_stall_freq - j_stall_freq) <= 6.0
+            ok = (py_rot == j_rot) and (py_rpm == j_rpm) and (py_stall == j_stall) and freq_ok
+            if not ok:
+                rpm_all_passed = False
+            print(f"{r_name:<24} PY(rot={py_rot}, rpm={py_rpm}, stall={py_stall}@{py_stall_freq:.1f}) vs JAVA(rot={j_rot}, rpm={j_rpm}, stall={j_stall}@{j_stall_freq:.1f}) -> {'PASS' if ok else 'FAIL'}")
+
+    if not rpm_all_passed:
+        print("\n[FAIL] Wykryto rozbieżność RpmHarmonicsAnalyzer Python vs Java!")
+        return False
+
+    print("\n[OK] Pełna parzystość RpmHarmonicsAnalyzer Python <-> Java 17 potwierdzona!")
     print("=" * 88)
     return True
 

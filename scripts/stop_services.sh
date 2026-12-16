@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+set -euo pipefail
 # stop_services.sh — Zatrzymywanie usług LLM (zwalnianie zasobów i RAM/VRAM)
 echo "=== Zatrzymywanie usług LLM ==="
 

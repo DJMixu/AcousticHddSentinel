@@ -289,12 +289,17 @@ def run_assessment():
     print("\n[2/3] Weryfikacja statystyczna tensorów po normalizacji (dataset_encoded)...")
     encoded_stats = analyze_encoded_tensors_profile()
     if encoded_stats:
+        nan_count = int(encoded_stats["nan_tensors"])
+        inf_count = int(encoded_stats["inf_tensors"])
+        status_label = "BRAK NaN/Inf" if (nan_count == 0 and inf_count == 0) else "WYKRYTO BŁĘDY NUMERYCZNE!"
         print(f"  - Zbadano tensorów:               {encoded_stats['total_tensors']}")
-        print(f"  - Liczba wartości NaN / Inf:       {encoded_stats['nan_tensors']} / {encoded_stats['inf_tensors']} (idealnie czyste)")
+        print(f"  - Liczba wartości NaN / Inf:       {nan_count} / {inf_count} ({status_label})")
         print(f"  - Kanał 0 (Log-Mel)     mean:      {encoded_stats['channel_0_log_mel']['mean_of_means']:.6f} | std: {encoded_stats['channel_0_log_mel']['mean_of_stds']:.6f}")
         print(f"  - Kanał 1 (Delta)       mean:      {encoded_stats['channel_1_delta']['mean_of_means']:.6f} | std: {encoded_stats['channel_1_delta']['mean_of_stds']:.6f}")
         print(f"  - Kanał 2 (Delta-Delta) mean:      {encoded_stats['channel_2_delta_delta']['mean_of_means']:.6f} | std: {encoded_stats['channel_2_delta_delta']['mean_of_stds']:.6f}")
         print(f"  - Udział próbek poza 3-sigma:      {encoded_stats['mean_3sigma_outlier_pct']:.2f}% (zgodne z rozkładem zbliżonym do Gaussa)")
+        if nan_count > 0 or inf_count > 0:
+            raise AssertionError(f"Wykryto uszkodzone tensory w datasecie: nan={nan_count}, inf={inf_count}")
 
     # 3. Wykresy diagnostyczne
     print("\n[3/3] Generowanie wykresu diagnostycznego jakości normalizacji...")

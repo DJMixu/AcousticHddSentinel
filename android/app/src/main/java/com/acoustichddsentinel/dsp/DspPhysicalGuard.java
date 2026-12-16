@@ -352,7 +352,7 @@ public class DspPhysicalGuard {
                 || isFanOrPurifier
                 || isPeriodicMetronome
                 || effectiveClippingVeto
-                || (isCityTrafficNoise && crestFactor < 4.0f);
+                || (isCityTrafficNoise && (crestFactor < 4.0f || (crestFactor < 5.0f && kurtosis < 4.5f && highFreqFraction < 0.005f)));
 
         if (vetoClickingCondition) {
             if (probs[1] > 0.05f) {
@@ -401,7 +401,7 @@ public class DspPhysicalGuard {
         boolean vetoBeepingCondition = hasNormalRotation
                 || (!hasStallTone && isFanOrPurifier)
                 || isPeriodicMetronome
-                || (!isStrongStallTone && isClipped)
+                || (!isStrongStallTone && effectiveClippingVeto)
                 || (!hasStallTone && isCityTrafficNoise);
 
         if (vetoBeepingCondition) {
@@ -499,7 +499,7 @@ public class DspPhysicalGuard {
                 if (k >= bin50 && k <= bin300) accLow += pwr;
                 if (k >= bin100 && k <= bin1500) accLowMid += pwr;
                 if (k >= bin4000 && k <= bin10000) accHigh += pwr;
-                if (k >= bin1000) accMidHigh += pwr;
+                if (k >= bin1000 && k <= bin10000) accMidHigh += pwr;
             }
         }
 
@@ -818,7 +818,10 @@ public class DspPhysicalGuard {
         }
         if (count == 0) return 1e-12f;
         Arrays.sort(windageMedianScratch, 0, count);
-        return windageMedianScratch[count / 2];
+        if ((count & 1) == 1) {
+            return windageMedianScratch[count / 2];
+        }
+        return 0.5f * (windageMedianScratch[count / 2 - 1] + windageMedianScratch[count / 2]);
     }
 
     public static float[] removeDcOffsetInto(float[] raw, float[] dst) {
@@ -925,13 +928,18 @@ public class DspPhysicalGuard {
         }
 
         Arrays.sort(sorted, 0, nFrames);
-        float median = sorted[nFrames / 2];
+        float median = ((nFrames & 1) == 1)
+                ? sorted[nFrames / 2]
+                : 0.5f * (sorted[nFrames / 2 - 1] + sorted[nFrames / 2]);
 
         for (int f = 0; f < nFrames; f++) {
             absDev[f] = Math.abs(frameRms[f] - median);
         }
         Arrays.sort(absDev, 0, nFrames);
-        float madSigma = 1.4826f * absDev[nFrames / 2];
+        float absDevMedian = ((nFrames & 1) == 1)
+                ? absDev[nFrames / 2]
+                : 0.5f * (absDev[nFrames / 2 - 1] + absDev[nFrames / 2]);
+        float madSigma = 1.4826f * absDevMedian;
 
         float threshold = Math.max(median * 1.6f, median + 3.5f * madSigma);
 

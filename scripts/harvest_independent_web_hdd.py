@@ -20,6 +20,7 @@ import hashlib
 import subprocess
 import urllib.request
 import urllib.parse
+import tempfile
 import numpy as np
 import soundfile as sf
 
@@ -87,9 +88,9 @@ DIRECT_SOURCES = [
     }
 ]
 
-# Dodajmy źródła z glandais/winchester (z lokalnego klonu /tmp/winchester_repo)
-WINCHESTER_DIR = "/tmp/winchester_repo/docs/writing/simulating-a-hard-disk/media"
-if os.path.exists(WINCHESTER_DIR):
+# Opcjonalne źródła lokalne z glandais/winchester
+WINCHESTER_DIR = os.environ.get("WINCHESTER_MEDIA_DIR", "")
+if WINCHESTER_DIR and os.path.exists(WINCHESTER_DIR):
     for f in sorted(os.listdir(WINCHESTER_DIR)):
         if f.endswith(".m4a"):
             DIRECT_SOURCES.append({
@@ -175,7 +176,7 @@ def process_file_to_adr001(src_path, out_wav):
         "-ar", "22050", "-ac", "1",
         out_wav
     ]
-    ret = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    ret = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
     return ret.returncode == 0 and os.path.exists(out_wav)
 
 def check_audio_quality(wav_path):
@@ -355,10 +356,15 @@ def main():
     with open(METADATA_FILE, "w", encoding="utf-8") as f:
         json.dump(metadata, f, indent=2, ensure_ascii=False)
 
-    # Zaktualizuj existing_raw_hashes.txt o nowo pobrane unikalne hashe
+    # Dopisz tylko nowe hashe, bez duplikowania istniejących wpisów
+    recorded_hashes = load_existing_hashes()
+    os.makedirs(os.path.dirname(EXISTING_HASHES_FILE), exist_ok=True)
     with open(EXISTING_HASHES_FILE, "a", encoding="utf-8") as f_hash:
         for sid, info in metadata.items():
-            f_hash.write(f"{info['md5']} {os.path.join(OUTPUT_DIR, info['file'])}\n")
+            h_val = info.get("md5", "")
+            if h_val and h_val not in recorded_hashes:
+                f_hash.write(f"{h_val} {os.path.join(OUTPUT_DIR, info['file'])}\n")
+                recorded_hashes.add(h_val)
 
     print("\n=======================================================")
     print(f"PODSUMOWANIE POBIERANIA Z NIEZALEŻNYCH STRON (INDEPENDENT WEB HDD):")

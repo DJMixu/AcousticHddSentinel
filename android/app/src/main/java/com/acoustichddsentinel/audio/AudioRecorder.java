@@ -547,7 +547,7 @@ public class AudioRecorder {
 
                 int windowSize = DspConstants.CHUNK_SAMPLES; // 66150 próbek (3.0s)
                 int step = windowSize / 2;                   // 33075 próbek (1.5s - 50% overlap)
-                int maxWindows = Math.max(1, (maxSeconds * 2) - 1);
+                int maxWindows = Math.max(1, (int) Math.floor((maxSeconds - DspConstants.CHUNK_DURATION_SEC) / 1.5f) + 1);
                 int maxCapacity = maxSeconds * targetSr + 16384;
 
                 float[] sampleBuffer = new float[maxCapacity];

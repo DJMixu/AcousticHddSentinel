@@ -35,19 +35,12 @@ from ml.dsp_adversarial_guard import DSPAdversarialGuard, CLASSES
 from ml.hdd_audio_encoder import split_files, slice_waveform, encode_audio_chunk, TARGET_SR
 from ml.rpm_harmonics_analyzer import analyze_frequency_peaks
 
-MAIN_REPO_FALLBACK = Path("/home/DJMixu/Pulpit/AcousticHddSentinel")
-
-CATEGORIZED_DIR = PROJECT_ROOT / "dataset_categorized"
-if not CATEGORIZED_DIR.exists() and (MAIN_REPO_FALLBACK / "dataset_categorized").exists():
-    CATEGORIZED_DIR = MAIN_REPO_FALLBACK / "dataset_categorized"
+DATA_ROOT = Path(os.environ.get("HDD_DATA_ROOT", str(PROJECT_ROOT)))
+CATEGORIZED_DIR = DATA_ROOT / "dataset_categorized"
 
 MODEL_PATH = PROJECT_ROOT / "exported_models" / "best_hdd_cnn_model.onnx"
 if not MODEL_PATH.exists():
     MODEL_PATH = PROJECT_ROOT / "exported_models" / "best_hdd_cnn_model_int8.onnx"
-if not MODEL_PATH.exists() and (MAIN_REPO_FALLBACK / "exported_models" / "best_hdd_cnn_model.onnx").exists():
-    MODEL_PATH = MAIN_REPO_FALLBACK / "exported_models" / "best_hdd_cnn_model.onnx"
-if not MODEL_PATH.exists() and (MAIN_REPO_FALLBACK / "exported_models" / "best_hdd_cnn_model_int8.onnx").exists():
-    MODEL_PATH = MAIN_REPO_FALLBACK / "exported_models" / "best_hdd_cnn_model_int8.onnx"
 
 
 def run_full_dataset_test():
@@ -218,11 +211,18 @@ def run_full_dataset_test():
     if total_dataset_samples > 0:
         print(f"Czas ewaluacji: {elapsed:.2f} s ({elapsed / total_dataset_samples * 1000:.3f} ms / chunk)")
 
-    print("\n--- WYKRYWALNOŚĆ AWARII (RECALL) DLA CAŁEGO DATASETU ---")
-    print(f"1. BEZ DSP (Surowy model, P(fault) >= 0.70):   {total_raw_detected_70}/{total_dataset_faults} ({overall_raw_rec_70:.2f}%)")
-    print(f"2. PO UŻYCIU DSP (Próg operacyjny >= 0.70):   {total_dsp_detected_70}/{total_dataset_faults} ({overall_dsp_rec_70:.2f}%)")
-    print(f"3. PO UŻYCIU DSP (Standardowy próg >= 0.50):   {total_dsp_detected_50}/{total_dataset_faults} ({overall_dsp_rec_50:.2f}%)")
-    print(f"4. PO UŻYCIU DSP (Klasa dominująca argmax):    {total_dsp_detected_argmax}/{total_dataset_faults} ({overall_dsp_rec_argmax:.2f}%)")
+    print("\n--- WYKRYWALNOŚĆ AWARII (RECALL) — ZBIÓR TESTOWY (NIEWIDZIANY) vs CAŁOŚĆ ---")
+    test_kpi = overall_stats.get("test", {})
+    if test_kpi:
+        print(
+            f"  [KPI UNSEEN TEST] BEZ DSP >=0.70: {test_kpi['raw_rec_70']:.2f}% | "
+            f"PO DSP >=0.70: {test_kpi['dsp_rec_70']:.2f}% | PO DSP >=0.50: {test_kpi['dsp_rec_50']:.2f}% | "
+            f"FPR PO DSP: {test_kpi['dsp_fpr_70']:.2f}%"
+        )
+    print(f"1. [ALL SPLITS] BEZ DSP (Surowy model, P(fault) >= 0.70): {total_raw_detected_70}/{total_dataset_faults} ({overall_raw_rec_70:.2f}%)")
+    print(f"2. [ALL SPLITS] PO UŻYCIU DSP (Próg operacyjny >= 0.70): {total_dsp_detected_70}/{total_dataset_faults} ({overall_dsp_rec_70:.2f}%)")
+    print(f"3. [ALL SPLITS] PO UŻYCIU DSP (Standardowy próg >= 0.50): {total_dsp_detected_50}/{total_dataset_faults} ({overall_dsp_rec_50:.2f}%)")
+    print(f"4. [ALL SPLITS] PO UŻYCIU DSP (Klasa dominująca argmax):  {total_dsp_detected_argmax}/{total_dataset_faults} ({overall_dsp_rec_argmax:.2f}%)")
 
     print("\n--- WYKRYWALNOŚĆ PER KLASA USZKODZENIA (PO UŻYCIU DSP, P >= 0.70) ---")
     print(f"{'Typ Uszkodzenia':<25} | {'Łącznie próbek':<15} | {'Wykryte PO DSP':<15} | {'Wykrywalność %':<15}")

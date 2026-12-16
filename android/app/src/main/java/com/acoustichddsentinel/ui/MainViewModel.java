@@ -361,9 +361,10 @@ public class MainViewModel extends AndroidViewModel {
                     }
 
                     // 3. Spójność trzech kolejnych okien sprawnych (Consensus Voting)
-                    if (windowIndex >= 2 && !isFaultWindow) {
-                        ClassificationResult prev1 = windowResults.get(windowIndex - 1);
-                        ClassificationResult prev2 = windowResults.get(windowIndex - 2);
+                    int nRes = windowResults.size();
+                    if (nRes >= 3 && !isFaultWindow) {
+                        ClassificationResult prev1 = windowResults.get(nRes - 2);
+                        ClassificationResult prev2 = windowResults.get(nRes - 3);
                         if (!prev1.isAnomaly() && !prev2.isAnomaly() && confidence >= 0.70f) {
                             Log.i(TAG, "Early Stopping: Konsensus 3 kolejnych okien sprawnych w oknie " + windowIndex);
                             return true;

@@ -26,7 +26,10 @@ import urllib.request
 import urllib.error
 from pathlib import Path
 
-OLLAMA_API_URL = "http://localhost:11434/api"
+_OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "http://localhost:11434").rstrip("/")
+if not _OLLAMA_HOST.startswith(("http://", "https://")):
+    _OLLAMA_HOST = f"http://{_OLLAMA_HOST}"
+OLLAMA_API_URL = f"{_OLLAMA_HOST}/api"
 
 # Domyślne identyfikatory modeli zgodne z regułami globalnymi i AGENTS.md
 MODEL_ARCHITECT = "hf.co/ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF:IQ3_S"
@@ -240,10 +243,10 @@ def unload_model(model_name: str):
             data=json.dumps(payload).encode("utf-8"),
             headers={"Content-Type": "application/json"}
         )
-        with urllib.request.urlopen(req) as resp:
+        with urllib.request.urlopen(req, timeout=10) as resp:
             pass
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"[OSTRZEŻENIE] Nie udało się wyładować modelu {model_name}: {e}", file=sys.stderr)
 
 
 def auto_load_project_context(context_file: str = None) -> str:
@@ -376,6 +379,10 @@ ZADANIE DO ZREALIZOWANIA:
         unload_model(MODEL_ARCHITECT)
         time.sleep(1)
 
+        if not spec_output or not spec_output.strip():
+            print("[BŁĄD] Model Architekta nie zwrócił odpowiedzi (błąd sieci lub puste wyjście).", file=sys.stderr)
+            sys.exit(1)
+
         if arch_only:
             if output_file:
                 with open(output_file, "w", encoding="utf-8") as f:
@@ -445,6 +452,10 @@ Wymagania bezwzględne:
 
     # Zwolnienie VRAM karty GPU po zakończeniu kodowania
     unload_model(MODEL_CODER)
+
+    if not code_output or not code_output.strip():
+        print("[BŁĄD] Model Programisty nie zwrócił odpowiedzi (błąd sieci lub puste wyjście).", file=sys.stderr)
+        sys.exit(1)
 
     if output_file:
         with open(output_file, "w", encoding="utf-8") as f:
@@ -544,14 +555,14 @@ def main():
     parser.add_argument("--temp-arch", type=float, default=0.2, help="Temperatura dla Architekta (domyślnie 0.2)")
     parser.add_argument("--temp-coder", type=float, default=0.1, help="Temperatura dla Programisty (domyślnie 0.1)")
     parser.add_argument("--num-predict", type=int, default=-1, help="Maksymalna liczba generowanych tokenów (-1 = nielimitowane)")
-    parser.add_argument("--arch-only", action="store_true", help="Uruchom tylko etap 1 (Architekt / Specyfikacja)")
-    parser.add_argument("--coder-only", action="store_true", help="Uruchom tylko etap 2 (Programista / Implementacja)")
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument("--arch-only", action="store_true", help="Uruchom tylko etap 1 (Architekt / Specyfikacja)")
+    mode_group.add_argument("--coder-only", action="store_true", help="Uruchom tylko etap 2 (Programista / Implementacja)")
     parser.add_argument("--preset", type=str, choices=list(PRESETS.keys()), default=None,
                         help=f"Predefiniowany profil zadania: {', '.join(PRESETS.keys())}")
     parser.add_argument("--list-presets", action="store_true", help="Wyświetl listę dostępnych profili zadań i zakończ")
     parser.add_argument("--check-ready", action="store_true", help="Sprawdź gotowość Ollama i VRAM (zwraca JSON)")
     parser.add_argument("--free-vram", action="store_true", help="Wyładuj wszystkie modele z VRAM")
-    parser.add_argument("--json-output", action="store_true", help="Wynik w formacie JSON (do integracji z AGY)")
 
     args = parser.parse_args()
 

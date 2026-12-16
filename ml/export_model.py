@@ -10,6 +10,7 @@ do formatów produkcyjnych dla aplikacji mobilnych (Android / iOS / Embedded):
 """
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -17,10 +18,11 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 import numpy as np
 import onnx
+from onnx import shape_inference
 import onnxruntime as ort
 import torch
 from onnxruntime.quantization import (
@@ -39,7 +41,16 @@ CURRENT_DIR = Path(__file__).resolve().parent
 if str(CURRENT_DIR) not in sys.path:
     sys.path.insert(0, str(CURRENT_DIR))
 
-from model_cnn import AcousticHddSentinelCNN
+from ml.model_cnn import AcousticHddSentinelCNN
+from ml.hdd_audio_encoder import (
+    TARGET_SR,
+    N_FFT,
+    HOP_LENGTH,
+    N_MELS,
+    FMIN,
+    FMAX,
+    CHUNK_DURATION,
+)
 
 
 def _find_git_common_root() -> Optional[Path]:
@@ -158,10 +169,39 @@ class HddValidationCalibrationReader(CalibrationDataReader):
         self._iter_idx = 0
 
 
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _atomic_copy_with_verify(src: Path, dst: Path) -> str:
+    """Kopiuje plik atomowo (tmp + os.replace) i weryfikuje sumę SHA-256."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    src_hash = _sha256_file(src)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.", dir=str(dst.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        os.close(fd)
+        shutil.copy2(src, tmp_path)
+        os.replace(tmp_path, dst)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+    dst_hash = _sha256_file(dst)
+    if dst_hash != src_hash:
+        raise RuntimeError(f"Niezgodność SHA-256 po skopiowaniu {src} -> {dst}: {src_hash} != {dst_hash}")
+    return dst_hash
+
+
 def _collect_ood_matmul_exclusions(onnx_model_path: str) -> List[str]:
     """
-    Wykrywa węzły MatMul należące do bramki OOD (wszystkie MatMul poza warstwą dense_features),
-    aby pozostawić operacje podobieństwa cosinusowego / Sigmoid / Log w FP32.
+    Wykrywa węzły MatMul należące do głowicy SMPC i bramki OOD
+    (wszystkie węzły MatMul poza główną warstwą gęstą dense_features),
+    aby pozostawić operacje podobieństwa cosinusowego w precyzji FP32.
     """
     model = onnx.load(onnx_model_path)
     excluded: List[str] = []
@@ -175,16 +215,19 @@ def export_pipeline(
     weights_path: str = "training_output/best_hdd_cnn_model.pt",
     output_dir: str = "exported_models",
     classes_path: str = "training_output/classes.json",
-    calibration_dir: str = "dataset_encoded/validate",
+    calibration_dir: str = "dataset_encoded/train",
+    eval_dir: Optional[str] = "dataset_encoded/validate",
     max_calib_samples: int = 128,
     min_argmax_agreement: float = 0.90,
-):
+    sync_android: bool = False,
+) -> Dict[str, Any]:
     resolved_weights = _resolve_input_path(weights_path)
     if not resolved_weights.is_file():
         raise FileNotFoundError(f"Nie znaleziono pliku wag PyTorch: {weights_path} (szukano: {resolved_weights})")
 
     resolved_classes = _resolve_input_path(classes_path)
     resolved_calib = _resolve_input_path(calibration_dir)
+    resolved_eval = _resolve_input_path(eval_dir) if eval_dir else resolved_calib
 
     out_path = Path(output_dir)
     if not out_path.is_absolute():
@@ -195,6 +238,7 @@ def export_pipeline(
     print("📦 ROZPOCZĘCIE EKSPORTU MODELU ACOUSTIC HDD SENTINEL DLA APLIKACJI")
     print(f"Wagi źródłowe: {resolved_weights}")
     print(f"Katalog kalibracji (QDQ): {resolved_calib}")
+    print(f"Katalog walidacji (FP32 vs INT8): {resolved_eval}")
     print(f"Katalog wyjściowy: {out_path}")
     print("=" * 70)
 
@@ -219,32 +263,52 @@ def export_pipeline(
                 class_names = class_map
     print(f"📋 Wykryte klasy ({len(class_names)}): {class_names}")
 
-    # 2. Inicjalizacja i załadowanie modelu PyTorch (CPU)
+    # 2. Inicjalizacja i bezpieczne załadowanie modelu PyTorch (CPU, weights_only=True, strict=True)
     device = torch.device("cpu")
-    model = AcousticHddSentinelCNN(num_classes=len(class_names))
-    checkpoint = torch.load(str(resolved_weights), map_location=device)
+    checkpoint = torch.load(str(resolved_weights), map_location=device, weights_only=True)
     if isinstance(checkpoint, dict):
         if "state_dict" in checkpoint:
-            model.load_state_dict(checkpoint["state_dict"], strict=False)
+            state_dict = checkpoint["state_dict"]
         elif "model_state_dict" in checkpoint:
-            model.load_state_dict(checkpoint["model_state_dict"], strict=False)
+            state_dict = checkpoint["model_state_dict"]
         else:
-            model.load_state_dict(checkpoint, strict=False)
+            state_dict = checkpoint
     else:
-        model.load_state_dict(checkpoint, strict=False)
+        state_dict = checkpoint
 
-    if (isinstance(checkpoint, dict) and checkpoint.get("open_set_calibrated", False)) or model.fault_prototypes.abs().sum() > 0:
-        model.use_open_set.fill_(True)
+    use_smpc = bool(checkpoint.get("use_smpc", False)) if isinstance(checkpoint, dict) else False
+    if isinstance(state_dict, dict) and "use_smpc_head" in state_dict:
+        use_smpc = bool(state_dict["use_smpc_head"].item())
+
+    smpc_subcenters = 3
+    if isinstance(state_dict, dict) and "smpc_prototypes" in state_dict:
+        proto_t = state_dict["smpc_prototypes"]
+        if hasattr(proto_t, "ndim") and proto_t.ndim == 3:
+            smpc_subcenters = int(proto_t.shape[1])
+
+    model = AcousticHddSentinelCNN(
+        num_classes=len(class_names),
+        use_smpc_head=use_smpc,
+        smpc_subcenters=smpc_subcenters,
+    )
+    model.load_state_dict(state_dict, strict=True)
+
+    has_explicit_ood_key = isinstance(state_dict, dict) and ("use_open_set" in state_dict)
+    if not has_explicit_ood_key:
+        if (isinstance(checkpoint, dict) and checkpoint.get("open_set_calibrated", False)) or model.fault_prototypes.abs().sum() > 0:
+            model.use_open_set.fill_(True)
+
+    if bool(model.use_open_set.item()):
         print("🛡️ Aktywowano wbudowaną bramkę OOD Prototype Rejection (Open-Set Recognition).")
 
     model.eval()
-    print("✅ Model PyTorch pomyślnie załadowany w trybie eval (CPU).")
+    print(f"✅ Model PyTorch pomyślnie załadowany w trybie eval (CPU, smpc={bool(model.use_smpc_head.item())}, M={model.smpc_subcenters}).")
 
     # 3. Przygotowanie przykładowego tensora wejściowego (1, 3, 128, 259)
     torch.manual_seed(42)
     dummy_input = torch.randn(1, 3, 128, 259, dtype=torch.float32)
 
-    # 4. Eksport do ONNX (FP32)
+    # 4. Eksport do ONNX (FP32) + wnioskowanie kształtów (jawny wymiar wyjścia [batch_size, num_classes])
     onnx_fp32_path = out_path / "best_hdd_cnn_model.onnx"
     print("\n[1/4] Eksport do formatu ONNX (FP32, pojedynczy plik)...")
     torch.onnx.export(
@@ -262,6 +326,14 @@ def export_pipeline(
         },
         dynamo=False,
     )
+    fp32_graph = onnx.load(str(onnx_fp32_path))
+    fp32_graph = shape_inference.infer_shapes(fp32_graph)
+    if fp32_graph.graph.output:
+        dims = fp32_graph.graph.output[0].type.tensor_type.shape.dim
+        if len(dims) >= 2:
+            dims[1].ClearField("dim_param")
+            dims[1].dim_value = len(class_names)
+    onnx.save(fp32_graph, str(onnx_fp32_path))
     fp32_size_mb = onnx_fp32_path.stat().st_size / (1024 * 1024)
     print(f"  -> Zapisano: {onnx_fp32_path} ({fp32_size_mb:.2f} MB)")
 
@@ -341,11 +413,13 @@ def export_pipeline(
     print(f"  -> Zapisano TorchScript: {torchscript_path} ({torchscript_path.stat().st_size / (1024*1024):.2f} MB)")
 
     mobile_ptl_path = out_path / "best_hdd_cnn_model_mobile.ptl"
+    has_mobile_ptl = False
     try:
         from torch.utils.mobile_optimizer import optimize_for_mobile
 
         mobile_model = optimize_for_mobile(traced_model)
         mobile_model._save_for_lite_interpreter(str(mobile_ptl_path))
+        has_mobile_ptl = mobile_ptl_path.exists()
         print(f"  -> Zapisano PyTorch Mobile Lite: {mobile_ptl_path} ({mobile_ptl_path.stat().st_size / (1024*1024):.2f} MB)")
     except Exception as e:
         print(f"  [Ostrzeżenie] Eksport Lite Mobile pominięty: {e}")
@@ -367,17 +441,25 @@ def export_pipeline(
     if pt_fp32_max_diff >= 1e-4:
         raise RuntimeError(f"Parzystość PyTorch vs ONNX FP32 przekroczyła 1e-4: {pt_fp32_max_diff:.6e}")
 
-    # 7b. ONNX INT8 QDQ vs ONNX FP32 na wszystkich próbkach walidacyjnych z reader'a
-    calibration_reader.rewind()
+    # 7b. ONNX INT8 QDQ vs ONNX FP32 na rozłącznym zbiorze walidacyjnym (wszystkie .npy w eval_dir)
+    eval_files = sorted(resolved_eval.rglob("*.npy")) if resolved_eval.exists() else []
+    if not eval_files:
+        calibration_reader.rewind()
+        eval_samples = []
+        while True:
+            s = calibration_reader.get_next()
+            if s is None:
+                break
+            eval_samples.append(s)
+    else:
+        eval_samples = [{"input_audio_tensor": _load_npy_as_nchw(p)} for p in eval_files]
+
     argmax_matches = 0
     total_eval = 0
     max_prob_diffs: List[float] = []
     mean_prob_diffs: List[float] = []
 
-    while True:
-        sample = calibration_reader.get_next()
-        if sample is None:
-            break
+    for sample in eval_samples:
         fp32_out = ort_session_fp32.run(None, sample)[0]
         int8_out = ort_session_int8.run(None, sample)[0]
 
@@ -399,7 +481,7 @@ def export_pipeline(
     overall_max_diff = max(max_prob_diffs)
     overall_mean_diff = float(np.mean(mean_prob_diffs))
     print(
-        f"  [INT8 QDQ vs FP32] Próbki: {total_eval} | "
+        f"  [INT8 QDQ vs FP32] Próbki ({resolved_eval.name}): {total_eval} | "
         f"Zgodność argmax: {argmax_matches}/{total_eval} ({argmax_agreement * 100:.2f}%) | "
         f"Mean Abs Diff: {overall_mean_diff:.6f} | Max Abs Diff: {overall_max_diff:.6f}"
     )
@@ -412,23 +494,62 @@ def export_pipeline(
     print("  ✅ Weryfikacja ONNX INT8 QDQ zakończona SUKCESEM!")
 
     # 8. Zapis metadanych i model card
+    artifacts_dict: Dict[str, str] = {
+        "onnx_fp32": "best_hdd_cnn_model.onnx",
+        "onnx_int8": "best_hdd_cnn_model_int8.onnx",
+        "torchscript": "best_hdd_cnn_model_torchscript.pt",
+    }
+    artifact_sha256: Dict[str, str] = {
+        "onnx_fp32": _sha256_file(onnx_fp32_path),
+        "onnx_int8": _sha256_file(onnx_int8_path),
+        "torchscript": _sha256_file(torchscript_path),
+    }
+    if has_mobile_ptl:
+        artifacts_dict["pytorch_mobile"] = "best_hdd_cnn_model_mobile.ptl"
+        artifact_sha256["pytorch_mobile"] = _sha256_file(mobile_ptl_path)
+
+    active_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    total_params = sum(p.numel() for p in model.parameters())
+    is_smpc_active = bool(model.use_smpc_head.item())
+    is_ood_active = bool(model.use_open_set.item())
+
     model_metadata = {
         "model_name": "AcousticHddSentinelCNN",
-        "version": "1.0.0",
-        "architecture": "4-block 2D CNN with BatchNorm and SpatialDropout",
+        "version": "4.0.0" if is_smpc_active else "1.0.0",
+        "architecture": (
+            f"4-block 2D CNN + SMPC Cosine Head (M={model.smpc_subcenters}, scale={float(model.smpc_scale.item()):.1f})"
+            + (" + Open-Set Prototype OOD Gate" if is_ood_active else "")
+            if is_smpc_active
+            else "4-block 2D CNN with BatchNorm and SpatialDropout"
+        ),
+        "smpc": {
+            "enabled": is_smpc_active,
+            "subcenters": model.smpc_subcenters,
+            "scale": float(model.smpc_scale.item()),
+        },
+        "open_set_ood": {
+            "enabled": is_ood_active,
+            "gamma": float(model.gamma.item()),
+            "thresholds": [round(float(t), 4) for t in model.fault_thresholds.tolist()],
+        },
         "quantization": {
             "method": "static_qdq",
             "format": "QDQ",
             "activation_type": "QUInt8",
             "weight_type": "QInt8",
+            "calibration_dir": str(resolved_calib.name),
             "calibration_samples": len(calibration_reader.samples),
+            "eval_dir": str(resolved_eval.name),
+            "eval_samples": total_eval,
             "argmax_agreement_vs_fp32": round(argmax_agreement, 4),
             "mean_abs_prob_diff_vs_fp32": round(overall_mean_diff, 6),
+            "max_abs_prob_diff_vs_fp32": round(overall_max_diff, 6),
         },
-        "parameters_count": sum(p.numel() for p in model.parameters()),
+        "parameters_count": active_params,
+        "total_parameters_count": total_params,
         "classes": class_names,
         "input_specification": {
-            "shape_channel_first": [1, 3, 128, 259],
+            "shape_channel_first": [1, 3, N_MELS, 259],
             "data_type": "float32",
             "channels": [
                 "Channel 0: Log-Mel Spectrogram",
@@ -436,28 +557,27 @@ def export_pipeline(
                 "Channel 2: Delta-Delta (2nd temporal derivative)",
             ],
             "dsp_parameters": {
-                "sample_rate_hz": 22050,
-                "n_fft": 1024,
-                "hop_length": 256,
-                "n_mels": 128,
-                "f_min_hz": 50.0,
-                "f_max_hz": 10000.0,
-                "chunk_duration_sec": 3.0,
-                "samples_per_chunk": 66150,
+                "sample_rate_hz": TARGET_SR,
+                "n_fft": N_FFT,
+                "hop_length": HOP_LENGTH,
+                "n_mels": N_MELS,
+                "f_min_hz": FMIN,
+                "f_max_hz": FMAX,
+                "chunk_duration_sec": CHUNK_DURATION,
+                "samples_per_chunk": int(CHUNK_DURATION * TARGET_SR),
+                "rms_silence_threshold": 0.002,
+                "power_to_db_top_db": 80.0,
+                "delta_width": 9,
             },
-            "normalization": "Channel-wise Z-score normalization (MIN_STD=[1.0, 0.15, 0.08])",
+            "normalization": "DC-removal + Peak Normalization [-1, 1] + Channel-wise Z-score (MIN_STD=[1.0, 0.15, 0.08])",
         },
         "output_specification": {
             "shape": [1, len(class_names)],
             "activation": "Softmax",
             "interpretation": "Class probability distribution",
         },
-        "artifacts": {
-            "onnx_fp32": "best_hdd_cnn_model.onnx",
-            "onnx_int8": "best_hdd_cnn_model_int8.onnx",
-            "torchscript": "best_hdd_cnn_model_torchscript.pt",
-            "pytorch_mobile": "best_hdd_cnn_model_mobile.ptl",
-        },
+        "artifacts": artifacts_dict,
+        "artifact_sha256": artifact_sha256,
     }
 
     metadata_path = out_path / "model_card.json"
@@ -471,9 +591,10 @@ def export_pipeline(
     print(f"📄 Zapisano mapowanie klas: {classes_out_path}")
 
     # 9. Generowanie szablonu integracji w czystej Javie 17 (Android ADR-002)
+    classes_java_literal = ", ".join(f'"{c}"' for c in class_names)
     android_snippet_path = out_path / "AcousticClassifierAndroid.java"
     with open(android_snippet_path, "w", encoding="utf-8") as f:
-        f.write('''package com.acoustichddsentinel.ml;
+        f.write(f'''package com.acoustichddsentinel.ml;
 
 import android.content.Context;
 import ai.onnxruntime.OrtEnvironment;
@@ -490,10 +611,10 @@ import java.util.Collections;
  * Szablon inferencji Acoustic HDD Sentinel w 100% czystej Javie 17 (ADR-002).
  * Model ONNX INT8 QDQ: best_hdd_cnn_model_int8.onnx w app/src/main/assets/.
  */
-public class AcousticClassifierAndroid implements AutoCloseable {
-    public static final String[] CLASSES = {"beeping", "clicking", "normal", "scratching"};
+public class AcousticClassifierAndroid implements AutoCloseable {{
+    public static final String[] CLASSES = {{{classes_java_literal}}};
     public static final int CHANNELS = 3;
-    public static final int N_MELS = 128;
+    public static final int N_MELS = {N_MELS};
     public static final int FRAMES = 259;
     public static final int TOTAL_ELEMENTS = CHANNELS * N_MELS * FRAMES;
 
@@ -501,88 +622,101 @@ public class AcousticClassifierAndroid implements AutoCloseable {
     private OrtSession session;
     private volatile boolean isClosed;
 
-    public AcousticClassifierAndroid(Context context) throws IOException, OrtException {
+    public AcousticClassifierAndroid(Context context) throws IOException, OrtException {{
         this.env = OrtEnvironment.getEnvironment();
         byte[] modelBytes = readAssetBytes(context, "best_hdd_cnn_model_int8.onnx");
-        try (OrtSession.SessionOptions options = new OrtSession.SessionOptions()) {
+        try (OrtSession.SessionOptions options = new OrtSession.SessionOptions()) {{
             options.setIntraOpNumThreads(Math.max(1, Runtime.getRuntime().availableProcessors() / 2));
             this.session = env.createSession(modelBytes, options);
-        }
-    }
+        }}
+    }}
 
-    public synchronized ClassificationResult classifyAudioChunk(float[] flatTensorData) throws OrtException {
-        if (isClosed || session == null) {
+    public synchronized ClassificationResult classifyAudioChunk(float[] flatTensorData) throws OrtException {{
+        if (isClosed || session == null) {{
             throw new IllegalStateException("Sesja została zamknięta.");
-        }
-        if (flatTensorData == null || flatTensorData.length != TOTAL_ELEMENTS) {
+        }}
+        if (flatTensorData == null || flatTensorData.length != TOTAL_ELEMENTS) {{
             throw new IllegalArgumentException("Tensor musi zawierać dokładnie " + TOTAL_ELEMENTS + " elementów.");
-        }
-        long[] shape = new long[]{1, CHANNELS, N_MELS, FRAMES};
+        }}
+        for (float v : flatTensorData) {{
+            if (!Float.isFinite(v)) {{
+                throw new IllegalArgumentException("Tensor wejściowy zawiera wartość NaN/Infinity.");
+            }}
+        }}
+        long[] shape = new long[]{{1, CHANNELS, N_MELS, FRAMES}};
         try (OnnxTensor tensor = OnnxTensor.createTensor(env, FloatBuffer.wrap(flatTensorData), shape);
-             OrtSession.Result results = session.run(Collections.singletonMap("input_audio_tensor", tensor))) {
-            float[][] probs = (float[][]) results.get(0).getValue();
+             OrtSession.Result results = session.run(Collections.singletonMap("input_audio_tensor", tensor))) {{
+            float[][] probs = (float[][]) results.get("probabilities").orElse(results.get(0)).getValue();
+            if (probs == null || probs.length == 0 || probs[0].length != CLASSES.length) {{
+                throw new IllegalStateException("Nieoczekiwany kształt wyjścia modelu ONNX.");
+            }}
             int maxIdx = 0;
             float maxProb = probs[0][0];
-            for (int i = 1; i < probs[0].length; i++) {
-                if (probs[0][i] > maxProb) {
+            for (int i = 1; i < probs[0].length; i++) {{
+                if (Float.isFinite(probs[0][i]) && probs[0][i] > maxProb) {{
                     maxProb = probs[0][i];
                     maxIdx = i;
-                }
-            }
+                }}
+            }}
             return new ClassificationResult(CLASSES[maxIdx], maxProb);
-        }
-    }
+        }}
+    }}
 
-    private static byte[] readAssetBytes(Context context, String assetName) throws IOException {
+    private static byte[] readAssetBytes(Context context, String assetName) throws IOException {{
         try (InputStream is = context.getAssets().open(assetName);
-             ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
+             ByteArrayOutputStream baos = new ByteArrayOutputStream()) {{
             byte[] buf = new byte[8192];
             int r;
-            while ((r = is.read(buf)) != -1) {
+            while ((r = is.read(buf)) != -1) {{
                 baos.write(buf, 0, r);
-            }
+            }}
             return baos.toByteArray();
-        }
-    }
+        }}
+    }}
 
     @Override
-    public synchronized void close() {
+    public synchronized void close() {{
         if (isClosed) return;
         isClosed = true;
-        try {
-            if (session != null) {
+        try {{
+            if (session != null) {{
                 session.close();
                 session = null;
-            }
-        } catch (OrtException ignored) {}
-    }
+            }}
+        }} catch (OrtException ignored) {{}}
+    }}
 
-    public static class ClassificationResult {
+    public static class ClassificationResult {{
         public final String predictedClass;
         public final float confidence;
-        public ClassificationResult(String predictedClass, float confidence) {
+        public ClassificationResult(String predictedClass, float confidence) {{
             this.predictedClass = predictedClass;
             this.confidence = confidence;
-        }
-    }
-}
+        }}
+    }}
+}}
 ''')
     print(f"📱 Wygenerowano szablon integracyjny Android (Pure Java 17): {android_snippet_path}")
 
-    # 10. Automatyczna synchronizacja z modułem aplikacji mobilnej Android
+    # 10. Opcjonalna, atomowa synchronizacja z modułem aplikacji mobilnej Android (z weryfikacją SHA-256)
     android_assets_dir = PROJECT_ROOT / "android/app/src/main/assets"
-    if android_assets_dir.exists() and android_assets_dir.is_dir():
-        print("\n[Synchronizacja] Aktualizacja artefaktów w android/app/src/main/assets/...")
+    if sync_android:
+        if not android_assets_dir.exists() or not android_assets_dir.is_dir():
+            raise FileNotFoundError(f"Brak katalogu assets Androida: {android_assets_dir}")
+        print("\n[Synchronizacja] Atomowa aktualizacja artefaktów w android/app/src/main/assets/...")
         for fname in ["best_hdd_cnn_model.onnx", "best_hdd_cnn_model_int8.onnx", "classes.json", "model_card.json"]:
             src_file = out_path / fname
             if src_file.exists():
-                shutil.copy2(src_file, android_assets_dir / fname)
-                print(f"  -> Skopiowano do aplikacji: {fname}")
+                verified_hash = _atomic_copy_with_verify(src_file, android_assets_dir / fname)
+                print(f"  -> Skopiowano i zweryfikowano SHA-256: {fname} ({verified_hash[:12]}...)")
         print("✅ Synchronizacja z aplikacją mobilną Android zakończona sukcesem.")
+    else:
+        print("\n[Info] Pominięto synchronizację z Androidem (użyj --sync-android, aby zaktualizować assets).")
 
     print("\n" + "=" * 70)
     print("🎉 SUKCES: Wszystkie modele produkcyjne zostały wyeksportowane i zweryfikowane!")
     print("=" * 70)
+    return model_metadata
 
 
 if __name__ == "__main__":
@@ -590,8 +724,10 @@ if __name__ == "__main__":
     parser.add_argument("--weights", default="training_output/best_hdd_cnn_model.pt", help="Ścieżka do wag modelu .pt")
     parser.add_argument("--output-dir", default="exported_models", help="Katalog wyjściowy")
     parser.add_argument("--classes", default="training_output/classes.json", help="Ścieżka do pliku classes.json")
-    parser.add_argument("--calibration-dir", default="dataset_encoded/validate", help="Katalog czystych tensorów walidacyjnych .npy")
+    parser.add_argument("--calibration-dir", default="dataset_encoded/train", help="Katalog czystych tensorów kalibracyjnych .npy")
+    parser.add_argument("--eval-dir", default="dataset_encoded/validate", help="Katalog rozłącznych tensorów walidacyjnych .npy")
     parser.add_argument("--max-calib-samples", type=int, default=128, help="Maksymalna liczba próbek kalibracyjnych QDQ")
+    parser.add_argument("--sync-android", action="store_true", default=False, help="Atomowo zsynchronizuj artefakty z android/app/src/main/assets/")
     args = parser.parse_args()
 
     export_pipeline(
@@ -599,5 +735,7 @@ if __name__ == "__main__":
         output_dir=args.output_dir,
         classes_path=args.classes,
         calibration_dir=args.calibration_dir,
+        eval_dir=args.eval_dir,
         max_calib_samples=args.max_calib_samples,
+        sync_android=args.sync_android,
     )

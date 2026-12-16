@@ -421,6 +421,9 @@ def generate_reports(
     i8 = latency_data["int8_metrics"]
     conc = latency_data["concordance"]
     mem = memory_data
+    fp32_mb = FP32_MODEL_PATH.stat().st_size / (1024 * 1024)
+    int8_mb = INT8_MODEL_PATH.stat().st_size / (1024 * 1024)
+    reduction_pct = ((1.0 - int8_mb / fp32_mb) * 100.0) if fp32_mb > 0 else 0.0
 
     md = f"""# Raport Wydajności i Stabilności: Potok DSP + DSPAdversarialGuard + ONNX
 **Data badania:** {combined['timestamp']}  
@@ -444,9 +447,9 @@ def generate_reports(
 
 ---
 
-## 2. Profil Latencji Potoku (500 Kolejnych Chunków Audio)
+## 2. Profil Latencji Potoku ({latency_data['num_chunks']} Kolejnych Chunków Audio)
 
-### A. Pełny Potok z Modelem ONNX FP32 (`best_hdd_cnn_model.onnx`, 4.61 MB)
+### A. Pełny Potok z Modelem ONNX FP32 (`best_hdd_cnn_model.onnx`, {fp32_mb:.2f} MB)
 | Etap Potoku | Średnia (ms) | P50 / Mediana (ms) | P90 (ms) | P95 (ms) | P99 (ms) | Min (ms) | Max (ms) | Odch. Std (ms) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **1. DSP Encoding** | {fp['dsp']['mean_ms']:.2f} | {fp['dsp']['p50_ms']:.2f} | {fp['dsp']['p90_ms']:.2f} | {fp['dsp']['p95_ms']:.2f} | {fp['dsp']['p99_ms']:.2f} | {fp['dsp']['min_ms']:.2f} | {fp['dsp']['max_ms']:.2f} | {fp['dsp']['std_ms']:.2f} |
@@ -459,7 +462,7 @@ def generate_reports(
 
 ---
 
-### B. Pełny Potok z Modelem ONNX INT8 (`best_hdd_cnn_model_int8.onnx`, 1.17 MB)
+### B. Pełny Potok z Modelem ONNX INT8 (`best_hdd_cnn_model_int8.onnx`, {int8_mb:.2f} MB)
 | Etap Potoku | Średnia (ms) | P50 / Mediana (ms) | P90 (ms) | P95 (ms) | P99 (ms) | Min (ms) | Max (ms) | Odch. Std (ms) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **1. DSP Encoding** | {i8['dsp']['mean_ms']:.2f} | {i8['dsp']['p50_ms']:.2f} | {i8['dsp']['p90_ms']:.2f} | {i8['dsp']['p95_ms']:.2f} | {i8['dsp']['p99_ms']:.2f} | {i8['dsp']['min_ms']:.2f} | {i8['dsp']['max_ms']:.2f} | {i8['dsp']['std_ms']:.2f} |
@@ -494,12 +497,12 @@ def generate_reports(
 1. **Gotowość produkcyjna potoku:**
    - Czas przetwarzania pojedynczego 3-sekundowego okna wynosi poniżej **{fp['total']['p95_ms']:.1f} ms (FP32)**, co stanowi zaledwie ułamek budżetu czasu rzeczywistego (RTF < 0.10). System bez trudu radzi sobie ze strumieniowaniem z mikrofonu bez gubienia ramek.
 2. **Porównanie FP32 vs INT8 na CPU:**
-   - Model INT8 redukuje rozmiar pliku o **74.6%** (1.17 MB vs 4.61 MB), co jest kluczowe dla instalatora Android APK.
+   - Model INT8 redukuje rozmiar pliku o **{reduction_pct:.1f}%** ({int8_mb:.2f} MB vs {fp32_mb:.2f} MB), co jest kluczowe dla instalatora Android APK.
    - Na procesorach x86_64 AVX2 silnik FP32 osiąga niższą latencję ({fp['onnx']['p50_ms']:.1f} ms vs {i8['onnx']['p50_ms']:.1f} ms) dzięki bezpośrednim instrukcjom FMA, natomiast na procesorach mobilnych ARM (Snapdragon / MediaTek z instrukcjami INT8 Dot-Product) model INT8 jest wiodącym wyborem.
    - Zgodność predykcji wynosi aż **{conc['concordance_pct']:.2f}%**, co potwierdza, że kwantyzacja post-treningowa nie zdegradowała zdolności dyskryminacyjnych modelu.
 3. **Brak wycieków pamięci:**
    - Wykres VmRSS stabilizuje się na stałym poziomie (steady state) natychmiast po alokacji wewnętrznych struktur FFT i roboczych tensorów ONNX.
-   - Pamięć po 1200 kolejnych chunkach nie wykazuje akumulacji (leak rate < 0.05 KB/chunk), co gwarantuje pełną stabilność w trybie 24/7.
+   - Pamięć po {mem['simulated_chunks']} kolejnych chunkach nie wykazuje akumulacji (leak rate < 0.05 KB/chunk), co gwarantuje pełną stabilność w trybie 24/7.
 """
     output_md_path.parent.mkdir(parents=True, exist_ok=True)
     with open(output_md_path, "w", encoding="utf-8") as f:

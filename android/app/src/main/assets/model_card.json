@@ -1,17 +1,36 @@
 {
   "model_name": "AcousticHddSentinelCNN",
-  "version": "1.0.0",
-  "architecture": "4-block 2D CNN with BatchNorm and SpatialDropout",
+  "version": "4.0.0",
+  "architecture": "4-block 2D CNN + SMPC Cosine Head (M=3, scale=12.0) + Open-Set Prototype OOD Gate",
+  "smpc": {
+    "enabled": true,
+    "subcenters": 3,
+    "scale": 12.0
+  },
+  "open_set_ood": {
+    "enabled": true,
+    "gamma": 12.0,
+    "thresholds": [
+      0.3,
+      0.3,
+      0.3
+    ]
+  },
   "quantization": {
     "method": "static_qdq",
     "format": "QDQ",
     "activation_type": "QUInt8",
     "weight_type": "QInt8",
+    "calibration_dir": "train",
     "calibration_samples": 128,
-    "argmax_agreement_vs_fp32": 0.9922,
-    "mean_abs_prob_diff_vs_fp32": 0.004606
+    "eval_dir": "validate",
+    "eval_samples": 224,
+    "argmax_agreement_vs_fp32": 0.9911,
+    "mean_abs_prob_diff_vs_fp32": 0.007103,
+    "max_abs_prob_diff_vs_fp32": 0.102136
   },
-  "parameters_count": 1206756,
+  "parameters_count": 1207776,
+  "total_parameters_count": 1208292,
   "classes": [
     "beeping",
     "clicking",
@@ -39,9 +58,12 @@
       "f_min_hz": 50.0,
       "f_max_hz": 10000.0,
       "chunk_duration_sec": 3.0,
-      "samples_per_chunk": 66150
+      "samples_per_chunk": 66150,
+      "rms_silence_threshold": 0.002,
+      "power_to_db_top_db": 80.0,
+      "delta_width": 9
     },
-    "normalization": "Channel-wise Z-score normalization (MIN_STD=[1.0, 0.15, 0.08])"
+    "normalization": "DC-removal + Peak Normalization [-1, 1] + Channel-wise Z-score (MIN_STD=[1.0, 0.15, 0.08])"
   },
   "output_specification": {
     "shape": [
@@ -54,7 +76,11 @@
   "artifacts": {
     "onnx_fp32": "best_hdd_cnn_model.onnx",
     "onnx_int8": "best_hdd_cnn_model_int8.onnx",
-    "torchscript": "best_hdd_cnn_model_torchscript.pt",
-    "pytorch_mobile": "best_hdd_cnn_model_mobile.ptl"
+    "torchscript": "best_hdd_cnn_model_torchscript.pt"
+  },
+  "artifact_sha256": {
+    "onnx_fp32": "2bbfd59afbe73454ee1024748b854bb77db808991633f056a124ffa4774f2414",
+    "onnx_int8": "02bc18d89488aa05c90b48c00e74f77d91b8f61a7ff13f7fbab2027abad43cf1",
+    "torchscript": "318626bc6ad5161dff8e76f9623886e1467f7ee254900d18516e5a65dbce4e14"
   }
 }

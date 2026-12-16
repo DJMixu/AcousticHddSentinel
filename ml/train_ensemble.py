@@ -15,6 +15,7 @@ import os
 import sys
 import json
 import time
+import random
 import argparse
 from pathlib import Path
 from typing import List, Dict, Tuple, Optional
@@ -40,11 +41,17 @@ from model_cnn import build_hdd_cnn_model, AcousticHddSentinelCNN, FusedEnsemble
 from dataset_pytorch import (
     resolve_dataset_dir,
     discover_classes_and_files,
-    compute_balanced_class_weights,
+    create_pytorch_dataloaders,
     calibrate_open_set_prototypes,
     HddNpyDataset,
 )
-from train_cnn import plot_and_save_confusion_matrix, train_one_epoch, evaluate_epoch
+from train_cnn import (
+    SubCenterArcMarginLoss,
+    plot_and_save_confusion_matrix,
+    train_one_epoch,
+    evaluate_epoch,
+    spherical_kmeans,
+)
 from torch.utils.data import DataLoader
 
 
@@ -54,12 +61,14 @@ def evaluate_predictions(
     class_names: List[str]
 ) -> Dict:
     y_pred = np.argmax(probs, axis=1)
+    label_ids = list(range(len(class_names)))
     acc = float(accuracy_score(y_true, y_pred))
-    weighted_f1 = float(f1_score(y_true, y_pred, average="weighted", zero_division=0))
-    macro_f1 = float(f1_score(y_true, y_pred, average="macro", zero_division=0))
+    weighted_f1 = float(f1_score(y_true, y_pred, labels=label_ids, average="weighted", zero_division=0))
+    macro_f1 = float(f1_score(y_true, y_pred, labels=label_ids, average="macro", zero_division=0))
 
     report = classification_report(
         y_true, y_pred,
+        labels=label_ids,
         target_names=class_names,
         output_dict=True,
         zero_division=0
@@ -91,38 +100,92 @@ def train_single_ensemble_member(
     output_model_path: Path,
     batch_size: int = 32,
     lr: float = 1e-3,
-    weight_decay: float = 1e-4,
+    weight_decay: float = 3e-4,
+    dropout_rate: float = 0.35,
+    patience: int = 10,
+    use_smpc: bool = False,
+    smpc_subcenters: int = 3,
+    smpc_margin: float = 0.25,
+    smpc_scale: float = 16.0,
+    train_loader: Optional[DataLoader] = None,
+    val_loader: Optional[DataLoader] = None,
     device: torch.device = torch.device("cpu")
 ) -> nn.Module:
     print(f"\n--- Trening modelu komitetu: Seed = {seed} ---")
-    torch.manual_seed(seed)
+    random.seed(seed)
     np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+    if hasattr(torch.backends, "cudnn"):
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
 
-    train_ds = HddNpyDataset(train_files, train_labels, is_training=True, augment=True)
-    val_ds = HddNpyDataset(val_files, val_labels, is_training=False, augment=False)
+    if train_loader is None or val_loader is None:
+        train_ds = HddNpyDataset(train_files, train_labels, is_training=True, augment=True, preload=True)
+        val_ds = HddNpyDataset(val_files, val_labels, is_training=False, augment=False, preload=True)
+        train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True, num_workers=0)
+        val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False, num_workers=0)
 
-    train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True, num_workers=2)
-    val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False, num_workers=2)
+    model = build_hdd_cnn_model(
+        num_classes=len(class_names),
+        dropout_rate=dropout_rate,
+        use_smpc_head=use_smpc,
+        smpc_subcenters=smpc_subcenters,
+        smpc_scale=smpc_scale,
+    ).to(device)
 
-    model = build_hdd_cnn_model(num_classes=len(class_names), dropout_rate=0.3).to(device)
-    criterion = nn.CrossEntropyLoss(weight=class_weights.to(device), label_smoothing=0.03)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
-    scheduler = ReduceLROnPlateau(optimizer, mode="min", factor=0.5, patience=3)
+    if use_smpc:
+        criterion = SubCenterArcMarginLoss(
+            scale=smpc_scale,
+            margin=smpc_margin,
+            class_weights=class_weights.to(device),
+            label_smoothing=0.03,
+        )
+        backbone_params = [p for n, p in model.named_parameters() if p.requires_grad and n != "smpc_prototypes"]
+        optimizer = torch.optim.AdamW([
+            {"params": backbone_params, "lr": lr, "weight_decay": weight_decay},
+            {"params": [model.smpc_prototypes], "lr": lr, "weight_decay": 0.0},
+        ])
+    else:
+        criterion = nn.CrossEntropyLoss(weight=class_weights.to(device), label_smoothing=0.03)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
 
+    scheduler = ReduceLROnPlateau(optimizer, mode="max", factor=0.5, patience=4)
+
+    best_val_macro_f1 = -1.0
     best_val_loss = float("inf")
+    patience_counter = 0
+    saved_best = False
+    label_ids = list(range(len(class_names)))
     output_model_path.parent.mkdir(parents=True, exist_ok=True)
 
     for epoch in range(1, epochs + 1):
         train_loss, train_acc = train_one_epoch(model, train_loader, criterion, optimizer, device)
-        val_loss, val_acc, _, _ = evaluate_epoch(model, val_loader, criterion, device)
-        scheduler.step(val_loss)
+        val_loss, val_acc, val_targets, val_preds = evaluate_epoch(model, val_loader, criterion, device)
+        val_macro_f1 = float(f1_score(val_targets, val_preds, labels=label_ids, average="macro", zero_division=0))
+        scheduler.step(val_macro_f1)
 
-        if val_loss < best_val_loss:
+        improved = (val_macro_f1 > best_val_macro_f1 + 1e-6) or (
+            abs(val_macro_f1 - best_val_macro_f1) <= 1e-6 and val_loss < best_val_loss
+        )
+        if improved and np.isfinite(val_loss):
+            best_val_macro_f1 = val_macro_f1
             best_val_loss = val_loss
+            patience_counter = 0
+            saved_best = True
             torch.save(model.state_dict(), output_model_path)
+        else:
+            patience_counter += 1
+            if patience_counter >= patience:
+                print(f"  [EarlyStopping] Seed {seed}: zatrzymanie po epoce {epoch} (val_macro_f1={best_val_macro_f1:.4f}).")
+                break
 
-    # Załaduj najlepsze wagi
-    saved_obj = torch.load(output_model_path, weights_only=False)
+    if not saved_best:
+        raise RuntimeError(f"Nie zapisano żadnego poprawnego checkpointu dla seed={seed}.")
+
+    # Załaduj najlepsze wagi (bezpieczna deserializacja)
+    saved_obj = torch.load(output_model_path, map_location=device, weights_only=True)
     state_to_load = saved_obj["state_dict"] if isinstance(saved_obj, dict) and "state_dict" in saved_obj else saved_obj
     model.load_state_dict(state_to_load)
     model.eval()
@@ -137,60 +200,67 @@ def train_single_ensemble_member(
         val_labels=val_labels,
         classes=class_names,
         batch_size=batch_size,
-        num_workers=2,
+        num_workers=0,
         device=device,
         percentile=5.0,
         threshold_min=0.35,
         threshold_max=0.65,
         gamma=12.0,
-        use_smpc=False,
+        use_smpc=use_smpc,
+        smpc_subcenters=smpc_subcenters,
+        spherical_kmeans_fn=spherical_kmeans,
     )
     checkpoint_data = {
         "seed": seed,
         "state_dict": model.state_dict(),
         "classes": class_names,
         "num_classes": len(class_names),
+        "use_smpc": use_smpc,
         "open_set_calibrated": True,
+        "val_macro_f1": best_val_macro_f1,
         "min_val_loss": best_val_loss
     }
     torch.save(checkpoint_data, output_model_path)
-    print(f"  -> Zapisano model ze skalibrowanymi prototypami OOD: {output_model_path} (min val_loss: {best_val_loss:.4f})")
+    print(f"  -> Zapisano model ze skalibrowanymi prototypami OOD: {output_model_path} (val_macro_f1: {best_val_macro_f1:.4f})")
     return model
 
 
 def run_ensemble_pipeline(
     dataset_dir: Path,
     output_dir: Path,
-    seeds: List[int] = [42, 123, 777],
-    epochs: int = 30,
+    seeds: Optional[List[int]] = None,
+    epochs: int = 35,
     batch_size: int = 32,
-    lr: float = 1e-3
+    lr: float = 1e-3,
+    use_smpc: bool = False,
+    balance_by_recording: bool = True,
 ):
+    seeds = [42, 123, 777] if seeds is None else list(seeds)
     print("=" * 70)
     print("TRENING KOMITETU MODELI 2D CNN (PYTORCH SEED ENSEMBLE)")
     print("=" * 70)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Urządzenie: {device}")
 
-    train_dir = dataset_dir / "train"
-    val_dir = dataset_dir / "validate"
-    test_dir = dataset_dir / "test"
-
-    classes, train_files, train_labels = discover_classes_and_files(train_dir)
-    _, val_files, val_labels = discover_classes_and_files(val_dir, expected_classes=classes)
-    _, test_files, test_labels = discover_classes_and_files(test_dir, expected_classes=classes)
-
-    class_weights = compute_balanced_class_weights(train_labels, num_classes=len(classes), classes=classes)
+    train_loader, val_loader, test_loader, classes, class_weights = create_pytorch_dataloaders(
+        dataset_dir=dataset_dir,
+        batch_size=batch_size,
+        num_workers=0,
+        augment_train=True,
+        preload=True,
+        balance_by_recording=balance_by_recording,
+    )
+    train_files = train_loader.dataset.file_paths
+    train_labels = train_loader.dataset.labels
+    val_files = val_loader.dataset.file_paths
+    val_labels = val_loader.dataset.labels
 
     output_dir.mkdir(parents=True, exist_ok=True)
     trained_models = []
-    y_test = np.array(test_labels)
-
-    test_ds = HddNpyDataset(test_files, test_labels, is_training=False, augment=False)
-    test_loader = DataLoader(test_ds, batch_size=batch_size, shuffle=False, num_workers=2)
 
     individual_metrics = {}
     model_probabilities = []
+    y_test_batches = []
 
     for idx, seed in enumerate(seeds, start=1):
         m_path = output_dir / f"ensemble_model_{idx}_seed_{seed}.pt"
@@ -206,20 +276,33 @@ def run_ensemble_pipeline(
             output_model_path=m_path,
             batch_size=batch_size,
             lr=lr,
+            use_smpc=use_smpc,
+            train_loader=train_loader,
+            val_loader=val_loader,
             device=device
         )
-        trained_models.append(model)
 
         probs_batches = []
+        collect_y = (idx == 1)
         with torch.no_grad():
-            for x_b, _ in test_loader:
+            for x_b, y_b in test_loader:
                 probs_batches.append(model(x_b.to(device), return_logits=False).cpu().numpy())
+                if collect_y:
+                    y_test_batches.append(y_b.numpy())
+        if collect_y:
+            y_test = np.concatenate(y_test_batches, axis=0)
+
         probs = np.concatenate(probs_batches, axis=0)
         model_probabilities.append(probs)
 
+        model_cpu = model.cpu()
+        trained_models.append(model_cpu)
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+
         metrics = evaluate_predictions(y_test, probs, classes)
         individual_metrics[f"Seed {seed}"] = metrics
-        print(f"  [Seed {seed}] Test Accuracy: {metrics['accuracy']:.4f} | Weighted F1: {metrics['weighted_f1']:.4f}")
+        print(f"  [Seed {seed}] Test Accuracy: {metrics['accuracy']:.4f} | Macro F1: {metrics['macro_f1']:.4f}")
 
     # Soft Voting
     ensemble_probs = np.mean(model_probabilities, axis=0)
@@ -233,6 +316,7 @@ def run_ensemble_pipeline(
         "seeds": seeds,
         "classes": classes,
         "num_classes": len(classes),
+        "use_smpc": use_smpc,
     }, fused_path)
     print(f"\n[OK] Zfuzowany model komitetu zapisany do: {fused_path}")
 
@@ -265,9 +349,11 @@ def run_ensemble_pipeline(
 def main():
     parser = argparse.ArgumentParser(description="Trening komitetu modeli w PyTorch.")
     parser.add_argument("--seeds", type=int, nargs="+", default=[42, 123, 777])
-    parser.add_argument("--epochs", type=int, default=30)
+    parser.add_argument("--epochs", type=int, default=35)
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--lr", type=float, default=1e-3)
+    parser.add_argument("--use-smpc", action="store_true", default=False)
+    parser.add_argument("--no-recording-balance", action="store_true", default=False)
     parser.add_argument("--dataset-dir", type=str, default=str(PROJECT_ROOT / "dataset_encoded"))
     parser.add_argument("--output-dir", type=str, default=str(PROJECT_ROOT / "training_output"))
     args = parser.parse_args()
@@ -282,7 +368,9 @@ def main():
         seeds=args.seeds,
         epochs=args.epochs,
         batch_size=args.batch_size,
-        lr=args.lr
+        lr=args.lr,
+        use_smpc=args.use_smpc,
+        balance_by_recording=not args.no_recording_balance,
     )
 
 

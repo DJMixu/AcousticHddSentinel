@@ -29,11 +29,7 @@ import librosa
 import scipy.signal as signal
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-DATA_ROOT = PROJECT_ROOT
-if not (DATA_ROOT / "data" / "raw" / "verified_real").exists():
-    _main_repo = Path("/home/DJMixu/Pulpit/AcousticHddSentinel")
-    if (_main_repo / "data" / "raw" / "verified_real").exists():
-        DATA_ROOT = _main_repo
+DATA_ROOT = Path(os.environ.get("HDD_DATA_ROOT", str(PROJECT_ROOT)))
 sys.path.insert(0, str(PROJECT_ROOT))
 from ml.hybrid_acoustic_sentinel import HybridAcousticSentinel
 from ml.hdd_audio_encoder import TARGET_SR
@@ -43,12 +39,11 @@ class TestComputerSoundRejectionAndRpm(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         weights_path = PROJECT_ROOT / "training_output" / "best_hdd_cnn_model.pt"
-        if not weights_path.exists():
-            fallback = Path("/home/DJMixu/Pulpit/AcousticHddSentinel/training_output/best_hdd_cnn_model.pt")
-            if fallback.exists():
-                weights_path = fallback
-        cls.sentinel = HybridAcousticSentinel(model_weights_path=str(weights_path))
+        cls.sentinel = HybridAcousticSentinel(model_weights_path=str(weights_path) if weights_path.exists() else None)
         cls.sr = TARGET_SR
+
+    def setUp(self):
+        np.random.seed(42)
 
     def test_real_healthy_7200_rpm_drive(self):
         """Autentyczny dysk Toshiba N300 7200 RPM musi zostać sklasyfikowany jako ZDROWY (NORMAL, 7200 RPM)."""

@@ -22,7 +22,7 @@ import hashlib
 import shutil
 import argparse
 from pathlib import Path
-from typing import Optional, Set
+from typing import Dict, List, Optional, Set, Tuple
 import numpy as np
 import scipy.signal as signal
 import soundfile as sf
@@ -40,13 +40,73 @@ DATA_RAW_DIR = PROJECT_ROOT / "data" / "raw"
 CATEGORIZED_DIR = PROJECT_ROOT / "dataset_categorized"
 
 
-def check_and_boost_audio(y: np.ndarray, target_rms: float = 0.025) -> np.ndarray:
-    """Wzmacnia zbyt ciche nagrania (RMS < 0.002), aby uniknąć odrzucenia przez bramkę DSP."""
-    rms = float(np.sqrt(np.mean(y ** 2)))
-    if 0.0 < rms < 0.002:
-        gain = target_rms / rms
-        return (y * gain).astype(np.float32)
-    return y.astype(np.float32)
+def check_and_boost_audio(y: np.ndarray, target_rms: float = 0.025, min_rms: float = 1e-4) -> np.ndarray:
+    """Wzmacnia zbyt ciche nagrania (min_rms < RMS < 0.002) z ograniczeniem szczytu zapobiegającym hard clippingowi."""
+    y_arr = np.nan_to_num(np.asarray(y, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+    if y_arr.size == 0:
+        return y_arr
+    rms = float(np.sqrt(np.mean(y_arr ** 2)))
+    if min_rms < rms < 0.002:
+        max_abs = max(float(np.max(np.abs(y_arr))), 1e-9)
+        max_gain = 0.95 / max_abs
+        gain = min(target_rms / rms, max_gain)
+        return (y_arr * gain).astype(np.float32)
+    return y_arr
+
+
+def compute_envelope_signature(y: np.ndarray, sr: int = TARGET_SR, frame_ms: float = 20.0) -> np.ndarray:
+    """Oblicza wektor znormalizowanej obwiedni RMS (okna 20 ms) do detekcji near-duplikatów między formatami."""
+    y_arr = np.nan_to_num(np.asarray(y, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+    frame_len = max(1, int(sr * (frame_ms / 1000.0)))
+    n_frames = len(y_arr) // frame_len
+    if n_frames <= 0:
+        return np.zeros(0, dtype=np.float32)
+    trimmed = y_arr[: n_frames * frame_len].reshape(n_frames, frame_len)
+    env = np.sqrt(np.mean(trimmed ** 2, axis=1)).astype(np.float64)
+    env = env - np.mean(env)
+    norm = float(np.linalg.norm(env))
+    if norm > 1e-12:
+        env = env / norm
+    return env.astype(np.float32)
+
+
+def is_envelope_near_duplicate(
+    sig: np.ndarray,
+    seen_signatures: List[Tuple[str, np.ndarray]],
+    max_len_diff_frames: int = 50,
+    max_lag_frames: int = 15,
+    corr_threshold: float = 0.90,
+) -> Optional[str]:
+    """Sprawdza, czy obwiednia jest silnie skorelowana (corr >= 0.90 przy lag <= 0.3s) z już przyjętym nagraniem."""
+    if sig.size < 25:
+        return None
+    for ref_name, ref_sig in seen_signatures:
+        if abs(int(sig.size) - int(ref_sig.size)) > max_len_diff_frames:
+            continue
+        min_len = min(int(sig.size), int(ref_sig.size))
+        if min_len < 25:
+            continue
+        best_corr = -1.0
+        for lag in range(-max_lag_frames, max_lag_frames + 1):
+            if lag >= 0:
+                a = sig[lag:]
+                b = ref_sig
+            else:
+                a = sig
+                b = ref_sig[-lag:]
+            ov = min(int(a.size), int(b.size))
+            if ov < int(0.75 * min_len):
+                continue
+            a_ov = a[:ov].astype(np.float64)
+            b_ov = b[:ov].astype(np.float64)
+            denom = float(np.linalg.norm(a_ov) * np.linalg.norm(b_ov))
+            if denom > 1e-12:
+                corr = float(np.dot(a_ov, b_ov) / denom)
+                if corr > best_corr:
+                    best_corr = corr
+        if best_corr >= corr_threshold:
+            return f"{ref_name} (corr={best_corr:.3f})"
+    return None
 
 
 def generate_healthy_hdd_sound(duration_sec: float = 14.0, rpm: int = 7200, sr: int = TARGET_SR, add_seeks: bool = True) -> np.ndarray:
@@ -88,14 +148,22 @@ def generate_healthy_hdd_sound(duration_sec: float = 14.0, rpm: int = 7200, sr: 
     if add_seeks:
         num_seeks = np.random.randint(2, 6)
         seek_positions = np.random.uniform(1.0, duration_sec - 1.0, size=num_seeks)
+        sos_seek = signal.butter(2, [200.0 / (sr / 2), 3000.0 / (sr / 2)], btype="bandpass", output="sos")
         for s_pos in seek_positions:
             idx = int(s_pos * sr)
-            seek_len = int(sr * 0.035)
+            seek_dur = np.random.uniform(0.015, 0.025)
+            seek_len = max(1, int(sr * seek_dur))
             if idx + seek_len < num_samples:
-                env = np.hanning(seek_len)
-                seek_freq = np.random.uniform(400, 700)
-                seek_tone = np.sin(2 * np.pi * seek_freq * np.linspace(0, 0.035, seek_len))
-                combined[idx:idx + seek_len] += 0.25 * env * seek_tone
+                rise_samples = min(seek_len, max(1, int(round(sr * 0.0015))))
+                t_seek = np.arange(seek_len, dtype=np.float64) / sr
+                seek_impulse = signal.sosfilt(sos_seek, np.random.randn(seek_len))
+                seek_impulse[:rise_samples] *= np.linspace(0.0, 1.0, rise_samples)
+                if rise_samples < seek_len:
+                    seek_impulse[rise_samples:] *= np.exp(-(t_seek[rise_samples:] - t_seek[rise_samples]) / 0.005)
+                seek_peak = float(np.max(np.abs(seek_impulse)))
+                if seek_peak > 1e-9:
+                    seek_impulse = (seek_impulse / seek_peak) * 0.25
+                    combined[idx:idx + seek_len] += seek_impulse
 
     peak = np.max(np.abs(combined))
     if peak > 1e-6:
@@ -315,7 +383,7 @@ def categorize_real_files(
         "freesound_114174_defrag_clanks_3.wav": "normal",
         "freesound_262872_1995_compaq_actuator_click.wav": "normal",
         "freesound_86744_dying_western_digital_fan_click.wav": "clicking",
-        "freesound_71929_ns_hard_drive_seek_knocks.wav": "clicking",
+        "freesound_71929_ns_hard_drive_seek_knocks.wav": "normal",
         "github_deervo_ibm_deskstar_75gxp_deathstar_load1.wav": "clicking",
         "github_deervo_ibm_deskstar_75gxp_deathstar_load2.wav": "clicking",
         "github_deervo_fujitsu_mpg3204at_failure_load1.wav": "clicking",
@@ -341,18 +409,15 @@ def categorize_real_files(
         "freesound_734539_my_HDD.wav": "normal",
         "freesound_325703_HDD_Load_Unload_wav.wav": "normal",
         "freesound_168049_ExternalHDD_PowerCycling_hint_of_1s.wav": "normal",
-        "freesound_569612_hdd_mixdown_wav.wav": "normal",
-        "freesound_569760_hdd2_mixdown2_wav.wav": "normal",
-        "freesound_466711_HDD_01_Contact_wav.wav": "normal",
-        "freesound_563993_Xbox_360_Hard_Drive.wav": "normal",
-        "freesound_860106_CMPTDriv_Retro_Computer_Hard_Drive_Disk_.wav": "normal",
-        "freesound_198465_hard_drive_traffic_mp3.wav": "normal",
         "freesound_199676_R05_0372-1_mp3.wav": "normal",
+        "freesound_637063_Hard_drive_spin_up_and_head_alignme.wav": "normal",
+        "freesound_825619_DataCenter_HDD_Click___Fan_buzzing_.wav": "normal",
+        "wd_5000gb_slowclicking_spindown.mp3": "clicking",
         # Dotychczasowe nagrania uszkodzeń Freesound
         "freesound_86744_admirals_experience_with_western_digital.wav": "clicking",
         "freesound_90869_broken_harddrive_wav.wav": "beeping",
         "freesound_90957_Dying_Hard_Drive_wav.wav": "scratching",
-        "freesound_71929_ns_hardrive_wav.wav": "clicking",
+        "freesound_71929_ns_hardrive_wav.wav": "normal",
         "freesound_860383_HARD_DRIVE_FAILURE-1.wav": "clicking",
         "freesound_378913_Failing_Hard_Drive.wav": "beeping",
         "freesound_840484_Hard_Disk_Drive_Mechanical_Failure.wav": "beeping",
@@ -363,7 +428,6 @@ def categorize_real_files(
         "freesound_205512_Broken_Hard_Drive.wav": "clicking",
         "freesound_529757_hd-com-defeito_wav.wav": "clicking",
         "freesound_149220_WD_Protege_BB_-_5400rpm_-_BB.wav": "clicking",
-        "freesound_563344_Skreechy_hard_drive.wav": "scratching",
         "freesound_272346_fujitsu_20gb_bad_media_scratches_mp3.wav": "scratching",
         "freesound_562411_Hard_drive_read_failure_beep_StoreJet_Tr.wav": "beeping",
         "freesound_443025_Hard_Drive_Beep.wav": "beeping",
@@ -375,8 +439,6 @@ def categorize_real_files(
         "freesound_114173_MTrk_Internal_Hard_Drive_Defrag_Clicks_C.wav": "normal",
         "freesound_114174_MTrk_Internal_Hard_Drive_Defrag_Clicks_C.wav": "normal",
         "freesound_570733_computer_hard_drive_access_fan_click_wav.wav": "normal",
-        "freesound_144006_remix_3_of_143917__klerrp__fujitsu-mhv22.wav": "normal",
-        "freesound_116033_Caviar_32500-W_wav.wav": "normal",
         "freesound_251549_R05_0037_mp3.wav": "normal",
     }
 
@@ -391,12 +453,26 @@ def categorize_real_files(
         "freesound_204984_Mute_Synth__Retro_Game_001_wav.wav": "Dźwięki syntetyczne gry retro - Out-of-Distribution",
         "freesound_437570_ZOOM0010-elastic_band_on_plastic_filling.wav": "Pstrykanie gumki recepturki - Out-of-Distribution",
         "freesound_15328_pigx_wav.wav": "Dźwięk poza domeną HDD - Out-of-Distribution",
+        "freesound_453043_Camcorder_Beeps.wav": "Sygnał dźwiękowy kamery wideo (poza domeną HDD) - Out-of-Distribution",
+        "freesound_856228_Broken_CD___DVD_Drive.wav": "Uszkodzony napęd optyczny CD/DVD (poza domeną HDD) - Out-of-Distribution",
+        "freesound_178672_Tapping_rattling_and_scratching.wav": "Efekt foley (laska niewidomego / sejf, nie HDD) - Out-of-Distribution",
+        "freesound_563344_Skreechy_hard_drive.wav": "Dźwięk w 100% syntetyzowany (opis autora) - Out-of-Distribution",
+        "freesound_860106_CMPTDriv_Retro_Computer_Hard_Drive_Disk_.wav": "Sound design z Abletona (symulacja awarii) - Out-of-Distribution",
+        "freesound_198465_hard_drive_traffic_mp3.wav": "Symulacja / efekt futurystyczny sound design - Out-of-Distribution",
+        "freesound_144006_remix_3_of_143917__klerrp__fujitsu-mhv22.wav": "Remiks z wyciętym dołem pasma (prank SFX) - Out-of-Distribution",
+        "freesound_563993_Xbox_360_Hard_Drive.wav": "Foley przycisków/obudowy zepsutej konsoli Xbox 360 - Out-of-Distribution",
+        "freesound_272347_hitachi_laptop_60gb_nospin_buzzing_.wav": "Duplikat fali (xcorr=0.961) pliku northwind/hitachi_laptop_60gb_nospin_buzzing.mp3",
+        "freesound_466711_HDD_01_Contact_wav.wav": "Mikrofon kontaktowy piezo - Out-of-Distribution",
+        "freesound_116033_Caviar_32500-W_wav.wav": "Mikrofon kontaktowy DIY i niejednoznaczna etykieta (sprawne/uszkodzone) - Out-of-Distribution",
+        "freesound_569612_hdd_mixdown_wav.wav": "Zmontowany mixdown audio - Out-of-Distribution",
+        "freesound_569760_hdd2_mixdown2_wav.wav": "Zmontowany mixdown audio - Out-of-Distribution",
     }
 
     skipped_count = 0
     dedup_skipped_count = 0
     seen_pcm_md5: Set[str] = set()
     seen_source_ids: Set[str] = set()
+    seen_envelopes: List[Tuple[str, np.ndarray]] = []
 
     for p in tqdm(candidate_files, desc="Kategoryzacja audio"):
         fname = p.name
@@ -411,7 +487,7 @@ def categorize_real_files(
             cls = specific_overrides[fname]
         elif fname in indep_metadata and indep_metadata[fname]:
             cls = indep_metadata[fname]
-        elif any(k in nl for k in ["spinup", "healthy", "spin_normal", "idle", "read", "write", "defrag", "access", "hum", "spinning", "spindown"]):
+        elif any(k in nl for k in ["healthy", "spin_normal"]):
             cls = "normal"
         elif any(k in nl for k in ["surface", "scratch", "ring", "grinding", "drilling", "screech", "bad_media", "bad_sectors", "skreechy", "rattle", "scratched"]):
             cls = "scratching"
@@ -419,6 +495,8 @@ def categorize_real_files(
             cls = "beeping"
         elif any(k in nl for k in ["click", "heads", "head", "knock", "clunk", "sweep", "preamp", "dying", "death", "failing", "broken", "failure", "defeito", "batendo", "clicks"]):
             cls = "clicking"
+        elif any(k in nl for k in ["spinup", "spin_up", "idle", "read", "write", "defrag", "access", "hum", "spinning", "spindown"]):
+            cls = "normal"
         else:
             # Bezpieczne pominięcie niejednoznacznych nagrań (usunięto niebezpieczny fallback else: cls = 'clicking')
             print(f"  [Ostrzeżenie: pomijam niesklasyfikowany plik] {fname}")
@@ -432,7 +510,7 @@ def categorize_real_files(
 
         dest = output_dir / cls / fname
 
-        # Wczytanie, deduplikacja po MD5 fali PCM oraz ewentualne podbicie RMS
+        # Wczytanie, deduplikacja po MD5 fali PCM oraz korelacji obwiedni i ewentualne podbicie RMS
         try:
             y, sr = librosa.load(str(p), sr=TARGET_SR, mono=True)
             raw_pcm_md5 = compute_pcm_md5(y)
@@ -441,12 +519,28 @@ def categorize_real_files(
             if raw_pcm_md5 in seen_pcm_md5 or boosted_pcm_md5 in seen_pcm_md5:
                 dedup_skipped_count += 1
                 continue
+
+            env_sig = compute_envelope_signature(y_boosted, sr=TARGET_SR)
+            near_dup = is_envelope_near_duplicate(env_sig, seen_envelopes)
+            if near_dup is not None:
+                print(f"  [Near-Duplikat Obwiedni] Pominięto {fname} -> duplikat {near_dup}")
+                dedup_skipped_count += 1
+                continue
+
             seen_pcm_md5.add(raw_pcm_md5)
             seen_pcm_md5.add(boosted_pcm_md5)
+            if env_sig.size > 0:
+                seen_envelopes.append((fname, env_sig))
             if source_id:
                 seen_source_ids.add(source_id)
 
             out_dest = dest.with_suffix(".wav")
+            if out_dest.exists():
+                out_dest = out_dest.with_name(f"{p.parent.name}_{out_dest.stem}.wav")
+                collision_idx = 2
+                while out_dest.exists():
+                    out_dest = out_dest.with_name(f"{p.parent.name}_{dest.stem}_{collision_idx}.wav")
+                    collision_idx += 1
             sf.write(str(out_dest), y_boosted, TARGET_SR, subtype="PCM_16")
             counts[cls] += 1
         except Exception as e:
@@ -476,7 +570,10 @@ def categorize_real_files(
 
     # 6. Dołączenie próbek Outlier Exposure (OE: usta, gwizd, mowa, klawiatura, szumy) do klasy 'normal'
     if raw_outliers_dir.exists():
-        oe_files = sorted(raw_outliers_dir.glob("*.wav"))
+        oe_files = sorted(
+            p for p in raw_outliers_dir.iterdir()
+            if p.is_file() and p.suffix.lower() in {".wav", ".mp3", ".flac", ".ogg"}
+        )
         for oef in oe_files:
             try:
                 y, sr = librosa.load(str(oef), sr=TARGET_SR, mono=True)
@@ -487,7 +584,12 @@ def categorize_real_files(
                     continue
                 seen_pcm_md5.add(raw_pcm_md5)
                 seen_pcm_md5.add(boosted_pcm_md5)
-                out_dest = output_dir / "normal" / oef.name
+                base_stem = oef.stem if oef.name.lower().startswith("oe_") else f"oe_{oef.stem}"
+                out_dest = output_dir / "normal" / f"{base_stem}.wav"
+                collision_idx = 2
+                while out_dest.exists():
+                    out_dest = output_dir / "normal" / f"{base_stem}_{collision_idx}.wav"
+                    collision_idx += 1
                 sf.write(str(out_dest), y_boosted, TARGET_SR, subtype="PCM_16")
                 counts["normal"] += 1
             except Exception as e:
@@ -506,8 +608,14 @@ def categorize_real_files(
                 for mf in matches:
                     try:
                         y, sr = librosa.load(str(mf), sr=TARGET_SR, mono=True)
+                        raw_md5 = compute_pcm_md5(y)
                         y_boosted = check_and_boost_audio(y)
-                        sf.write(str(output_dir / "normal" / f"study_{drive}_{phase}.wav"), y_boosted, TARGET_SR, subtype="PCM_16")
+                        boost_md5 = compute_pcm_md5(y_boosted)
+                        if raw_md5 in seen_pcm_md5 or boost_md5 in seen_pcm_md5:
+                            continue
+                        seen_pcm_md5.add(raw_md5)
+                        seen_pcm_md5.add(boost_md5)
+                        sf.write(str(output_dir / "normal" / f"study_{drive}_{mf.stem}.wav"), y_boosted, TARGET_SR, subtype="PCM_16")
                         counts["normal"] += 1
                     except Exception as e:
                         print(f"  [Błąd wczytywania study recording] {mf}: {e}")
@@ -517,13 +625,14 @@ def categorize_real_files(
         print(f"  - {c:12s}: {cnt} plików")
 
 
-def generate_comprehensive_normal_class(output_dir: Path = CATEGORIZED_DIR):
+def generate_comprehensive_normal_class(output_dir: Path = CATEGORIZED_DIR, seed: int = 42):
     """
     Generuje zróżnicowany, reprezentatywny zestaw próbek dla klasy 'normal':
     - 15 próbek zdrowych dysków 5400 RPM (fundamentalna 90 Hz)
     - 15 próbek zdrowych dysków 7200 RPM (fundamentalna 120 Hz)
     - 15 próbek szumu wentylatorów komputera / tła PC (~40-45 dB SPL)
     """
+    np.random.seed(seed)
     normal_dir = output_dir / "normal"
     normal_dir.mkdir(parents=True, exist_ok=True)
     print("\nGenerowanie zrównoważonego podzbioru klasy 'normal' (5400 RPM, 7200 RPM, wentylatory PC)...")
@@ -558,9 +667,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Przygotowanie i deduplikacja dataset_categorized z data/raw.")
     parser.add_argument("--raw-dir", type=str, default=str(DATA_RAW_DIR), help="Katalog surowych danych audio")
     parser.add_argument("--output-dir", type=str, default=str(CATEGORIZED_DIR), help="Katalog wyjściowy dataset_categorized")
+    parser.add_argument("--seed", type=int, default=42, help="Ziarno RNG dla deterministycznych próbek syntetycznych")
     args = parser.parse_args()
 
     out_dir = Path(args.output_dir)
     categorize_real_files(output_dir=out_dir, raw_dir=Path(args.raw_dir))
-    generate_comprehensive_normal_class(output_dir=out_dir)
+    generate_comprehensive_normal_class(output_dir=out_dir, seed=args.seed)
     print(f"\n[OK] Zbiór audio w {out_dir} przygotowany pomyślnie!")

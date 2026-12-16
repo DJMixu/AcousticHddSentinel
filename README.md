@@ -97,7 +97,7 @@ Moduł [android/](android/) został zaimplementowany w **100% w czystej Javie 17
   - **Szum wentylatorów PC / tła (`33` okna):** redukcja FPR z `30.30%` (surowy CNN) do **`0.00%`** (DSP + RPM).
   - **4 sprawne dyski fizyczne (`320` okien — Toshiba P300, WD Blue, Seagate Momentus, HGST Travelstar):** **`0.00%` FPR** (Crest Factor `3.2–4.3`, maks. pewność surowych alarmów `< 38%`).
   - **Zbiór testowy surowych nagrań (`516` okien):** redukcja FPR z `9.57%` do **`6.27%`**, przy spadku binarnego recallu okienkowego z `70.89%` do **`49.30%`** (a 4-klasowego nieagregowanego `macro recall` na migawce `N=358` z [training_output/test_evaluation_summary.json](training_output/test_evaluation_summary.json) do `47.07%`).
-- **Eksperyment symulacji pełnego potoku end-to-end ([tests/simulate_full_pipeline_dataset.py](tests/simulate_full_pipeline_dataset.py), [training_output/full_pipeline_simulation_results.json](training_output/full_pipeline_simulation_results.json) — `388` plików WAV / `2 458` okien):**
+- **Eksperyment symulacji pełnego potoku end-to-end ([scripts/simulate_full_pipeline_dataset.py](scripts/simulate_full_pipeline_dataset.py), [training_output/full_pipeline_simulation_results.json](training_output/full_pipeline_simulation_results.json) — `388` plików WAV / `2 458` okien):**
   - **Poziom sesyjny (`388` plików, logika Android Early Stopping + reguła $\ge 2$ okien):** Early Stopping w **`290 / 388` (`74.74%`)** sesji; porównanie **Surowy CNN $\to$ Pełny Potok DSP**: `Accuracy` `65.21% -> 65.21%` (na splicie `test` `74` plików wzrost **`64.86% -> 66.22%`**), binarny fault recall `81.52% (150/184) -> 59.78% (110/184)`, `normal` recall `80.39% ->` **`89.71%`** (`183/204`) przy niemal dwukrotnym spadku FPR **`19.61% -> 10.29%`** (`7.89%` na `test`).
   - **Poziom okienkowy (`2 458` okien):** `normal` recall rośnie z `87.23%` do **`93.66%`** (`FPR 12.77% -> 6.34%`), przy binarnym recallu `83.27% -> 55.62%` (`Accuracy 70.83% -> 63.71%`). Głównym kosztem twardego bramkowania DSP/SMPC jest klasa `scratching` (`0/35` sesji zachowało etykietę `scratching`: `17/35` wykryto jako `beeping`/`clicking`, `18/35` trafiło do `normal`).
 
@@ -132,10 +132,10 @@ python tests/test_rpm_harmonics_analyzer.py
 python tests/test_computer_sound_rejection.py
 
 # 5. Audyt wykrywalności awarii na 100% zakodowanego zbioru (6 840 tensorów)
-python tests/test_full_dataset_fault_detection_rate.py
+python scripts/full_dataset_fault_detection_rate.py
 
 # 6. Porównanie potoku aplikacji z DSP vs bez DSP (320 okien HDD + 33 okna tła PC)
-python tests/evaluate_app_pipeline_on_dataset.py
+python scripts/evaluate_app_pipeline_on_dataset.py
 
 # 7. Zestaw testów jednostkowych i integracyjnych Android Java 17 (17 klas, 92/92 PASS)
 cd android && ./gradlew testDebugUnitTest --rerun-tasks --console=plain && cd ..

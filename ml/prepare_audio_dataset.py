@@ -4,7 +4,8 @@ Single Source of Truth: ADR-001, fizyka akustyczna HDD & AGENTS.md
 
 Główne zadania:
 1. Pobiera autentyczne nagrania uszkodzeń z bazy data/raw/ (Northwind, Aesonlabs, Additional, Verified Real).
-2. Automatycznie normalizuje i wzmacnia zbyt ciche pliki (np. WD5000AAKS, wd_laptop_clicking), aby RMS >= 0.002.
+2. Nie podbija cichych plików: bramka ciszy (RMS < 0.002) działa na surowym sygnale, przed wzmocnieniem,
+   tak jak w aplikacji Android (decyzja 2026-12-16). Ciche nagrania (np. WD5000AAKS, wd_laptop_clicking) tracą okna.
 3. Wzbogaca klasę 'normal' o:
    - Autentyczne nagrania zdrowych dysków (Toshiba N300 7200 RPM, Seagate 7200 RPM)
    - Autentyczne nagrania szumu wentylatorów PC i tła komputera (~40-45 dB SPL)
@@ -41,7 +42,11 @@ CATEGORIZED_DIR = PROJECT_ROOT / "dataset_categorized"
 
 
 def check_and_boost_audio(y: np.ndarray, target_rms: float = 0.025, min_rms: float = 1e-4) -> np.ndarray:
-    """Wzmacnia zbyt ciche nagrania (min_rms < RMS < 0.002) z ograniczeniem szczytu zapobiegającym hard clippingowi."""
+    """Wzmacnia zbyt ciche nagrania (min_rms < RMS < 0.002) z ograniczeniem szczytu zapobiegającym hard clippingowi.
+
+    Nieużywana w potoku od 2026-12-16: bramka ciszy musi działać przed wzmocnieniem (ADR-001),
+    a ta funkcja podbijała nagrania leżące poniżej bramki.
+    """
     y_arr = np.nan_to_num(np.asarray(y, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
     if y_arr.size == 0:
         return y_arr
@@ -514,7 +519,7 @@ def categorize_real_files(
         try:
             y, sr = librosa.load(str(p), sr=TARGET_SR, mono=True)
             raw_pcm_md5 = compute_pcm_md5(y)
-            y_boosted = check_and_boost_audio(y)
+            y_boosted = y  # bez podbijania RMS: bramka ciszy działa przed wzmocnieniem (ADR-001)
             boosted_pcm_md5 = compute_pcm_md5(y_boosted)
             if raw_pcm_md5 in seen_pcm_md5 or boosted_pcm_md5 in seen_pcm_md5:
                 dedup_skipped_count += 1
@@ -578,7 +583,7 @@ def categorize_real_files(
             try:
                 y, sr = librosa.load(str(oef), sr=TARGET_SR, mono=True)
                 raw_pcm_md5 = compute_pcm_md5(y)
-                y_boosted = check_and_boost_audio(y)
+                y_boosted = y  # bez podbijania RMS: bramka ciszy działa przed wzmocnieniem (ADR-001)
                 boosted_pcm_md5 = compute_pcm_md5(y_boosted)
                 if raw_pcm_md5 in seen_pcm_md5 or boosted_pcm_md5 in seen_pcm_md5:
                     continue
@@ -609,7 +614,7 @@ def categorize_real_files(
                     try:
                         y, sr = librosa.load(str(mf), sr=TARGET_SR, mono=True)
                         raw_md5 = compute_pcm_md5(y)
-                        y_boosted = check_and_boost_audio(y)
+                        y_boosted = y  # bez podbijania RMS: bramka ciszy działa przed wzmocnieniem (ADR-001)
                         boost_md5 = compute_pcm_md5(y_boosted)
                         if raw_md5 in seen_pcm_md5 or boost_md5 in seen_pcm_md5:
                             continue

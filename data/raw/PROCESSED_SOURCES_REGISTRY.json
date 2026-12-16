@@ -1,6 +1,6 @@
 {
-  "version": "1.0",
-  "last_updated": "2026-11-12T16:18:00Z",
+  "version": "1.1",
+  "last_updated": "2026-12-16T00:00:00Z",
   "scraped_domains_and_endpoints": {
     "acsdata.com/sounds/ (Wayback Archive)": {
       "status": "COMPLETED",
@@ -35,5 +35,70 @@
       "notes": "Dostep zablokowany bramka Cloudflare Bot Challenge"
     }
   },
-  "total_unique_audio_files": 241
+  "total_unique_audio_files": 358,
+  "total_unique_audio_files_note": "Pliki audio w data/raw/ (wszystkie źródła, w tym outliers_oe i computer_ambient). Wcześniejsza wartość 241 obejmowała tylko pobrania z internetu.",
+  "local_sources": {
+    "additional": {
+      "audio_files": 13
+    },
+    "aesonlabs": {
+      "audio_files": 9
+    },
+    "archive_hdd": {
+      "audio_files": 21
+    },
+    "computer_ambient": {
+      "audio_files": 3
+    },
+    "freesound_hdd": {
+      "audio_files": 42
+    },
+    "harvested_archive": {
+      "audio_files": 33
+    },
+    "harvested_freesound": {
+      "audio_files": 32
+    },
+    "independent_web_hdd": {
+      "audio_files": 57
+    },
+    "northwind": {
+      "audio_files": 82
+    },
+    "outliers_oe": {
+      "audio_files": 62
+    },
+    "verified_real": {
+      "audio_files": 4
+    },
+    "freesound_authors_extra.json": {
+      "notes": "Autorzy 32 nagrań Freesound bez lokalnych metadanych, z przekierowania freesound.org/s/<id>/ (2026-12-16)"
+    }
+  },
+  "dataset_categorized": {
+    "files_total": 313,
+    "per_class": {
+      "beeping": 30,
+      "clicking": 92,
+      "normal": 161,
+      "scratching": 30
+    },
+    "real_recordings": 206,
+    "synthetic_or_oe": 107,
+    "notes": "Po deduplikacji MD5 PCM i obwiedni RMS; synth_* i oe_* tylko w train."
+  },
+  "recording_drive_map": {
+    "status": "SZKIC_DO_ZATWIERDZENIA",
+    "draft": "data/recording_drive_map.draft.csv",
+    "approved": "data/recording_drive_map.csv",
+    "generator": "scripts/build_drive_map.py",
+    "real_recordings": 206,
+    "physical_drives_in_draft": 183,
+    "confidence_real": {
+      "domyslny": 157,
+      "niepewny": 29,
+      "pewny": 20
+    },
+    "notes": "Po zatwierdzeniu split_files i sampler grupują po drive_id. Szkic wskazuje 5 dysków obecnych dziś w train i test."
+  }
 }

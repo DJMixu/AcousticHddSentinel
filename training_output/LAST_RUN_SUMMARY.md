@@ -23,7 +23,7 @@ Aby zachować poprawę jakości (`test_macro_f1` +10.30 p.p.) i jednocześnie sp
 - **`smpc_v5_share56`:** `beeping` `54.32%`, `clicking` `57.60%`, `normal` `73.83%`, `scratching` `35.48%` (`loss = 1.5515`).
 - **`smpc_v5_calibrated` (`normal_logit_bias = 2.00`):** `beeping` `47.62%`, `clicking` `55.36%`, `normal` **`75.00%`**, `scratching` `35.29%` (`loss = 1.5078`).
 
-### Wykrywalność na całym datasecie (`test_full_dataset_fault_detection_rate.py`, 3 107 wycinków / 1 682 awarie)
+### Wykrywalność na całym datasecie (`scripts/full_dataset_fault_detection_rate.py`, 3 107 wycinków / 1 682 awarie)
 - **`baseline_v4` (PO DSP @ 0.70):** `51.19%`
 - **`smpc_v5_calibrated` (PO DSP @ 0.70):** **`64.80%`** (`1090 / 1682`), **PO DSP @ 0.50:** `74.49%` (`1253 / 1682`), **BEZ DSP @ 0.70:** `72.53%` (`1220 / 1682`).
   - Per klasa PO DSP @ 0.70: `beeping` `55.32%` (`213/385`), `clicking` `64.53%` (`484/750`), `scratching` `71.85%` (`393/547`).

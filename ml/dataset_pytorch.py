@@ -258,6 +258,91 @@ def _make_worker_init_fn(seed: Optional[int]):
     return _init_fn
 
 
+# Skład klasy 'normal' w samplerze (decyzja 2026-12-16): prawdziwe zdrowe dyski są rdzeniem klasy,
+# tło nie-HDD (oe_*) i syntetyki (synth_*) tylko domieszką. Wartości to udziały w masie klasy 'normal'.
+DEFAULT_NORMAL_COMPOSITION: Dict[str, float] = {"real": 0.65, "oe": 0.18, "synth": 0.17}
+# Maksymalny udział jednego fizycznego dysku w podgrupie 'real' klasy 'normal'.
+DEFAULT_NORMAL_DRIVE_CAP: float = 0.10
+
+
+def normal_subgroup(recording_key: str) -> str:
+    """Podgrupa nagrania klasy 'normal': 'oe' (tło nie-HDD), 'synth' (syntetyk) albo 'real' (prawdziwy dysk)."""
+    k = recording_key.lower()
+    if k.startswith("oe_"):
+        return "oe"
+    if k.startswith("synth_"):
+        return "synth"
+    return "real"
+
+
+def _cap_shares(shares: Dict[str, float], cap: float) -> Dict[str, float]:
+    """Przycina udziały (suma 1) do `cap` i rozdziela nadwyżkę proporcjonalnie na resztę (water-filling)."""
+    total = sum(shares.values())
+    if not shares or total <= 0.0:
+        return dict(shares)
+    eff_cap = max(cap, 1.0 / len(shares))
+    out = {k: v / total for k, v in shares.items()}
+    fixed: Dict[str, float] = {}
+    for _ in range(len(out)):
+        over = {k for k, v in out.items() if k not in fixed and v > eff_cap + 1e-12}
+        if not over:
+            break
+        for k in over:
+            fixed[k] = eff_cap
+        free = {k: v for k, v in out.items() if k not in fixed}
+        free_total = sum(free.values())
+        remaining = 1.0 - sum(fixed.values())
+        out = dict(fixed)
+        for k, v in free.items():
+            out[k] = remaining * v / free_total if free_total > 0 else 0.0
+    return out
+
+
+def compute_recording_shares(
+    recording_masses: Dict[str, float],
+    is_normal: bool,
+    drive_of: Optional[Callable[[str], str]] = None,
+    normal_composition: Optional[Dict[str, float]] = None,
+    normal_drive_cap: Optional[float] = DEFAULT_NORMAL_DRIVE_CAP,
+) -> Dict[str, float]:
+    """
+    Udział każdego nagrania w masie jego klasy (suma = 1).
+    Klasy awarii: proporcjonalnie do masy nagrania. Klasa 'normal': najpierw podział między
+    podgrupy real/oe/synth wg normal_composition (pustych podgrup nie liczymy), w 'real'
+    dodatkowo limit udziału jednego fizycznego dysku (normal_drive_cap).
+    """
+    total = sum(recording_masses.values())
+    if not is_normal or total <= 0.0:
+        return {r: m / total for r, m in recording_masses.items()} if total > 0 else {}
+
+    comp = dict(DEFAULT_NORMAL_COMPOSITION if normal_composition is None else normal_composition)
+    groups: Dict[str, Dict[str, float]] = {}
+    for r, m in recording_masses.items():
+        groups.setdefault(normal_subgroup(r), {})[r] = m
+    present = {g: comp.get(g, 0.0) for g in groups}
+    comp_total = sum(present.values())
+    if comp_total <= 0.0:
+        return {r: m / total for r, m in recording_masses.items()}
+
+    shares: Dict[str, float] = {}
+    for g, recs in groups.items():
+        g_share = present[g] / comp_total
+        g_total = sum(recs.values())
+        if g == "real" and drive_of is not None and normal_drive_cap:
+            drive_mass: Dict[str, float] = {}
+            for r, m in recs.items():
+                d = drive_of(r)
+                drive_mass[d] = drive_mass.get(d, 0.0) + m
+            drive_share = _cap_shares(drive_mass, normal_drive_cap)
+            for r, m in recs.items():
+                d = drive_of(r)
+                shares[r] = g_share * drive_share[d] * (m / drive_mass[d])
+        else:
+            for r, m in recs.items():
+                shares[r] = g_share * (m / g_total)
+    return shares
+
+
 def create_pytorch_dataloaders(
     dataset_dir: Union[str, Path],
     batch_size: int = 32,
@@ -268,9 +353,13 @@ def create_pytorch_dataloaders(
     recording_power: float = 0.85,
     normal_target_share: float = 0.52,
     seed: Optional[int] = None,
+    normal_composition: Optional[Dict[str, float]] = None,
+    normal_drive_cap: Optional[float] = DEFAULT_NORMAL_DRIVE_CAP,
 ) -> Tuple[DataLoader, DataLoader, DataLoader, List[str], torch.Tensor]:
     """
     Tworzy kompletne DataLoader'y dla train, validate i test.
+    Sampler (balance_by_recording) waży nagrania n_win^-recording_power, ustala udział klasy 'normal'
+    (normal_target_share) oraz jej skład real/oe/synth (normal_composition) z limitem na dysk (normal_drive_cap).
     Gdy preload=True i num_workers=None, automatycznie ustawia num_workers=0, unikając kopiowania RAM.
     """
     if num_workers is None:
@@ -307,15 +396,45 @@ def create_pytorch_dataloaders(
         else:
             target_share = [1.0 / max(1, num_classes)] * num_classes
 
-        raw_mass = [0.0] * num_classes
-        for (lbl, _), n_win_r in recording_window_count.items():
-            raw_mass[lbl] += float(n_win_r) ** (1.0 - recording_power)
+        # Masa nagrania n_win^(1-power); okno dostaje udział nagrania / n_win.
+        masses_by_class: Dict[int, Dict[str, float]] = {}
+        for (lbl, rkey), n_win_r in recording_window_count.items():
+            masses_by_class.setdefault(lbl, {})[rkey] = float(n_win_r) ** (1.0 - recording_power)
+
+        normal_idx_opt = classes.index("normal") if "normal" in classes else None
+        drive_of = None
+        if normal_idx_opt is not None:
+            try:
+                from ml.hdd_audio_encoder import load_drive_map, extract_recording_group_key
+            except ImportError:
+                from hdd_audio_encoder import load_drive_map, extract_recording_group_key
+            dmap = load_drive_map()
+            drive_of = lambda r: dmap.get(("normal", r.lower())) or extract_recording_group_key(Path(r + ".wav"))
+
+        rec_share: Dict[Tuple[int, str], float] = {}
+        for lbl, masses in masses_by_class.items():
+            shares = compute_recording_shares(
+                masses,
+                is_normal=(lbl == normal_idx_opt),
+                drive_of=drive_of,
+                normal_composition=normal_composition,
+                normal_drive_cap=normal_drive_cap,
+            )
+            for rkey, s in shares.items():
+                rec_share[(lbl, rkey)] = s
+
+        if normal_idx_opt is not None:
+            sub_tot: Dict[str, float] = {}
+            for (lbl, rkey), s in rec_share.items():
+                if lbl == normal_idx_opt:
+                    g = normal_subgroup(rkey)
+                    sub_tot[g] = sub_tot.get(g, 0.0) + s
+            print("[Sampler] Skład klasy 'normal': " + ", ".join(f"{g}={v:.2f}" for g, v in sorted(sub_tot.items())))
 
         sample_weights = []
         for lbl, rkey in zip(train_labels, recording_keys):
             n_win_r = max(1, recording_window_count.get((lbl, rkey), 1))
-            denom = raw_mass[lbl] if raw_mass[lbl] > 0.0 else 1.0
-            sample_weights.append((target_share[lbl] / denom) * (float(n_win_r) ** (-recording_power)))
+            sample_weights.append(target_share[lbl] * rec_share.get((lbl, rkey), 0.0) / float(n_win_r))
 
         train_sampler = WeightedRandomSampler(
             weights=torch.DoubleTensor(sample_weights),

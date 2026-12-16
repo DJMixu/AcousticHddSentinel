@@ -235,8 +235,8 @@ Po przejściu bramki ciszy (`rms >= 0.002`) moduł wylicza widmo Welcha (`nperse
 | `tests/test_smpc_architecture.py` | SMPC Option A (brak `einsum`), kształt prototypów, tłumienie OOD, eksport ONNX | **`7 / 7` PASS** |
 | `tests/test_rpm_harmonics_analyzer.py` | `5400/7200/10000 RPM`, grzebień harmoniczny, odrzucanie mowy z wibrato i tła PC, `stall_beep` | **`9 / 9` PASS** |
 | `tests/test_computer_sound_rejection.py` | Odporność fuzji na wentylatory PC, coil whine GPU i ciche sygnały `45 dB` | **`6 / 6` PASS** |
-| `tests/test_full_dataset_fault_detection_rate.py` | Audyt ONNX FP32 + `DSPAdversarialGuard` na 100% zakodowanego zbioru (`6 840` tensorów) | **PASS** (`80.05%` @ `0.70`) |
-| `tests/evaluate_app_pipeline_on_dataset.py` | Porównanie potoku z DSP vs bez DSP na zbiorze testowym, szumie PC (`33`) i 4 HDD (`320`) | **PASS** (`0.00%` FPR) |
+| `scripts/full_dataset_fault_detection_rate.py` | Audyt ONNX FP32 + `DSPAdversarialGuard` na 100% zakodowanego zbioru (`6 840` tensorów) | **PASS** (`80.05%` @ `0.70`) |
+| `scripts/evaluate_app_pipeline_on_dataset.py` | Porównanie potoku z DSP vs bez DSP na zbiorze testowym, szumie PC (`33`) i 4 HDD (`320`) | **PASS** (`0.00%` FPR) |
 | `cd android && ./gradlew testDebugUnitTest` | Testy jednostkowe i integracyjne Java 17 (ONNX, SQLite, Zero-GC DSP, Audio, UI) | **`17` klas, `92 / 92` PASS** |
 
 ![Ewaluacja ilościowa systemu Acoustic HDD Sentinel na podstawie metryk JSON](diagrams/fig6_evaluation_metrics.png)
@@ -283,7 +283,7 @@ Odpowiedź zależy od tego, czy oceniamy **binarną detekcję awarii** na zakodo
 
 ## Eksperyment: Symulacja pełnego potoku na całej bazie (`388` plików / `2 458` okien)
 
-Raport `full_pipeline_simulation_results.json` (katalog `training_output/`, skrypt `tests/simulate_full_pipeline_dataset.py`) odwzorowuje produkcyjny potok aplikacji mobilnej end-to-end na wszystkich **`388` plikach WAV** z `dataset_categorized/` (`184` awarie + `204` zdrowe; `2 458` bezkolizyjnych okien `3.0 s` = `1 291` awarii + `1 167` zdrowych). W trybie sesyjnym symulowana jest logika `MainViewModel.java`: okna `3.0 s` co `1.5 s`, maks. `5` okien (do `9.0 s`), **Early Stopping** (awaria w $\ge 2$ oknach, potwierdzona rotacja RPM przy $\ge 80\%$ pewności lub konsensus 3 zdrowych okien $\ge 70\%$) oraz reguła werdyktu `>= 2` okien awarii (vs surowy `argmax` ze średniej Softmax).
+Raport `full_pipeline_simulation_results.json` (katalog `training_output/`, skrypt `scripts/simulate_full_pipeline_dataset.py`) odwzorowuje produkcyjny potok aplikacji mobilnej end-to-end na wszystkich **`388` plikach WAV** z `dataset_categorized/` (`184` awarie + `204` zdrowe; `2 458` bezkolizyjnych okien `3.0 s` = `1 291` awarii + `1 167` zdrowych). W trybie sesyjnym symulowana jest logika `MainViewModel.java`: okna `3.0 s` co `1.5 s`, maks. `5` okien (do `9.0 s`), **Early Stopping** (awaria w $\ge 2$ oknach, potwierdzona rotacja RPM przy $\ge 80\%$ pewności lub konsensus 3 zdrowych okien $\ge 70\%$) oraz reguła werdyktu `>= 2` okien awarii (vs surowy `argmax` ze średniej Softmax).
 
 Mechanizm **Early Stopping** zadziałał w **`290 / 388` (`74.74%`)** sesji. Zbiorcze porównanie wariantów **Surowy CNN** vs **Pełny Potok DSP**:
 
@@ -315,10 +315,10 @@ python tests/test_project_logic.py
 python tests/test_smpc_architecture.py
 python tests/test_rpm_harmonics_analyzer.py
 python tests/test_computer_sound_rejection.py
-python tests/test_full_dataset_fault_detection_rate.py
-python tests/evaluate_app_pipeline_on_dataset.py
+python scripts/full_dataset_fault_detection_rate.py
+python scripts/evaluate_app_pipeline_on_dataset.py
 cd android && ./gradlew testDebugUnitTest --rerun-tasks --console=plain && cd ..
-python tests/simulate_full_pipeline_dataset.py
+python scripts/simulate_full_pipeline_dataset.py
 
 # 4. Budowanie APK i analiza pliku WAV / mikrofonu ALC1220
 ./scripts/install_apk.sh --build

@@ -68,21 +68,18 @@ AcousticHddSentinel/
 │   ├── export_model.py                # Eksport do formatów ONNX (FP32/INT8), TorchScript z auto-sync do Androida
 │   └── compare_ensembles.py           # Narzędzie ewaluacji porównawczej komitetu modeli z modelem bazowym
 │
-├── tests/                             # 🧪 Testy logiczne, weryfikacja wag, profilowanie i stress-testy
+├── tests/                             # 🧪 Wyłącznie testy z asercjami (niezerowy kod wyjścia przy błędzie)
 │   ├── test_project_logic.py          # Automatyczny test integralności projektu i niezmienników ADR-001 (6/6)
 │   ├── test_smpc_architecture.py      # Testy jednostkowe architektury Sub-Center Multi-Prototype Cosine (SMPC Option A, 11/11)
 │   ├── test_rpm_harmonics_analyzer.py # Testy jednostkowe analizatora harmonicznych obrotowych RPM i odrzucania głosu (9/9)
 │   ├── test_computer_sound_rejection.py # Testy odporności fuzji hybrydowej na szumy wentylatorów, GPU i cichy sygnał 45 dB (8/8)
 │   ├── test_dsp_guard_and_pipeline.py # Testy jednostkowe strażnika DSP, deduplikacji datasetu, enkodera oraz eksportu ONNX
-│   ├── test_full_dataset_fault_detection_rate.py # Weryfikacja wykrywalności awarii na całym datasecie audio (z testem unseen `test` KPI)
-│   ├── evaluate_app_pipeline_on_dataset.py # Pełna ewaluacja potoku aplikacji (z DSP vs bez DSP, 0 MD5 leakage)
+│   ├── test_sampler_and_drive_split.py # Testy składu klasy 'normal' w samplerze i podziału po fizycznym dysku
 │   ├── verify_binary_verdict_and_real_drives.py # Test 320 okien rzeczywistych dysków laboratoryjnych + ambient + unseen test
 │   ├── verify_dsp_parity_python_java.py # Weryfikacja numerycznej parzystości DSP & RPM (Python vs Android Java 17)
 │   ├── verify_cnn_model.py            # 6-etapowy test weryfikacyjny sprawności modelu PyTorch
 │   ├── profile_normalization_quality.py # Profiler i weryfikator jakości normalizacji DSP
-│   ├── benchmark_dsp_guard_onnx.py    # Benchmark latencji i wycieków RAM potoku DSP + ONNX (FP32 & INT8)
-│   ├── stress_test.py                 # Test ciągły odporności potoku DSP + CNN (latencja, wycieki RAM, edge cases)
-│   └── stress_test_vram.py            # Test obciążeniowy pamięci VRAM karty GPU
+│   └── benchmark_dsp_guard_onnx.py    # Benchmark latencji i wycieków RAM potoku DSP + ONNX (FP32 & INT8)
 │
 ├── scripts/                           # 🛠️ Skrypty narzędziowe i orkiestracja lokalnych modeli LLM
 │   ├── install_apk.sh                 # Automatyczna instalacja APK i uruchomienie na telefonie Android
@@ -90,7 +87,13 @@ AcousticHddSentinel/
 │   ├── audio_hardware_config.json     # Konfiguracja fizycznych źródeł audio w systemie Linux
 │   ├── local_llm_bridge.py            # Most orkiestrujący lokalne modele Ollama (27B + Coder 14B) z 7 presetami
 │   ├── start_services.sh              # Skrypt uruchamiania usług Ollama i Open WebUI
-│   └── stop_services.sh               # Skrypt zatrzymywania usług Ollama i Open WebUI
+│   ├── stop_services.sh               # Skrypt zatrzymywania usług Ollama i Open WebUI
+│   ├── build_drive_map.py             # Szkic mapy nagranie -> fizyczny dysk (data/recording_drive_map.draft.csv)
+│   ├── full_dataset_fault_detection_rate.py # Raport: wykrywalność awarii na całym datasecie audio (bez asercji)
+│   ├── evaluate_app_pipeline_on_dataset.py # Raport: ewaluacja potoku aplikacji z DSP vs bez DSP (bez asercji)
+│   ├── simulate_full_pipeline_dataset.py # Raport: symulacja pełnego potoku end-to-end na plikach WAV (bez asercji)
+│   ├── stress_test.py                 # Raport: test ciągły potoku DSP + CNN (latencja, RAM, edge cases)
+│   └── stress_test_vram.py            # Raport: obciążenie pamięci VRAM karty GPU
 │
 ├── android/                           # 📱 Kompletny moduł natywnej aplikacji mobilnej (Android Studio / Gradle / Java 17, Material 3 UI)
 │   ├── app/
@@ -166,11 +169,11 @@ python tests/test_computer_sound_rejection.py
 # 5. Testy jednostkowe strażnika DSP, deduplikacji datasetu, enkodera oraz eksportu ONNX:
 python tests/test_dsp_guard_and_pipeline.py
 
-# 6. Weryfikacja wykrywalności awarii na całym datasecie audio (3 107 wycinków + unseen test KPI):
-python tests/test_full_dataset_fault_detection_rate.py
+# 6. Raport (nie test): wykrywalność awarii na całym datasecie audio:
+python scripts/full_dataset_fault_detection_rate.py
 
-# 7. Pełna ewaluacja potoku aplikacji (z DSP vs bez DSP, 0 MD5 leakage):
-python tests/evaluate_app_pipeline_on_dataset.py
+# 7. Raport (nie test): ewaluacja potoku aplikacji (z DSP vs bez DSP):
+python scripts/evaluate_app_pipeline_on_dataset.py
 
 # 8. Zestaw testów jednostkowych aplikacji mobilnej Android (Czysta Java 17, 20 klas, 122 testy):
 cd android && ./gradlew test && cd ..

@@ -426,6 +426,8 @@ def run_training(
     smpc_inter_lambda: float = 2.0,
     smpc_inter_threshold: float = 0.10,
     normal_target_share: float = 0.40,
+    normal_composition: Optional[Dict[str, float]] = None,
+    normal_drive_cap: Optional[float] = 0.10,
     ood_threshold_min: float = 0.20,
     target_val_fpr: float = 0.09,
     label_smoothing: float = 0.03,
@@ -470,6 +472,8 @@ def run_training(
         balance_by_recording=balance_by_recording,
         normal_target_share=normal_target_share,
         seed=seed,
+        normal_composition=normal_composition,
+        normal_drive_cap=normal_drive_cap,
     )
     num_classes = len(classes)
     label_ids = list(range(num_classes))
@@ -756,6 +760,10 @@ def main():
     parser.add_argument("--smpc-inter-lambda", type=float, default=2.0, help="Waga kary separacji międzyklasowej prototypów")
     parser.add_argument("--smpc-inter-threshold", type=float, default=0.10, help="Próg odpychania międzyklasowego prototypów")
     parser.add_argument("--normal-target-share", type=float, default=0.40, help="Docelowy udział klasy 'normal' w samplerze")
+    parser.add_argument("--normal-composition", type=str, default="real=0.65,oe=0.18,synth=0.17",
+                        help="Skład klasy 'normal' w samplerze: udziały podgrup real/oe/synth")
+    parser.add_argument("--normal-drive-cap", type=float, default=0.10,
+                        help="Maks. udział jednego fizycznego dysku w podgrupie 'real' klasy 'normal' (0 = bez limitu)")
     parser.add_argument("--ood-threshold-min", type=float, default=0.20, help="Dolny próg przycinania kalibracji OOD")
     parser.add_argument("--target-val-fpr", type=float, default=0.09, help="Docelowy maksymalny FPR walidacyjny dla kalibracji normal_logit_bias (<= 0 wyłącza)")
     parser.add_argument("--label-smoothing", type=float, default=0.03, help="Wygładzanie etykiet w funkcji straty")
@@ -786,6 +794,8 @@ def main():
         smpc_inter_lambda=args.smpc_inter_lambda,
         smpc_inter_threshold=args.smpc_inter_threshold,
         normal_target_share=args.normal_target_share,
+        normal_composition={k.strip(): float(v) for k, v in (kv.split("=") for kv in args.normal_composition.split(","))},
+        normal_drive_cap=(args.normal_drive_cap if args.normal_drive_cap > 0 else None),
         ood_threshold_min=args.ood_threshold_min,
         target_val_fpr=args.target_val_fpr,
         label_smoothing=args.label_smoothing,

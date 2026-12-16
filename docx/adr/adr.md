@@ -103,7 +103,7 @@ Przyjmujemy następującą architekturę pipeline'u przetwarzania danych (zaimpl
     
       
     
-2. **Usuwanie ciszy:** Automatyczny trimming brzegowy z progiem `top_db = 30 dB` przed podziałem na okna.
+2. **Usuwanie ciszy:** Brak trimmingu brzegowego (`top_db`). Zapis o `top_db = 30 dB` wykreślono 2026-12-16: trimming nie był wdrożony, zaburzałby rytmikę impulsów klikania i nie ma odpowiednika w strumieniowym nagrywaniu w aplikacji. Ciche okna odrzuca wyłącznie bramka energetyczna `RMS < 0.002` (zero-mean RMS na surowym sygnale, **przed** jakimkolwiek wzmocnieniem i normalizacją, identycznie w Pythonie i w aplikacji Android). Próg do ponownej kalibracji w zakresie `0.0015–0.002` na nagraniach z telefonu.
     
       
     

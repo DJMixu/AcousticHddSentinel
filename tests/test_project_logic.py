@@ -204,7 +204,8 @@ def run_tests(dataset_dir: Path = PROJECT_ROOT / "dataset_encoded", unit_only: b
         if _p not in sys.path:
             sys.path.insert(0, _p)
     from dataset_pytorch import extract_recording_key_from_npy
-    from hdd_audio_encoder import extract_recording_group_key
+    from hdd_audio_encoder import load_drive_map, resolve_group_key
+    drive_map = load_drive_map()  # zatwierdzona mapa nagranie -> dysk (pusta, gdy jej brak)
     splits = ["train", "validate", "test"]
     stems_per_split = {s: set() for s in splits}
     total_tensors = 0
@@ -218,7 +219,7 @@ def run_tests(dataset_dir: Path = PROJECT_ROOT / "dataset_encoded", unit_only: b
             # Format nazwy: <source_stem>[_v<k>]_chunk<idx>.npy -> klucz grupy nagrania źródłowego
             rec_key = extract_recording_key_from_npy(npy_file)
             # Sufiks ".wav" chroni klucze z kropką (np. "1.5TB") przed obcięciem przez Path.stem
-            stems_per_split[split].add(extract_recording_group_key(Path(rec_key + ".wav")))
+            stems_per_split[split].add(resolve_group_key(Path(rec_key + ".wav"), npy_file.parent.name, drive_map))
 
     print(f"  - Unikalne nagrania źródłowe:")
     print(f"    * TRAIN:    {len(stems_per_split['train'])} nagrań")

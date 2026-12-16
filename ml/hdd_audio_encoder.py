@@ -50,6 +50,9 @@ N_MELS = 128
 FMIN = 50.0
 FMAX = 10000.0
 MIN_AUDIO_DURATION = 1.5
+# Bramka ciszy (ADR-001): zero-mean RMS liczone na surowym sygnale, przed jakimkolwiek wzmocnieniem
+# i normalizacją. Ta sama wartość co DspConstants.RMS_SILENCE_THRESHOLD w aplikacji Android.
+RMS_SILENCE_THRESHOLD = 0.002
 CROSSFADE_MS = 20.0
 
 AUDIO_EXTENSIONS = {".wav", ".mp3", ".flac", ".ogg"}
@@ -264,7 +267,7 @@ def slice_waveform(
     if len(y_arr) < chunk_samples:
         c_zm = y_arr - float(np.mean(y_arr))
         rms = float(np.sqrt(np.mean(c_zm ** 2)))
-        if rms >= 0.002:
+        if rms >= RMS_SILENCE_THRESHOLD:
             return [loop_pad_with_crossfade(y_arr, chunk_samples, sr=sr, crossfade_ms=CROSSFADE_MS)]
         return []
 
@@ -273,7 +276,7 @@ def slice_waveform(
         chunk = y_arr[start:start + chunk_samples]
         c_zm = chunk - float(np.mean(chunk))
         rms = float(np.sqrt(np.mean(c_zm ** 2)))
-        if rms >= 0.002:  # Odrzucanie szumu mikrofonu i ciszy (ADR-001)
+        if rms >= RMS_SILENCE_THRESHOLD:  # Odrzucanie szumu mikrofonu i ciszy (ADR-001)
             chunks.append(chunk)
 
     return chunks
@@ -304,17 +307,57 @@ def extract_recording_group_key(path: Path) -> str:
     return base
 
 
+DRIVE_MAP_PATH = Path(__file__).resolve().parent.parent / "data" / "recording_drive_map.csv"
+
+
+def load_drive_map(path: Optional[Path] = None) -> Dict[Tuple[str, str], str]:
+    """
+    Wczytuje zatwierdzoną mapę „nagranie → fizyczny dysk” (data/recording_drive_map.csv).
+    Klucz: (klasa, stem pliku małymi literami), wartość: drive_id. Brak pliku -> pusta mapa
+    (podział grupuje wtedy po extract_recording_group_key). Szkic mapy generuje
+    scripts/build_drive_map.py; do użytku trafia dopiero po zatwierdzeniu przez człowieka.
+    """
+    import csv
+    map_path = Path(path) if path is not None else DRIVE_MAP_PATH
+    if not map_path.exists():
+        return {}
+    out: Dict[Tuple[str, str], str] = {}
+    with map_path.open(newline="", encoding="utf-8") as fh:
+        for row in csv.DictReader(fh):
+            cls, _, fname = row["plik"].partition("/")
+            drive = (row.get("drive_id") or "").strip()
+            if fname and drive:
+                out[(cls, Path(fname).stem.lower())] = f"drive:{drive}"
+    return out
+
+
+def resolve_group_key(path: Path, cls: str, drive_map: Optional[Dict[Tuple[str, str], str]] = None) -> str:
+    """Klucz grupy do podziału: drive_id z zatwierdzonej mapy, a gdy go brak — extract_recording_group_key."""
+    if drive_map:
+        hit = drive_map.get((cls, Path(path).stem.lower()))
+        if hit:
+            return hit
+    return extract_recording_group_key(Path(path))
+
+
 def split_files(
     input_dir: Path,
     ratios: Tuple[float, float, float] = SPLIT_RATIOS,
-    seed: int = RANDOM_SEED
+    seed: int = RANDOM_SEED,
+    drive_map: Optional[Dict[Tuple[str, str], str]] = None,
 ) -> Dict[str, List[Tuple[Path, str]]]:
     """
     Dzieli zbiór na poziomie grup fizycznych nagrań źródłowych (Group Split — Zero Data Leakage).
+    Grupą jest fizyczny dysk z zatwierdzonej mapy (load_drive_map), a bez mapy — klucz nagrania.
     Pliki syntetyczne (synth_*, oe_*, github_hdds_*) kieruje wyłącznie do train, utrzymując validate i test
     w 100% na autentycznych nagraniach. Gwarantuje globalną rozłączność kluczy grup.
     """
     rng = random.Random(seed)
+    drive_map = load_drive_map() if drive_map is None else drive_map
+    if drive_map:
+        print(f"[split_files] Grupowanie po fizycznym dysku: {len(drive_map)} wpisów mapy nagranie -> dysk")
+    # Dysk nagrany w kilku klasach (np. 'Beeping' i 'Clicking') musi trafić do jednego splitu.
+    assigned_split: Dict[str, str] = {}
 
     classes = [d.name for d in input_dir.iterdir() if d.is_dir()]
     classes.sort()
@@ -335,15 +378,24 @@ def split_files(
             if f.name.lower().startswith(("synth_", "oe_", "github_hdds_")):
                 train_only_files.append(f)
                 continue
-            gkey = extract_recording_group_key(f)
+            gkey = resolve_group_key(f, cls, drive_map)
             real_groups.setdefault(gkey, []).append(f)
 
         for f in train_only_files:
             splits["train"].append((f, cls))
-            train_groups_global.add(extract_recording_group_key(f))
+            gkey = resolve_group_key(f, cls, drive_map)
+            train_groups_global.add(gkey)
+            assigned_split.setdefault(gkey, "train")
 
         group_keys = sorted(real_groups.keys())
         rng.shuffle(group_keys)
+        pre = {"train": [], "validate": [], "test": []}
+        free_keys = []
+        for k in group_keys:
+            if k in assigned_split:
+                pre[assigned_split[k]].append(k)
+            else:
+                free_keys.append(k)
 
         n_groups = len(group_keys)
         n_train = int(n_groups * ratios[0])
@@ -356,9 +408,15 @@ def split_files(
                 n_val = 1
                 n_train -= 1
 
-        train_keys = group_keys[:n_train]
-        val_keys = group_keys[n_train:n_train + n_val]
-        test_keys = group_keys[n_train + n_val:]
+        # Grupy już przypisane w innej klasie liczą się do limitów swojego splitu.
+        n_train_free = max(0, n_train - len(pre["train"]))
+        n_val_free = max(0, n_val - len(pre["validate"]))
+        train_keys = pre["train"] + free_keys[:n_train_free]
+        val_keys = pre["validate"] + free_keys[n_train_free:n_train_free + n_val_free]
+        test_keys = pre["test"] + free_keys[n_train_free + n_val_free:]
+        for split_name, keys in (("train", train_keys), ("validate", val_keys), ("test", test_keys)):
+            for k in keys:
+                assigned_split[k] = split_name
 
         assert not (set(train_keys) & set(val_keys))
         assert not (set(train_keys) & set(test_keys))

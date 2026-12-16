@@ -15,10 +15,19 @@ Nowy `dataset_encoded/` liczy **4 300 tensorów `.npy`** (`train = 3 908` / 248 
 ### Blokery z audytu 2026-12-16 (przed treningiem `smpc_v6`)
 - [x] Przywrócono `reduction="sum"` w karach SMPC (`compute_orthogonality_loss`, `compute_inter_class_separation_loss`). Swarm z 12:24 zmienił je na `mean`, co osłabiało separację 54x i ortogonalność 12x względem przepisu v5.
 - [x] `ml/calibrate_and_evaluate.py` nie zeruje już `normal_logit_bias`. `model_card.json` zapisuje bias.
-- [ ] **Decyzja:** skład klasy `normal`. W samplerze tylko 28% masy to prawdziwe HDD: 35% to syntetyki `synth_*`, a 35% to `oe_*` (klawiatura, mlaskanie, gwizd, wentylator, buczenie).
-- [ ] **Decyzja:** podział po fizycznym dysku/źródle (np. `freesound_829472`/`829473`, Aesonlabs 1.5TB Seagate Clicking vs Beeping, northwind spindle_lock vs stuck_spindle trafiają do różnych splitów).
-- [ ] Ponowna regeneracja `dataset_categorized/` + `dataset_encoded/`. Obecny zbiór (11:56) powstał przed zmianą enkodera (loop-pad z crossfade, 12:11) i generatora syntetyków.
-- [ ] Niezależny holdout (więcej dysków, także 7200 rpm), nieużywany przy żadnej decyzji.
+- [x] **Skład klasy `normal` (decyzja 2026-12-16):** `oe_*` zostają w `normal` jako domieszka. Sampler: prawdziwe dyski 65%, `oe_*` 18%, `synth_*` 17% masy klasy (`--normal-composition`). `synth_*`, `oe_*` i `github_hdds_*` tylko w train. Limit 10% podgrupy `real` na jeden fizyczny dysk (`--normal-drive-cap`).
+- [x] **Bramka ciszy przed wzmocnieniem (decyzja 2026-12-16):** `prepare_audio_dataset.py` nie podbija już cichych plików. Wspólna stała `RMS_SILENCE_THRESHOLD = 0.002` (Python) = `DspConstants.RMS_SILENCE_THRESHOLD` (Java, już działała na `rawRms` przed pre-gainem). Skutek: `wd_laptop_clicking` (0/6 okien) i `WD5000AAKS` (1/12) praktycznie wypadają z treningu.
+- [x] **ADR-001:** wykreślono trimming `top_db = 30` (nie wdrażamy).
+- [x] **Skrypty bez asercji** przeniesione z `tests/` do `scripts/` (raporty): `evaluate_app_pipeline_on_dataset`, `full_dataset_fault_detection_rate`, `simulate_full_pipeline_dataset`, `stress_test`, `stress_test_vram`.
+- [ ] **Zatwierdzenie mapy „nagranie → dysk”:** przejrzeć `data/recording_drive_map.draft.csv` (29 wierszy `niepewny`), poprawić `drive_id` i zapisać jako `data/recording_drive_map.csv`. Kod (`split_files`, sampler, `test_project_logic`) użyje jej automatycznie. Szkic wskazuje 5 dysków obecnych dziś w train i test.
+- [ ] Ponowna regeneracja `dataset_categorized/` + `dataset_encoded/` (po zatwierdzeniu mapy). Obecny zbiór (11:56) powstał przed zmianą enkodera (loop-pad z crossfade, 12:11) i generatora syntetyków.
+- [ ] Trening `smpc_v6`, kalibracja, eksport, synchronizacja z Androidem. README i `model_card` aktualizować dopiero po v6.
+- [ ] **Ablacja na v6:** CNN-only vs pełna fuzja `hybrid_acoustic_sentinel.py`. Fuzję przenosimy do Javy tylko przy realnym zysku FPR/czułości; inaczej Python upraszczamy do progu z aplikacji.
+- [ ] **Niezależny holdout** nagrany docelowym telefonem (liczba dysków: do ustalenia z użytkownikiem). Nieużywany przy żadnej decyzji.
+- [ ] **Kalibracja progu RMS** (`0.0015–0.002`) na nagraniach z telefonu.
+- [ ] **Android na telefonie:** potwierdzić 5 okien na sesję. Osobny wątek inferencji tylko jeśli `AudioRecord` nadal gubi próbki. Zero GC Churn i decymator po v6.
+
+**Kryteria akceptacji v6 (decyzja 2026-12-16):** poziom nagrania (5 okien), bootstrap 95% CI po fizycznych dyskach/nagraniach. Minima robocze: **FPR ≤ 5%** i **czułość wykrycia awarii ≥ 85%**.
 
 ### Lista kontrolna wykonania
 
@@ -75,8 +84,8 @@ Nowy `dataset_encoded/` liczy **4 300 tensorów `.npy`** (`train = 3 908` / 248 
      .venv_rocm/bin/python tests/test_rpm_harmonics_analyzer.py
      .venv_rocm/bin/python tests/test_computer_sound_rejection.py
      .venv_rocm/bin/python tests/verify_dsp_parity_python_java.py
-     .venv_rocm/bin/python tests/evaluate_app_pipeline_on_dataset.py
-     .venv_rocm/bin/python tests/test_full_dataset_fault_detection_rate.py
+     .venv_rocm/bin/python scripts/evaluate_app_pipeline_on_dataset.py
+     .venv_rocm/bin/python scripts/full_dataset_fault_detection_rate.py
      cd android && ./gradlew test --rerun-tasks && cd ..
      ```
    - [ ] Zaktualizować [training_output/LAST_RUN_SUMMARY.md](training_output/LAST_RUN_SUMMARY.md) o metryki `smpc_v6`.

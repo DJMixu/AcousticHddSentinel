@@ -3,7 +3,7 @@
 > **Produkcyjny system wibroakustycznej detekcji i wieloklasowej klasyfikacji uszkodzeń mechanicznych dysków twardych (HDD) łączący sieć 2D CNN w PyTorch (SMPC Option A / Open-Set OOD), deterministycznych strażników DSP (`RpmHarmonicsAnalyzer` i `DSPAdversarialGuard`) oraz natywną aplikację mobilną Android w 100% czystej Javie 17 (MVVM, Material 3 UI, Wzorzec Strategii i tryb RAW Audio).**
 
 ![Python Tests](https://img.shields.io/badge/Python%20Suites-6%2F6%20Passed-brightgreen.svg)
-![Android Tests](https://img.shields.io/badge/Android%20JUnit-17%20Classes%20%7C%2092%2F92%20Passed-brightgreen.svg)
+![Android Tests](https://img.shields.io/badge/Android%20JUnit-20%20Classes%20%7C%20133%2F133%20Passed-brightgreen.svg)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/)
 [![PyTorch 2.x](https://img.shields.io/badge/PyTorch-2.x-red.svg)](https://pytorch.org/)
 ![Android Pure Java 17](https://img.shields.io/badge/Android-Pure%20Java%2017%20(0%25%20Kotlin)-orange.svg)
@@ -20,7 +20,7 @@
 2. [Architektura systemu i potok DSP (ADR-001)](#-architektura-systemu-i-potok-dsp-adr-001)
 3. [Model 2D CNN, SMPC Option A i Fuzja Hybrydowa](#-model-2d-cnn-smpc-option-a-i-fuzja-hybrydowa)
 4. [Aplikacja Mobilna Android (Java 17, ADR-002)](#-aplikacja-mobilna-android-java-17-adr-002)
-5. [Zbiór danych (Zero Data Leakage) i ewaluacja ilościowa](#-zbiór-danych-zero-data-leakage-i-ewaluacja-ilościowa)
+5. [Zbiór danych i ewaluacja ilościowa](#-zbiór-danych-i-ewaluacja-ilościowa)
 6. [Instalacja, testy i szybki start](#-instalacja-testy-i-szybki-start)
 7. [Struktura repozytorium GitHub i odnośniki](#-struktura-repozytorium-github-i-odnośniki)
 
@@ -84,24 +84,32 @@ Moduł [android/](android/) został zaimplementowany w **100% w czystej Javie 17
 
 ---
 
-## 📊 Zbiór danych (Zero Data Leakage) i ewaluacja ilościowa
+## 📊 Zbiór danych i ewaluacja ilościowa
 
-- **Zbiór danych (podział na poziomie plików `68% / 14% / 18%`, zero wycieku danych):** `358` plików źródłowych w `data/raw/` (rejestr [data/raw/PROCESSED_SOURCES_REGISTRY.json](data/raw/PROCESSED_SOURCES_REGISTRY.json)) $\to$ `388` skategoryzowanych plików `.wav` (`262` train, `52` validate, `74` test) $\to$ **`6 840` tensorów `.npy`** `(128, 259, 3)` (`train: 6 045`, `validate: 279`, `test: 516`; `3 765` awarii + `3 075` normalnych).
-- **Bieżący podział testowy (`N = 516` okien):**
-  - `best_hdd_cnn_model_int8.onnx` (INT8): Accuracy **`71.32%`**, Weighted F1 **`71.20%`**, Macro F1 **`57.86%`** (`normal` F1 = `86.84%`, `clicking` = `54.55%`, `scratching` = `54.29%`, `beeping` = `35.77%`).
-  - `best_hdd_cnn_model.onnx` (FP32) & `.pt`: Accuracy **`70.74%`**, Weighted F1 **`70.63%`**, Macro F1 **`57.13%`**.
-  - **Brak przeuczenia (`training_output/training_history.csv`):** Early Stopping zapisał najlepszy punkt kontrolny w **epoce `5`** (`val_loss = 0.8332`, `val_acc = 71.43%`), zanim dalsze epoki `6–13` podbiły `train_acc` do `92.73%` przy rosnącym `val_loss` (`1.0677`) — luka generalizacji względem `test` (`70.74%` FP32 / `71.32%` INT8) wynosi `< 1 p.p.` (zamiast 3-modelowego `fused_ensemble_model.pt` `13.89 MB` użyto pojedynczego skalibrowanego modelu OOD `1.18 MB` INT8).
-- **Pełny zbiór (`6 840` tensorów, [training_output/full_dataset_fault_detection_summary.json](training_output/full_dataset_fault_detection_summary.json)):**
-  - Czułość binarnej detekcji awarii przy progu $P(\text{fault}) \ge 0.70$: **`80.05%`** globalnie (`3 014 / 3 765`), **`70.89%`** na `test` (`N=516`), `73.28%` na `validate`, `80.88%` na `train` (`beeping: 86.71%`, `scratching: 81.58%`, `clicking: 72.54%`); przy progu $\ge 0.50$: **`89.03%`** globalnie (**`85.92%`** na `test`).
-- **Kompromis czułość–FPR po włączeniu strażników DSP i testy w terenie ([training_output/evaluation_with_vs_without_dsp.json](training_output/evaluation_with_vs_without_dsp.json), [docx/RAPORT_TESTOW_RZECZYWISTYCH.md](docx/RAPORT_TESTOW_RZECZYWISTYCH.md)):**
-  - **Szum wentylatorów PC / tła (`33` okna):** redukcja FPR z `30.30%` (surowy CNN) do **`0.00%`** (DSP + RPM).
-  - **4 sprawne dyski fizyczne (`320` okien — Toshiba P300, WD Blue, Seagate Momentus, HGST Travelstar):** **`0.00%` FPR** (Crest Factor `3.2–4.3`, maks. pewność surowych alarmów `< 38%`).
-  - **Zbiór testowy surowych nagrań (`516` okien):** redukcja FPR z `9.57%` do **`6.27%`**, przy spadku binarnego recallu okienkowego z `70.89%` do **`49.30%`** (a 4-klasowego nieagregowanego `macro recall` na migawce `N=358` z [training_output/test_evaluation_summary.json](training_output/test_evaluation_summary.json) do `47.07%`).
-- **Eksperyment symulacji pełnego potoku end-to-end ([scripts/simulate_full_pipeline_dataset.py](scripts/simulate_full_pipeline_dataset.py), [training_output/full_pipeline_simulation_results.json](training_output/full_pipeline_simulation_results.json) — `388` plików WAV / `2 458` okien):**
-  - **Poziom sesyjny (`388` plików, logika Android Early Stopping + reguła $\ge 2$ okien):** Early Stopping w **`290 / 388` (`74.74%`)** sesji; porównanie **Surowy CNN $\to$ Pełny Potok DSP**: `Accuracy` `65.21% -> 65.21%` (na splicie `test` `74` plików wzrost **`64.86% -> 66.22%`**), binarny fault recall `81.52% (150/184) -> 59.78% (110/184)`, `normal` recall `80.39% ->` **`89.71%`** (`183/204`) przy niemal dwukrotnym spadku FPR **`19.61% -> 10.29%`** (`7.89%` na `test`).
-  - **Poziom okienkowy (`2 458` okien):** `normal` recall rośnie z `87.23%` do **`93.66%`** (`FPR 12.77% -> 6.34%`), przy binarnym recallu `83.27% -> 55.62%` (`Accuracy 70.83% -> 63.71%`). Głównym kosztem twardego bramkowania DSP/SMPC jest klasa `scratching` (`0/35` sesji zachowało etykietę `scratching`: `17/35` wykryto jako `beeping`/`clicking`, `18/35` trafiło do `normal`).
+> [!WARNING]
+> **Model nie spełnia kryteriów akceptacji** (FPR ≤ 5% i czułość ≥ 85% na poziomie sesji, równa waga dysków). Wcześniejsze wersje tego README podawały Macro F1 `84.63%`, a później Accuracy `70.74%` i czułość `80.05%`. Te liczby były zawyżone (zob. niżej) i zostały wycofane.
 
-![Ewaluacja ilościowa systemu Acoustic HDD Sentinel](docx/diagrams/fig6_evaluation_metrics.png)
+- **Zbiór danych:** `358` plików źródłowych w `data/raw/` (rejestr [data/raw/PROCESSED_SOURCES_REGISTRY.json](data/raw/PROCESSED_SOURCES_REGISTRY.json)) $\to$ `313` nagrań po deduplikacji (MD5 PCM i korelacja obwiedni RMS między formatami) $\to$ **`4 248` tensorów `.npy`** `(128, 259, 3)`: `train: 3 788`, `validate: 170`, `test: 290` ([dataset_encoded/split_manifest.json](dataset_encoded/split_manifest.json)).
+  - Podział `68% / 14% / 18%` po **fizycznym dysku** (mapa [data/recording_drive_map.csv](data/recording_drive_map.csv)), a nie po pliku. Nagrania syntetyczne (`synth_*`), `oe_*` i `github_hdds_*` trafiają wyłącznie do `train`.
+  - Holdouty spoza podziału: `tests/recordings_4min_study/` (4 sprawne dyski z jednej sesji, `320` okien) i `data/raw/computer_ambient/` (`33` okna tła PC).
+- **Główna ocena: walidacja krzyżowa po fizycznych dyskach** (`scripts/cross_validate.py`, `scripts/cv_analyze.py`, [cv_runs/SUMMARY.md](cv_runs/SUMMARY.md)): 5 foldów, `179` dysków (`44` sprawne / `135` uszkodzone), sesje 9 s / 5 okien, bias `normal` dobierany cross-fit, 95% CI z bootstrapu po dyskach.
+
+  | Wariant | FPR (95% CI) | Czułość (95% CI) |
+  | :--- | :---: | :---: |
+  | A: przepis v5, CNN (3 powtórzenia) | `7.1%` (3.3–11.6) | `31.1%` (26.4–35.7) |
+  | A: CNN + strażnik DSP | `6.4%` | `33.7%` |
+  | B: komitet 3 seedów, CNN + DSP (1 powtórzenie) | `5.0%` | `38.8%` (31.6–46.2) |
+  | C: inny skład klasy `normal`, CNN | `5.9%` | `23.5%` |
+
+  Strażnik DSP nie zmienia istotnie FPR. Bias klasy `normal` jest niestabilny między powtórzeniami (2.2 / 3.8 / 3.45), więc pojedynczy próg produkcyjny byłby arbitralny.
+- **Model w aplikacji (`smpc_v5_calibrated`, [training_output/LAST_RUN_SUMMARY.md](training_output/LAST_RUN_SUMMARY.md)):** na starym podziale (`241` okien `test`): Accuracy `62.66%`, Macro F1 `53.32%` (`beeping` 47.62%, `clicking` 55.36%, `normal` 75.00%, `scratching` 35.29%); potok aplikacji z DSP: czułość `48.09%` przy FPR `7.27%` (próg $P(\text{fault}) \ge 0.70$). Wynik jest optymistyczny: ten `test` służył do wyboru wariantu, a podział był po pliku i zawierał duplikaty MP3/WAV. Holdout `4-min study`: FPR `0.31%` (1/320), `PC ambient`: `0/33`; przy 4 dyskach z jednej sesji to nie jest statystycznie rozstrzygające.
+- **`smpc_v6`** (podział po dyskach, `247` okien `test`): FPR `25.8%` (CI 10–45%), czułość `66.7%` (51–82%). Nie eksportowany.
+
+### Dlaczego wcześniejsze wyniki były zawyżone
+1. **Klasa `normal` była w całości syntetyczna** (od pierwszej wersji potoku, 2026-11-10): `generate_healthy_hdd_sound()` sumowało sinusy harmonicznych RPM z filtrowanym szumem. Model uczył się odróżniać syntezę od prawdziwego nagrania, stąd `normal` F1 = `1.000` w raporcie 84.63%.
+2. **Te same nagrania w różnych splitach:** podział po nazwie pliku bez deduplikacji treści. Audyt 2026-12-07 znalazł 19 grup duplikatów MD5 (9 ze sprzecznymi etykietami), `21.5%` okien `validate` i `14.9%` okien `test` identycznych bajt w bajt z `train`. Po deduplikacji MD5 zostały pary MP3/WAV tego samego nagrania (korelacja 1.000) oraz wiele nagrań tego samego dysku w różnych splitach.
+3. **Strojenie na zbiorze testowym:** mały `test` (`117` okien) oglądano, a potem przebudowano dane i podział; raportowano najlepszy z 3 seedów.
+4. **Test szczelności był ślepy:** `test_project_logic.py` porównywał tylko prefiksy nazw plików, więc „zero data leakage” przechodziło mimo wycieku.
 
 ---
 
@@ -119,25 +127,25 @@ pip install -r requirements.txt
 
 ### 2. Uruchomienie wszystkich oficjalnych zestawów testowych
 ```bash
-# 1. Integralność projektu, AST, Zero Data Leakage i parzystość MD5 Androida (6/6 PASS)
+# 1. Integralność projektu, AST, brak wspólnych MD5 między splitami i parzystość MD5 Androida (6/6 PASS)
 python tests/test_project_logic.py
 
-# 2. Architektura wielomodalnych podcentrów SMPC Option A (7/7 PASS)
+# 2. Architektura wielomodalnych podcentrów SMPC Option A (17/17 PASS)
 python tests/test_smpc_architecture.py
 
-# 3. Analizator harmonicznych obrotowych RPM i odrzucanie mowy (9/9 PASS)
+# 3. Analizator harmonicznych obrotowych RPM i odrzucanie mowy (14/14 PASS)
 python tests/test_rpm_harmonics_analyzer.py
 
-# 4. Odporność fuzji hybrydowej na szumy wentylatorów PC i cichy sygnał 45 dB (6/6 PASS)
+# 4. Decyzja okna jak w aplikacji: wentylatory PC, GPU, 45 dB (13 OK + 2 expectedFailure = znane chybienia)
 python tests/test_computer_sound_rejection.py
 
-# 5. Audyt wykrywalności awarii na 100% zakodowanego zbioru (6 840 tensorów)
+# 5. Audyt wykrywalności awarii na całym zakodowanym zbiorze (raport, bez asercji)
 python scripts/full_dataset_fault_detection_rate.py
 
 # 6. Porównanie potoku aplikacji z DSP vs bez DSP (320 okien HDD + 33 okna tła PC)
 python scripts/evaluate_app_pipeline_on_dataset.py
 
-# 7. Zestaw testów jednostkowych i integracyjnych Android Java 17 (17 klas, 92/92 PASS)
+# 7. Zestaw testów jednostkowych i integracyjnych Android Java 17 (20 klas, 133/133 PASS)
 cd android && ./gradlew testDebugUnitTest --rerun-tasks --console=plain && cd ..
 ```
 
@@ -173,7 +181,7 @@ AcousticHddSentinel/
 ├── ml/                                        # Pipeline ML, DSP (ADR-001), SMPC Option A, fuzja i eksport ONNX
 ├── tests/                                     # Oficjalne zestawy testowe, audyty parzystości i testy obciążeniowe
 ├── scripts/                                   # Skrypty nagrywania ALC1220, instalacji APK, LLM bridge i kuracji
-├── android/                                   # Natywna aplikacja Android (100% Java 17, 30 klas, 17 klas testowych / 92 testy)
+├── android/                                   # Natywna aplikacja Android (100% Java 17, 30 klas, 20 klas testowych / 133 testy)
 │   └── app/src/main/assets/                   # best_hdd_cnn_model_int8.onnx, best_hdd_cnn_model.onnx, classes.json, model_card.json
 ├── data/raw/PROCESSED_SOURCES_REGISTRY.json   # Rejestr pochodzenia i sum MD5 próbek źródłowych
 ├── training_output/                           # Raporty ewaluacyjne JSON/CSV/TXT i classes.json (wagi .pt generowane lokalnie)

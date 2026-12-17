@@ -1,5 +1,25 @@
 # Zadania do wykonania — Acoustic HDD Sentinel
 
+## [Ustalenie 2026-12-17] Skąd wzięły się zawyżone wyniki historyczne
+
+Źródło: historia git oraz sesje AGY (`~/.gemini/antigravity-cli/brain/b155a9ec-…/app_audit_report.md` C1, `brain/161d1486-…/python_pipeline_audit_report.md` K1).
+
+- **2026-11-10, `876d65a` (pierwsza wersja potoku CNN), błąd główny:** klasa `normal` była w całości syntetyczna (`generate_healthy_hdd_sound()`: suma sinusów harmonicznych RPM + filtrowany szum). Model uczył się odróżniać syntezę od prawdziwego nagrania. Stąd `normal` P/R/F1 = 1.000 (27/27) w raporcie 84.63%.
+- **2026-11-11, `7192caf`:** pierwszy raz pojawia się Macro F1 = 84.63% (`test`, 117 okien). Podział po pliku, bez deduplikacji treści i bez grupowania po dysku. Po słabym pierwszym wyniku dane i podział przebudowano po obejrzeniu `test` („ślepe random.shuffle umieściło w zbiorze testowym pliki wieloobjawowe…”, `fineTuning.md`). Raportowano najlepszy z 3 seedów (777). Liczba trafiła do `AGENTS.md` i README.
+- **Do 2026-12-07 niewykryte:** `test_project_logic.py` porównywał tylko prefiksy nazw plików, więc „Zero Data Leakage” przechodziło.
+- **2026-12-07, audyt C1:** 19 grup duplikatów MD5 (9 ze sprzecznymi etykietami), 21.5% okien `validate` i 14.9% okien `test` identycznych bajt w bajt z `train` (zbiór 6 840 tensorów, na którym README podawało Accuracy 70.74% i czułość 80.05%).
+- **2026-12-15, `6118489`:** deduplikacja MD5. Audyt K1: zostały pary MP3/WAV tego samego nagrania (corr = 1.000) w różnych splitach. Potem korelacja obwiedni i podział po fizycznym dysku.
+- **Realny poziom:** CV po dyskach (2026-12-17, `2da393b`): FPR ~7%, czułość ~31%.
+
+### Zadania
+- [x] README: sekcja wyników przepisana na CV po dyskach i v5, stare liczby wycofane z wyjaśnieniem (2026-12-17).
+- [ ] `docx/diagrams/fig6_evaluation_metrics.png` i `docx/TECHNICAL_DOCUMENTATION.md` (+ PDF): nadal pokazują stare, zawyżone liczby. Wygenerować z `cv_runs/cv_report.json`. Odnośnik do fig6 usunięto z README.
+- [ ] `AGENTS.md` §5: zastąpić nieaktualne liczby v4 wynikami CV po dyskach.
+- [ ] `fineTuning.md`: dopisać na górze, że 84.63% jest nieważne (syntetyczny `normal`, wyciek, strojenie na `test`).
+- [ ] Rozważyć usunięcie `synth_*` z klasy `normal` także w `train` (dziś 17% masy klasy przez `--normal-composition`), bo to sygnał „syntetyk = zdrowy”, którego nie ma w terenie. Decyzja użytkownika; sprawdzić w CV, nie na `test`.
+
+---
+
 ## [P0] Trening, kalibracja i weryfikacja modelu `smpc_v6` na oczyszczonym datasecie
 
 ### Kontekst

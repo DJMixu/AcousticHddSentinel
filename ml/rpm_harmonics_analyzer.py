@@ -20,6 +20,13 @@ import scipy.signal as signal
 
 TARGET_SR = 22050
 
+# M7 (audyt 2026-12-16): minimalny udział mocy tonu stall beep (piku +/-2 biny po odjęciu tła lokalnego)
+# w mocy pasma 50-10000 Hz. 1% = -20 dB: ton -27 dB względem szumu (0.2%) jest odrzucany z marginesem 7 dB.
+# Metryka jest bezwymiarowa, więc nie zależy od skali Welcha (Python /n_fft vs Java, L4).
+STALL_TONE_MIN_POWER_FRACTION = 0.01
+STALL_BAND_MIN_HZ = 1050.0
+STALL_BAND_MAX_HZ = 3500.0
+
 # Profile prędkości obrotowych HDD z dynamicznym oknem śledzenia częstotliwości podstawowej
 RPM_PROFILES = {
     "5400_rpm": {
@@ -338,32 +345,54 @@ def _detect_stall_beep_freq(
     mean_energy: float,
     min_prominence: float
 ) -> float:
-    """Pasmowa detekcja pisku stojana (1050-3500 Hz) zgodna z RpmHarmonicsAnalyzer.java."""
+    """
+    Pasmowa detekcja pisku stojana (1050-3500 Hz) zgodna z RpmHarmonicsAnalyzer.java.
+
+    L3: przeszukiwane są biny floor(1050/bw)..ceil(3500/bw), a pik jest przyjmowany tylko wtedy,
+    gdy jego częstotliwość po interpolacji parabolicznej leży w [1050, 3500] Hz (ton 1051 Hz ma
+    maksimum w binie 390 = 1049.7 Hz, więc samo ceil(1050/bw) by go zgubiło).
+    M7: pik musi nieść >= STALL_TONE_MIN_POWER_FRACTION mocy pasma 50-10000 Hz (po odjęciu tła).
+    """
     bin_width = float(freqs[1] - freqs[0]) if len(freqs) > 1 else (TARGET_SR / 4096.0)
-    m_band = (freqs >= 1050.0) & (freqs <= 3500.0)
+    m_band = (freqs >= STALL_BAND_MIN_HZ) & (freqs <= STALL_BAND_MAX_HZ)
     total_e = float(np.sum(spec ** 2)) + 1e-12
     if float(np.sum(spec[m_band] ** 2)) / total_e < 0.005:
         return 0.0
 
-    bin_min = max(1, int(1050.0 / bin_width))
-    bin_max = min(len(spec) - 2, int(3500.0 / bin_width))
+    power = spec.astype(np.float64) ** 2
+    m_total = (freqs >= 50.0) & (freqs <= 10000.0)
+    total_band_power = float(np.sum(power[m_total]))
+    if total_band_power <= 0.0:
+        return 0.0
+
+    bin_min = max(3, int(np.floor(STALL_BAND_MIN_HZ / bin_width)))
+    bin_max = min(len(spec) - 3, int(np.ceil(STALL_BAND_MAX_HZ / bin_width)))
     max_peak_val = 0.0
     max_peak_bin = -1
+    max_peak_freq = 0.0
 
     for b in range(bin_min, bin_max + 1):
         val = float(spec[b])
         if val > max_peak_val and val > mean_energy * 2.0 and val > spec[b - 1] and val > spec[b + 1]:
+            peak_freq = _interpolate_peak_freq_hz(spec, b, bin_width)
+            if peak_freq < STALL_BAND_MIN_HZ or peak_freq > STALL_BAND_MAX_HZ:
+                continue
             bg_low = max(0, b - 12)
             bg_high = min(len(spec) - 1, b + 12)
             bg_vals = [float(spec[k]) for k in range(bg_low, bg_high + 1) if abs(k - b) > 2]
             local_bg = float(np.median(bg_vals)) if bg_vals else mean_energy
-            if (val / max(local_bg, 1e-12)) >= min_prominence:
-                max_peak_val = val
-                max_peak_bin = b
+            if (val / max(local_bg, 1e-12)) < min_prominence:
+                continue
+            tone_power = float(np.sum(power[b - 2:b + 3])) - 5.0 * local_bg * local_bg
+            if tone_power < STALL_TONE_MIN_POWER_FRACTION * total_band_power:
+                continue
+            max_peak_val = val
+            max_peak_bin = b
+            max_peak_freq = peak_freq
 
     if max_peak_bin <= 0:
         return 0.0
-    return _interpolate_peak_freq_hz(spec, max_peak_bin, bin_width)
+    return float(max_peak_freq)
 
 
 def analyze_frequency_peaks(y: np.ndarray, sr: int = TARGET_SR) -> Dict[str, Any]:

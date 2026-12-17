@@ -301,4 +301,156 @@ public class DspPhysicalGuardTest {
         assertFalse("Aktywny stall tone (1500 Hz) nie może być wetowany przez isFanOrPurifier/isCityTrafficNoise", res.vetoBeeping);
         assertTrue("Prawdopodobieństwo beeping musi pozostać >= 0.80", res.sanitizedProbs[0] >= 0.80f);
     }
+
+    // ===== Audyt 2026-12-16: M8 (crest vs szum Gaussa), M10 (stacjonarność f0), L2 (granice pasm) =====
+
+    private static final float[] P_CLICK = new float[]{0.05f, 0.80f, 0.10f, 0.05f};
+
+    /** Stacjonarny szum Gaussa: biały (fc <= 0) lub 1-biegunowy dolnoprzepustowy (kształt wentylatora 1/f^2). */
+    private static float[] gaussNoise(double fc, long seed, double rms) {
+        Random rnd = new Random(seed);
+        double a = fc > 0 ? Math.exp(-2.0 * Math.PI * fc / SR) : 0.0;
+        double[] y = new double[N_SAMPLES];
+        double state = 0.0;
+        for (int i = -4096; i < N_SAMPLES; i++) {
+            state = a * state + rnd.nextGaussian();
+            if (i >= 0) y[i] = state;
+        }
+        double mean = 0.0, sq = 0.0;
+        for (double v : y) mean += v;
+        mean /= N_SAMPLES;
+        for (double v : y) sq += (v - mean) * (v - mean);
+        double scale = rms / Math.sqrt(sq / N_SAMPLES);
+        float[] out = new float[N_SAMPLES];
+        for (int i = 0; i < N_SAMPLES; i++) out[i] = (float) ((y[i] - mean) * scale);
+        return out;
+    }
+
+    private static float crestOf(float[] s) {
+        double sq = 0.0;
+        float peak = 0f;
+        for (float v : s) {
+            sq += (double) v * v;
+            peak = Math.max(peak, Math.abs(v));
+        }
+        return (float) (peak / Math.sqrt(sq / s.length));
+    }
+
+    @Test
+    public void testGaussianNoiseWithHighClickProbVetoed() {
+        StringBuilder failures = new StringBuilder();
+        for (double fc : new double[]{0.0, 100.0, 150.0, 200.0, 300.0}) {
+            for (long seed = 0; seed < 10; seed++) {
+                float[] y = gaussNoise(fc, 1000L + seed, 0.05);
+                DspPhysicalGuard.SanitizationResult res = guard.sanitizeProbabilities(P_CLICK, y, null, null);
+                if (res.sanitizedProbs[1] > 0.02f) {
+                    failures.append(String.format(java.util.Locale.US, "(fc=%.0f, seed=%d, CF=%.2f, tr=%d) ",
+                            fc, seed, res.crestFactor, res.transientPeakCount));
+                }
+            }
+        }
+        assertEquals("Szum Gaussa przepuszczony jako clicking: " + failures, 0, failures.length());
+    }
+
+    @Test
+    public void testRealClickTrainOnNoiseNotVetoed() {
+        int clickLen = (int) (0.012 * SR);
+        double[] click = new double[clickLen];
+        for (int k = 0; k < clickLen; k++) {
+            click[k] = Math.exp(-k / (0.003 * SR)) * Math.sin(2.0 * Math.PI * 3000.0 * k / SR);
+        }
+        double[][] cases = {{0.0, 0}, {300.0, 0}, {150.0, 0}, {300.0, 1}};
+        for (double[] c : cases) {
+            boolean single = c[1] > 0.5;
+            float[] y = gaussNoise(c[0], 7L, 0.05);
+            Random rnd = new Random(8);
+            int pos = single ? 30000 : 2000;
+            while (pos + clickLen < N_SAMPLES) {
+                for (int k = 0; k < clickLen; k++) y[pos + k] += (float) (0.30 * click[k]);
+                if (single) break;
+                pos += (int) (0.21 * SR) + rnd.nextInt(800) - 400;
+            }
+            float crest = crestOf(y);
+            assertTrue("crest " + crest + " poza zakresem testu", crest >= 5.6f && crest <= 10.0f);
+            DspPhysicalGuard.SanitizationResult res = guard.sanitizeProbabilities(P_CLICK, y, null, null);
+            assertTrue("Prawdziwe kliki (fc=" + c[0] + ", single=" + single + ", CF=" + crest + ") nie mogą być wetowane: "
+                    + res.auditLog, res.sanitizedProbs[1] >= 0.70f);
+        }
+    }
+
+    @Test
+    public void testFanShapedGaussianNoiseWithoutTransientsIsFan() {
+        int eligible = 0;
+        StringBuilder missed = new StringBuilder();
+        for (long seed = 0; seed < 40; seed++) {
+            float[] y = gaussNoise(150.0, 2000L + seed, 0.05);
+            float[] zm = DspPhysicalGuard.removeDcOffset(y);
+            if (DspPhysicalGuard.countTransientPeaks(zm, SR) != 0) continue;
+            if (guard.computeSpectralBands(zm).spectralSlope > -1.80f) continue;
+            eligible++;
+            DspPhysicalGuard.SanitizationResult res = guard.sanitizeProbabilities(P_CLICK, y, null, null);
+            if (!res.isAerodynamicFanOrPurifier) {
+                missed.append(String.format(java.util.Locale.US, "(seed=%d, CF=%.2f) ", seed, res.crestFactor));
+            }
+        }
+        assertTrue("Za mało okien spełniających warunki wstępne testu: " + eligible, eligible >= 5);
+        assertEquals("Okna wentylatora odrzucone: " + missed, 0, missed.length());
+    }
+
+    private static float[] windageSignal(double vibDevHz, double vibRateHz) {
+        Random rnd = new Random(0);
+        double[] amps = {0.20, 0.12, 0.09, 0.06, 0.04};
+        float[] s = new float[N_SAMPLES];
+        double phase = 0.0;
+        for (int i = 0; i < N_SAMPLES; i++) {
+            double t = (double) i / SR;
+            phase += 2.0 * Math.PI * (166.7 + vibDevHz * Math.sin(2.0 * Math.PI * vibRateHz * t)) / SR;
+            double v = 0.0;
+            for (int h = 0; h < amps.length; h++) v += amps[h] * Math.sin((h + 1) * phase);
+            s[i] = (float) (v + 0.01 * rnd.nextGaussian());
+        }
+        return s;
+    }
+
+    @Test
+    public void testEnterpriseWindageRequiresPitchStationarity() {
+        float[] probs = new float[]{0.10f, 0.10f, 0.20f, 0.60f};
+        DspPhysicalGuard.SanitizationResult steady = guard.sanitizeProbabilities(probs, windageSignal(0.0, 0.0), null, null);
+        DspPhysicalGuard.SanitizationResult vibrato = guard.sanitizeProbabilities(probs, windageSignal(8.0, 0.5), null, null);
+        assertTrue("Stacjonarny 166.7 Hz z harmonicznymi to windage 10k RPM", steady.isEnterpriseSpindleWindage);
+        assertFalse("Vibrato +/-8 Hz nie może być uznane za windage (brak stacjonarności f0)", vibrato.isEnterpriseSpindleWindage);
+    }
+
+    @Test
+    public void testSpectralBandEdgesMatchPythonMasks() {
+        double bw = (double) SR / 2048.0;
+        float[] tone28 = new float[N_SAMPLES];
+        float[] tone900 = new float[N_SAMPLES];
+        float[] tone929 = new float[N_SAMPLES];
+        for (int i = 0; i < N_SAMPLES; i++) {
+            tone28[i] = (float) (0.1 * Math.sin(2.0 * Math.PI * 28 * bw * i / SR));
+            tone900[i] = (float) (0.1 * Math.sin(2.0 * Math.PI * 900 * bw * i / SR));
+            tone929[i] = (float) (0.1 * Math.sin(2.0 * Math.PI * 929 * bw * i / SR));
+        }
+        // Python: 50-300 Hz = biny 5..27; bin 28 (301.5 Hz) leży poza pasmem niskim
+        DspPhysicalGuard.SpectralBands b28 = guard.computeSpectralBands(tone28);
+        assertTrue("Ton 301.5 Hz nie należy do pasma 50-300 Hz (lowRatio=" + b28.getLowFreqRatio() + ")",
+                b28.getLowFreqRatio() < 0.5f);
+        // Python: 50-10000 Hz = biny 5..928; bin 929 (10002 Hz) leży poza pasmem całkowitym
+        float e900 = guard.computeSpectralBands(tone900).totalEnergy;
+        float e929 = guard.computeSpectralBands(tone929).totalEnergy;
+        assertTrue("Ton 10002 Hz nie należy do pasma 50-10000 Hz (ratio=" + (e929 / e900) + ")", e929 / e900 < 0.5f);
+    }
+
+    @Test
+    public void testGaussianCrestReference() {
+        // M8: parytet z gaussian_crest_reference / impulsive_crest_threshold w Pythonie
+        assertEquals(4.713f, DspPhysicalGuard.gaussianCrestReference(66150), 0.01f);
+        assertEquals(5.50f, DspPhysicalGuard.impulsiveCrestThreshold(66150), 0.02f);
+        int above = 0;
+        for (long seed = 0; seed < 200; seed++) {
+            if (crestOf(gaussNoise(0.0, seed, 0.05)) >= DspPhysicalGuard.impulsiveCrestThreshold(N_SAMPLES)) above++;
+        }
+        assertTrue("Szum Gaussa przekracza próg impulsowy zbyt często: " + above + "/200", above < 4);
+    }
 }

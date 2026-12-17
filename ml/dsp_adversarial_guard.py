@@ -18,6 +18,23 @@ N_FFT = 1024
 HOP_LENGTH = 256
 CHUNK_SAMPLES = 66150  # 3.0 s
 
+# M8 (audyt 2026-12-16): crest factor odniesiony do oczekiwanego maksimum szumu Gaussa sqrt(2 ln N).
+# Stały próg 4.2 leżał w rozkładzie zwykłego szumu (mediana 4.42 dla 66 150 próbek, P(>=4.2) = 0.83).
+# 1.167 * sqrt(2 ln 66150) = 5.50; dla szumu Gaussa P(crest >= 5.5) ~ 0.3%.
+IMPULSIVE_CREST_RATIO = 1.167
+# Kurtoza szumu Gaussa = 3.0 (także po filtracji); kliki głowic podnoszą ją powyżej 3.5.
+IMPULSIVE_KURTOSIS = 3.5
+
+
+def gaussian_crest_reference(n_samples: int) -> float:
+    """Oczekiwane maksimum |x|/sigma dla n próbek szumu Gaussa: sqrt(2 ln N) (parytet z DspPhysicalGuard.java)."""
+    return float(np.sqrt(2.0 * np.log(max(int(n_samples), 2))))
+
+
+def impulsive_crest_threshold(n_samples: int) -> float:
+    """Próg crest factor, powyżej którego okno jest impulsowe, a nie gaussowskie (~5.5 dla 3 s)."""
+    return IMPULSIVE_CREST_RATIO * gaussian_crest_reference(n_samples)
+
 
 class DSPAdversarialGuard:
     """
@@ -283,7 +300,8 @@ class DSPAdversarialGuard:
             kurt = float(scipy.stats.kurtosis(chunk, fisher=False))
             tr_count = _transient_count if _transient_count is not None else self._count_transient_peaks(chunk, sr=sr)
 
-            if crest >= 4.2 or tr_count >= 1 or kurt >= 4.5:
+            # M8: crest względem sqrt(2 ln N) zamiast stałego 4.2 (mieszczącego się w rozkładzie szumu Gaussa)
+            if crest >= impulsive_crest_threshold(chunk.size) or tr_count >= 1 or kurt >= 4.5:
                 return False, ""
 
             bands = _bands if _bands is not None else self._compute_spectral_bands(chunk, sr=sr)
@@ -525,8 +543,10 @@ class DSPAdversarialGuard:
 
         # WETO 1: CLICKING (parytet z DspPhysicalGuard.java + Fala 4c)
         if has_waveform:
-            has_clicking_transients = (crest_factor >= 4.2 and transient_count >= 1) or (
-                crest_factor >= 3.2 and transient_count >= 2
+            # M8: transjent musi być impulsowy (crest ponad oczekiwane maksimum Gaussa lub kurtoza > 3.5);
+            # sam licznik transjentów fałszywie reaguje na kolorowy szum Gaussa (np. wentylator 1/f^2).
+            has_clicking_transients = transient_count >= 1 and (
+                crest_factor >= impulsive_crest_threshold(chunk_zm.size) or kurt >= IMPULSIVE_KURTOSIS
             )
             city_click_false_alarm = is_city and (
                 crest_factor < 4.0 or (crest_factor < 5.0 and kurt < 4.5 and high_freq_frac < 0.005)

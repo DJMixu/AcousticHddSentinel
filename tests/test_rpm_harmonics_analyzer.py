@@ -168,5 +168,77 @@ class TestRpmHarmonicsAnalyzer(unittest.TestCase):
                 self.assertEqual(res["detected_rpm"], exp_rpm)
 
 
+class TestRpmAuditEdgeCases(unittest.TestCase):
+    """Audyt 2026-12-16: L1 (okna f0), L3 (granica 1050 Hz stall beep), M7 (słaby ton w szumie)."""
+
+    BIN_WIDTH_8192 = TARGET_SR / 8192.0
+
+    def setUp(self):
+        self.sr = TARGET_SR
+        self.n = int(3.0 * self.sr)
+        self.t = np.arange(self.n) / float(self.sr)
+
+    def _motor(self, f0, seed=0):
+        rng = np.random.default_rng(seed)
+        y = sum(a * np.sin(2 * np.pi * m * f0 * self.t) for a, m in [(0.35, 1), (0.22, 2), (0.15, 3), (0.10, 4), (0.05, 6)])
+        return (y + 0.01 * rng.standard_normal(self.n)).astype(np.float32)
+
+    def test_f0_window_edges_detected(self):
+        """L1: f0 = 85.6 Hz i 94.4 Hz leżą wewnątrz (85.5, 94.5) i muszą dać 5400 RPM z dokładnym f0."""
+        for f0 in (85.6, 94.4):
+            res = analyze_frequency_peaks(self._motor(f0), sr=self.sr)
+            self.assertEqual(res["detected_rpm"], "5400_rpm", f"f0={f0}")
+            self.assertAlmostEqual(res["rpm_details"]["f0_found"], f0, delta=0.6, msg=f"f0={f0}")
+
+    def test_f0_outside_window_not_reported(self):
+        """L1: dla f0 poza (85.5, 94.5) raportowane f0 musi pochodzić z binów okna (± pół binu interpolacji)."""
+        lo = 85.5 - 0.5 * self.BIN_WIDTH_8192
+        hi = 94.5 + 0.5 * self.BIN_WIDTH_8192
+        for f0 in (83.5, 96.9):
+            res = analyze_frequency_peaks(self._motor(f0), sr=self.sr)
+            if res["detected_rpm"] == "5400_rpm":
+                f_found = res["rpm_details"]["f0_found"]
+                self.assertTrue(lo <= f_found <= hi, f"f0={f0}: f0_found={f_found:.2f} poza oknem [{lo:.2f}, {hi:.2f}]")
+
+    def test_stall_beep_band_edge_1049_vs_1051(self):
+        """L3: ton 1049 Hz nie jest pikiem stall beep (pasmo >= 1050 Hz), ton 1051 Hz jest."""
+        rng = np.random.default_rng(3)
+        noise = 0.01 * rng.standard_normal(self.n)
+        r1049 = analyze_frequency_peaks((0.25 * np.sin(2 * np.pi * 1049.0 * self.t) + noise).astype(np.float32), sr=self.sr)
+        r1051 = analyze_frequency_peaks((0.25 * np.sin(2 * np.pi * 1051.0 * self.t) + noise).astype(np.float32), sr=self.sr)
+        self.assertFalse(r1049["has_stall_beep"], f"1049 Hz wykryty jako stall beep @ {r1049['stall_beep_freq_hz']}")
+        self.assertTrue(r1051["has_stall_beep"], "1051 Hz musi zostać wykryty jako stall beep")
+        self.assertGreaterEqual(r1051["stall_beep_freq_hz"], 1050.0)
+        self.assertAlmostEqual(r1051["stall_beep_freq_hz"], 1051.0, delta=1.0)
+
+    def test_weak_stall_tone_minus27db_rejected(self):
+        """M7: sinus 1500 Hz o mocy -27 dB względem białego szumu (RMS 0.05) nie może dać has_stall_beep."""
+        hits = 0
+        for seed in range(20):
+            rng = np.random.default_rng(100 + seed)
+            y = 0.05 * rng.standard_normal(self.n) + 0.003 * np.sin(2 * np.pi * 1500.0 * self.t)
+            hits += int(analyze_frequency_peaks(y.astype(np.float32), sr=self.sr)["has_stall_beep"])
+        self.assertEqual(hits, 0, f"Ton -27 dB wykryty w {hits}/20 próbach")
+
+    def test_strong_stall_tone_still_detected(self):
+        """M7: sinus 1500 Hz o mocy -11 dB względem szumu oraz prawdziwe nagranie beep nadal są wykrywane."""
+        hits = 0
+        for seed in range(10):
+            rng = np.random.default_rng(200 + seed)
+            y = 0.05 * rng.standard_normal(self.n) + 0.02 * np.sin(2 * np.pi * 1500.0 * self.t)
+            res = analyze_frequency_peaks(y.astype(np.float32), sr=self.sr)
+            hits += int(res["has_stall_beep"] and abs(res["stall_beep_freq_hz"] - 1500.0) < 3.0)
+        self.assertEqual(hits, 10, f"Ton -11 dB wykryty tylko w {hits}/10 próbach")
+
+        wav = PROJECT_ROOT / "dataset_categorized" / "beeping" / "Beeping Seagate HDD.wav"
+        if not wav.is_file():
+            self.skipTest(f"Brak nagrania referencyjnego: {wav}")
+        import librosa
+        y, _ = librosa.load(str(wav), sr=self.sr, mono=True)
+        res = analyze_frequency_peaks(y[: self.n].astype(np.float32), sr=self.sr)
+        self.assertTrue(res["has_stall_beep"], "Prawdziwy pisk Seagate (2344 Hz) musi zostać wykryty")
+        self.assertAlmostEqual(res["stall_beep_freq_hz"], 2344.4, delta=3.0)
+
+
 if __name__ == "__main__":
     unittest.main()

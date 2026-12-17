@@ -211,4 +211,88 @@ public class RpmHarmonicsAnalyzerTest {
         assertTrue("Krótki bufor < 4096 z piskiem 1500 Hz po zero-paddingu musi wykryć hasStallBeep", res.hasStallBeep);
         assertEquals(1500.0f, res.stallBeepFreqHz, 30.0f);
     }
+
+    // ===== Audyt 2026-12-16: L1 (okna f0), L3 (granica 1050 Hz), M7 (słaby ton) — lustro tests/test_rpm_harmonics_analyzer.py =====
+
+    private static final float BIN_WIDTH_8192 = (float) DspConstants.SAMPLE_RATE / 8192.0f;
+
+    private float[] motorSignal(double f0, long seed) {
+        java.util.Random rnd = new java.util.Random(seed);
+        double[] amps = {0.35, 0.22, 0.15, 0.10, 0.05};
+        int[] mults = {1, 2, 3, 4, 6};
+        float[] s = new float[numSamples];
+        for (int i = 0; i < numSamples; i++) {
+            double t = (double) i / sampleRate;
+            double v = 0.0;
+            for (int h = 0; h < amps.length; h++) {
+                v += amps[h] * Math.sin(2.0 * Math.PI * mults[h] * f0 * t);
+            }
+            s[i] = (float) (v + 0.01 * rnd.nextGaussian());
+        }
+        return s;
+    }
+
+    private float[] toneInNoise(double freq, double amp, double noiseRms, long seed) {
+        java.util.Random rnd = new java.util.Random(seed);
+        float[] s = new float[numSamples];
+        for (int i = 0; i < numSamples; i++) {
+            s[i] = (float) (amp * Math.sin(2.0 * Math.PI * freq * i / sampleRate) + noiseRms * rnd.nextGaussian());
+        }
+        return s;
+    }
+
+    @Test
+    public void testF0WindowEdgesDetected() {
+        for (double f0 : new double[]{85.6, 94.4}) {
+            RpmHarmonicsAnalyzer.RpmResult res = analyzer.analyzeChunk(motorSignal(f0, 1L));
+            assertEquals("f0=" + f0, "5400_rpm", res.detectedRpm);
+            assertEquals("f0=" + f0, f0, res.f0FoundHz, 0.6);
+        }
+    }
+
+    @Test
+    public void testF0OutsideWindowNotReported() {
+        float lo = 85.5f - 0.5f * BIN_WIDTH_8192;
+        float hi = 94.5f + 0.5f * BIN_WIDTH_8192;
+        for (double f0 : new double[]{83.5, 96.9}) {
+            RpmHarmonicsAnalyzer.RpmResult res = analyzer.analyzeChunk(motorSignal(f0, 2L));
+            if ("5400_rpm".equals(res.detectedRpm)) {
+                assertTrue("f0=" + f0 + ": f0Found=" + res.f0FoundHz + " poza oknem Pythona",
+                        res.f0FoundHz >= lo && res.f0FoundHz <= hi);
+            }
+        }
+    }
+
+    @Test
+    public void testStallBeepBandEdge1049vs1051() {
+        RpmHarmonicsAnalyzer.RpmResult r1049 = analyzer.analyzeChunk(toneInNoise(1049.0, 0.25, 0.01, 3L));
+        RpmHarmonicsAnalyzer.RpmResult r1051 = analyzer.analyzeChunk(toneInNoise(1051.0, 0.25, 0.01, 3L));
+        assertFalse("1049 Hz nie może być stall beep (f=" + r1049.stallBeepFreqHz + ")", r1049.hasStallBeep);
+        assertTrue("1051 Hz musi być stall beep", r1051.hasStallBeep);
+        assertTrue(r1051.stallBeepFreqHz >= 1050.0f);
+        assertEquals(1051.0f, r1051.stallBeepFreqHz, 1.0f);
+    }
+
+    @Test
+    public void testWeakStallToneMinus27dbRejected() {
+        int hits = 0;
+        for (long seed = 0; seed < 20; seed++) {
+            if (analyzer.analyzeChunk(toneInNoise(1500.0, 0.003, 0.05, 100L + seed)).hasStallBeep) {
+                hits++;
+            }
+        }
+        assertEquals("Ton -27 dB względem szumu nie może dać stall beep", 0, hits);
+    }
+
+    @Test
+    public void testStrongStallToneStillDetected() {
+        int hits = 0;
+        for (long seed = 0; seed < 10; seed++) {
+            RpmHarmonicsAnalyzer.RpmResult r = analyzer.analyzeChunk(toneInNoise(1500.0, 0.02, 0.05, 200L + seed));
+            if (r.hasStallBeep && Math.abs(r.stallBeepFreqHz - 1500.0f) < 3.0f) {
+                hits++;
+            }
+        }
+        assertEquals("Ton -11 dB względem szumu musi być wykryty", 10, hits);
+    }
 }

@@ -259,5 +259,102 @@ class TestDspGuardAndPipeline(unittest.TestCase):
         self.assertEqual(len(looped), 3 * TARGET_SR)
 
 
+class TestDspAuditGuardFixes(unittest.TestCase):
+    """Audyt 2026-12-16: M8 (crest względem szumu Gaussa) i M10 (stacjonarność f0 w wecie windage)."""
+
+    N = 3 * TARGET_SR
+    P_CLICK = np.array([0.05, 0.80, 0.10, 0.05], dtype=np.float32)  # beeping, clicking, normal, scratching
+
+    def setUp(self):
+        self.guard = DSPAdversarialGuard()
+        self.t = np.arange(self.N) / float(TARGET_SR)
+
+    def _gauss(self, fc, seed, rms=0.05):
+        """Stacjonarny szum Gaussa: biały (fc=None) lub kształtu wentylatora (1-biegunowy dolnoprzepustowy, 1/f^2 nad fc)."""
+        import scipy.signal as ss
+        rng = np.random.default_rng(seed)
+        w = rng.standard_normal(self.N + 4096)
+        if fc is None:
+            y = w[4096:]
+        else:
+            a = float(np.exp(-2.0 * np.pi * fc / TARGET_SR))
+            y = ss.lfilter([1.0], [1.0, -a], w)[4096:]
+        return (rms * y / np.std(y)).astype(np.float32)
+
+    def test_gaussian_crest_reference(self):
+        """M8: próg impulsowy crest skaluje się z oczekiwanym maksimum szumu Gaussa sqrt(2 ln N) (~5.5 dla 66 150 próbek)."""
+        from ml.dsp_adversarial_guard import gaussian_crest_reference, impulsive_crest_threshold
+        self.assertAlmostEqual(gaussian_crest_reference(66150), 4.713, delta=0.01)
+        self.assertAlmostEqual(impulsive_crest_threshold(66150), 5.5, delta=0.02)
+        crests = [float(np.max(np.abs(y)) / np.sqrt(np.mean(y.astype(np.float64) ** 2)))
+                  for y in (self._gauss(None, s) for s in range(200))]
+        self.assertLess(float(np.mean(np.array(crests) >= impulsive_crest_threshold(self.N))), 0.02)
+
+    def test_gaussian_noise_with_high_click_prob_vetoed(self):
+        """M8: stacjonarny szum Gaussa (biały i kolorowy) przy p_click = 0.8 musi zostać zawetowany."""
+        failures = []
+        for fc in (None, 100.0, 150.0, 200.0, 300.0):
+            for seed in range(10):
+                y = self._gauss(fc, 1000 + seed)
+                tensor = encode_audio_chunk(y, sr=TARGET_SR)
+                new_p, _, reason = self.guard.protect_and_sanitize_predictions(self.P_CLICK, tensor, waveform=y)
+                if new_p[CLASSES.index("clicking")] > 0.02:
+                    failures.append((fc, seed, round(float(new_p[1]), 3)))
+        self.assertEqual(failures, [], f"Szum Gaussa przepuszczony jako clicking: {failures}")
+
+    def test_real_click_train_on_noise_not_vetoed(self):
+        """M8: prawdziwe kliki (tłumione impulsy 3 kHz na szumie, crest ~7) nie mogą być wetowane, także pojedynczy klik."""
+        k = np.arange(int(0.012 * TARGET_SR))
+        click = np.exp(-k / (0.003 * TARGET_SR)) * np.sin(2.0 * np.pi * 3000.0 * k / TARGET_SR)
+        for fc, single in ((None, False), (300.0, False), (150.0, False), (300.0, True)):
+            y = self._gauss(fc, 7).astype(np.float64)
+            rng = np.random.default_rng(8)
+            pos = 30000 if single else 2000
+            while pos + len(click) < self.N:
+                y[pos:pos + len(click)] += 0.30 * click
+                if single:
+                    break
+                pos += int(0.21 * TARGET_SR) + int(rng.integers(-400, 400))
+            y = y.astype(np.float32)
+            crest = float(np.max(np.abs(y)) / np.sqrt(np.mean(y.astype(np.float64) ** 2)))
+            self.assertTrue(5.6 <= crest <= 10.0, f"fc={fc}: crest {crest:.2f} poza zakresem testu")
+            tensor = encode_audio_chunk(y, sr=TARGET_SR)
+            new_p, _, reason = self.guard.protect_and_sanitize_predictions(self.P_CLICK, tensor, waveform=y)
+            self.assertGreaterEqual(float(new_p[CLASSES.index("clicking")]), 0.70,
+                                    f"fc={fc} single={single} crest={crest:.2f}: {reason}")
+
+    def test_fan_shaped_gaussian_noise_without_transients_is_fan(self):
+        """M8: szum wentylatora (Gauss, 1/f^2) bez transjentów nie może być odrzucany z wentylatora tylko przez crest >= 4.2."""
+        eligible = 0
+        missed = []
+        for seed in range(40):
+            y = self._gauss(150.0, 2000 + seed)
+            chunk, _ = DSPAdversarialGuard._sanitize_zero_mean(y)
+            if DSPAdversarialGuard._count_transient_peaks(chunk) != 0:
+                continue
+            if DSPAdversarialGuard._compute_spectral_bands(chunk)["spectral_slope"] > -1.80:
+                continue
+            eligible += 1
+            if not self.guard.is_aerodynamic_fan(None, waveform=y)[0]:
+                crest = float(np.max(np.abs(chunk)) / np.sqrt(np.mean(chunk.astype(np.float64) ** 2)))
+                missed.append((seed, round(crest, 2)))
+        self.assertGreaterEqual(eligible, 5, "Za mało okien spełniających warunki wstępne testu")
+        self.assertEqual(missed, [], f"Okna wentylatora odrzucone (seed, crest): {missed}")
+
+    def _windage(self, vib_dev_hz, vib_rate_hz):
+        inst = 166.7 + vib_dev_hz * np.sin(2.0 * np.pi * vib_rate_hz * self.t)
+        ph = 2.0 * np.pi * np.cumsum(inst) / TARGET_SR
+        rng = np.random.default_rng(0)
+        y = sum(a * np.sin(m * ph) for a, m in [(0.20, 1), (0.12, 2), (0.09, 3), (0.06, 4), (0.04, 5)])
+        return (y + 0.01 * rng.standard_normal(self.N)).astype(np.float32)
+
+    def test_enterprise_windage_requires_pitch_stationarity(self):
+        """M10: weto windage 10k RPM wymaga stacjonarnego f0; vibrato +/-8 Hz z harmonicznymi nie jest windage."""
+        steady = self._windage(0.0, 0.0)
+        vibrato = self._windage(8.0, 0.5)
+        self.assertTrue(self.guard.is_enterprise_spindle_windage(encode_audio_chunk(steady, sr=TARGET_SR), waveform=steady)[0])
+        self.assertFalse(self.guard.is_enterprise_spindle_windage(encode_audio_chunk(vibrato, sr=TARGET_SR), waveform=vibrato)[0])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

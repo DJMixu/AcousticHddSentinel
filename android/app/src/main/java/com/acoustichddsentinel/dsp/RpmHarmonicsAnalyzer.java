@@ -13,6 +13,27 @@ public class RpmHarmonicsAnalyzer {
     private static final int STATIONARITY_FFT_SIZE = 4096;
     private static final float FREQ_BIN_WIDTH = (float) DspConstants.SAMPLE_RATE / FFT_SIZE; // ~2.6917 Hz
     private static final float STATIONARITY_BIN_WIDTH = (float) DspConstants.SAMPLE_RATE / STATIONARITY_FFT_SIZE; // ~5.3833 Hz
+    /** Szerokość binu w podwójnej precyzji do wyznaczania granic okien (parytet z maskami numpy freqs >= lo & freqs <= hi). */
+    private static final double FREQ_BIN_WIDTH_D = (double) DspConstants.SAMPLE_RATE / FFT_SIZE;
+
+    /**
+     * M7 (audyt 2026-12-16): minimalny udział mocy tonu stall beep (pik +/-2 biny po odjęciu tła lokalnego)
+     * w mocy pasma 50-10000 Hz. 1% = -20 dB; ton -27 dB względem szumu jest odrzucany z marginesem 7 dB.
+     * Metryka bezwymiarowa, niezależna od skali widma Welcha (parytet z rpm_harmonics_analyzer.py).
+     */
+    static final double STALL_TONE_MIN_POWER_FRACTION = 0.01;
+    static final float STALL_BAND_MIN_HZ = 1050.0f;
+    static final float STALL_BAND_MAX_HZ = 3500.0f;
+
+    /** Najmniejszy bin k, dla którego k * bw >= freqHz (odpowiednik maski numpy freqs >= freqHz). */
+    static int ceilBin(double freqHz, double binWidth) {
+        return (int) Math.ceil(freqHz / binWidth - 1e-9);
+    }
+
+    /** Największy bin k, dla którego k * bw <= freqHz (odpowiednik maski numpy freqs <= freqHz). */
+    static int floorBin(double freqHz, double binWidth) {
+        return (int) Math.floor(freqHz / binWidth + 1e-9);
+    }
 
     private static final float[] MULTIPLIERS_5400 = {2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 8.0f, 9.0f, 10.0f, 12.0f};
     private static final float[] MULTIPLIERS_7200 = {2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 9.0f, 12.0f};
@@ -173,29 +194,47 @@ public class RpmHarmonicsAnalyzer {
         return new RpmResult(hasRotation, detectedRpm, nominalRpm, confidence, f0Found, hasStallBeep, stallBeepFreq, rms);
     }
 
+    /**
+     * Pasmowa detekcja pisku stojana 1050-3500 Hz (parytet z _detect_stall_beep_freq w Pythonie).
+     * L3: przeszukuje biny floor(1050/bw)..ceil(3500/bw) i przyjmuje pik tylko, gdy jego częstotliwość
+     * po interpolacji parabolicznej leży w [1050, 3500] Hz. M7: pik musi nieść >= 1% mocy pasma 50-10000 Hz.
+     */
     private float detectStallBeepFreq(float[] spectrum, float meanEnergy, float minProminence) {
         int numBins = spectrum.length;
-        int binMin = (int) (1050.0f / FREQ_BIN_WIDTH);
-        int binMax = Math.min(numBins - 2, (int) (3500.0f / FREQ_BIN_WIDTH));
+        int bandMin = ceilBin(STALL_BAND_MIN_HZ, FREQ_BIN_WIDTH_D);
+        int bandMax = Math.min(numBins - 1, floorBin(STALL_BAND_MAX_HZ, FREQ_BIN_WIDTH_D));
+        int totalMin = ceilBin(50.0, FREQ_BIN_WIDTH_D);
+        int totalMax = Math.min(numBins - 1, floorBin(10000.0, FREQ_BIN_WIDTH_D));
 
         double beepBandEnergy = 0.0;
         double fullSpectrumEnergy = 1e-12;
+        double totalBandPower = 0.0;
         for (int b = 0; b < numBins; b++) {
             double pwr = (double) spectrum[b] * spectrum[b];
             fullSpectrumEnergy += pwr;
-            if (b >= binMin && b <= binMax) {
+            if (b >= bandMin && b <= bandMax) {
                 beepBandEnergy += pwr;
             }
+            if (b >= totalMin && b <= totalMax) {
+                totalBandPower += pwr;
+            }
         }
-        if (beepBandEnergy / fullSpectrumEnergy < 0.005) {
+        if (beepBandEnergy / fullSpectrumEnergy < 0.005 || totalBandPower <= 0.0) {
             return 0f;
         }
 
+        int binMin = Math.max(3, floorBin(STALL_BAND_MIN_HZ, FREQ_BIN_WIDTH_D));
+        int binMax = Math.min(numBins - 3, ceilBin(STALL_BAND_MAX_HZ, FREQ_BIN_WIDTH_D));
         float maxPeakVal = 0f;
         int maxPeakBin = -1;
-        for (int b = Math.max(1, binMin); b <= binMax; b++) {
+        float maxPeakFreq = 0f;
+        for (int b = binMin; b <= binMax; b++) {
             float val = spectrum[b];
             if (val > maxPeakVal && val > meanEnergy * 2.0f && val > spectrum[b - 1] && val > spectrum[b + 1]) {
+                float peakFreq = interpolatePeakFreqHz(spectrum, b);
+                if (peakFreq < STALL_BAND_MIN_HZ || peakFreq > STALL_BAND_MAX_HZ) {
+                    continue;
+                }
                 int bgLow = Math.max(0, b - 12);
                 int bgHigh = Math.min(numBins - 1, b + 12);
                 int bgCount = 0;
@@ -205,17 +244,26 @@ public class RpmHarmonicsAnalyzer {
                     }
                 }
                 float localBg = (bgCount > 0) ? computeMedian(medianScratchBuffer, bgCount) : meanEnergy;
-                if (val / Math.max(localBg, 1e-12f) >= minProminence) {
-                    maxPeakVal = val;
-                    maxPeakBin = b;
+                if (val / Math.max(localBg, 1e-12f) < minProminence) {
+                    continue;
                 }
+                double tonePower = -5.0 * (double) localBg * localBg;
+                for (int k = b - 2; k <= b + 2; k++) {
+                    tonePower += (double) spectrum[k] * spectrum[k];
+                }
+                if (tonePower < STALL_TONE_MIN_POWER_FRACTION * totalBandPower) {
+                    continue;
+                }
+                maxPeakVal = val;
+                maxPeakBin = b;
+                maxPeakFreq = peakFreq;
             }
         }
 
         if (maxPeakBin <= 0) {
             return 0f;
         }
-        return interpolatePeakFreqHz(spectrum, maxPeakBin);
+        return maxPeakFreq;
     }
 
     private static class CombScore {
@@ -250,8 +298,13 @@ public class RpmHarmonicsAnalyzer {
     ) {
         String rpmKey = targetScore.rpmKey;
         int nominalRpm = targetScore.nominalRpm;
-        int binF0Min = Math.max(1, (int) Math.floor((targetF0 - f0Tolerance) / FREQ_BIN_WIDTH));
-        int binF0Max = Math.min(spectrum.length - 2, (int) Math.ceil((targetF0 + f0Tolerance) / FREQ_BIN_WIDTH));
+        // L1: okno f0 = biny z k * bw w [f0 - tol, f0 + tol] (parytet z maską numpy w evaluate_harmonic_comb)
+        int binF0Min = Math.max(1, ceilBin((double) targetF0 - f0Tolerance, FREQ_BIN_WIDTH_D));
+        int binF0Max = Math.min(spectrum.length - 2, floorBin((double) targetF0 + f0Tolerance, FREQ_BIN_WIDTH_D));
+        if (binF0Min > binF0Max) {
+            targetScore.update(false, 0f, 0f);
+            return;
+        }
 
         double totalEnergy = 1e-12;
         for (float v : spectrum) {
@@ -305,8 +358,11 @@ public class RpmHarmonicsAnalyzer {
             }
 
             float tol = Math.max(5.25f, hFreq * 0.025f);
-            int hBinMin = Math.max(0, (int) ((hFreq - tol) / FREQ_BIN_WIDTH));
-            int hBinMax = Math.min(spectrum.length - 1, (int) ((hFreq + tol) / FREQ_BIN_WIDTH));
+            int hBinMin = Math.max(0, ceilBin((double) hFreq - tol, FREQ_BIN_WIDTH_D));
+            int hBinMax = Math.min(spectrum.length - 1, floorBin((double) hFreq + tol, FREQ_BIN_WIDTH_D));
+            if (hBinMin > hBinMax) {
+                continue;
+            }
 
             float maxHVal = 0f;
             for (int b = hBinMin; b <= hBinMax; b++) {
@@ -316,8 +372,8 @@ public class RpmHarmonicsAnalyzer {
             }
 
             float hBgWindow = Math.max(40.0f, tol * 2.0f);
-            int hBgMin = Math.max(0, (int) ((hFreq - hBgWindow) / FREQ_BIN_WIDTH));
-            int hBgMax = Math.min(spectrum.length - 1, (int) ((hFreq + hBgWindow) / FREQ_BIN_WIDTH));
+            int hBgMin = Math.max(0, ceilBin((double) hFreq - hBgWindow, FREQ_BIN_WIDTH_D));
+            int hBgMax = Math.min(spectrum.length - 1, floorBin((double) hFreq + hBgWindow, FREQ_BIN_WIDTH_D));
             int hBgCount = 0;
             for (int b = hBgMin; b <= hBgMax; b++) {
                 if ((b < hBinMin || b > hBinMax) && hBgCount < medianScratchBuffer.length) {
@@ -377,12 +433,13 @@ public class RpmHarmonicsAnalyzer {
     }
 
     private float computeLocalMedianBackground(float[] spectrum, int centerBin, float radiusHz, float excludeHz) {
-        float centerFreq = centerBin * FREQ_BIN_WIDTH;
-        int minBin = Math.max(0, (int) ((centerFreq - radiusHz) / FREQ_BIN_WIDTH));
-        int maxBin = Math.min(spectrum.length - 1, (int) ((centerFreq + radiusHz) / FREQ_BIN_WIDTH));
+        // L1: dolna granica ceil zamiast (int) — bez dodatkowego dolnego binu względem maski numpy
+        double centerFreq = centerBin * FREQ_BIN_WIDTH_D;
+        int minBin = Math.max(0, ceilBin(centerFreq - radiusHz, FREQ_BIN_WIDTH_D));
+        int maxBin = Math.min(spectrum.length - 1, floorBin(centerFreq + radiusHz, FREQ_BIN_WIDTH_D));
         int count = 0;
         for (int b = minBin; b <= maxBin; b++) {
-            if (Math.abs(b * FREQ_BIN_WIDTH - centerFreq) > excludeHz && count < medianScratchBuffer.length) {
+            if (Math.abs(b * FREQ_BIN_WIDTH_D - centerFreq) > excludeHz && count < medianScratchBuffer.length) {
                 medianScratchBuffer[count++] = spectrum[b];
             }
         }
@@ -522,7 +579,12 @@ public class RpmHarmonicsAnalyzer {
         }
     }
 
-    private boolean verifyTemporalPitchStationarity(float[] samples, float dcMean, float f0Found) {
+    /**
+     * Stacjonarność f0 w 5 niespójnych oknach 4096 (parytet z verify_temporal_pitch_stationarity).
+     * Publiczna i synchronizowana (M10): używana także przez DspPhysicalGuard w wecie enterprise windage;
+     * współdzieli bufory FFT z analyzeChunk.
+     */
+    public synchronized boolean verifyTemporalPitchStationarity(float[] samples, float dcMean, float f0Found) {
         if (samples.length < DspConstants.SAMPLE_RATE * 2.5f) {
             return true;
         }

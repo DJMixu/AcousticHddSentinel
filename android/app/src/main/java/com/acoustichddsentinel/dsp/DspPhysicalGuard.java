@@ -48,6 +48,37 @@ public class DspPhysicalGuard {
     private final float[] fftImag4096 = new float[FFT_WINDAGE_SIZE];
     private final double[] avgPower4096 = new double[FFT_WINDAGE_SIZE / 2 + 1];
     private final float[] windageMedianScratch = new float[64];
+    /** M10: własny analizator do testu stacjonarności f0 w wecie windage (współdzielone bufory FFT są synchronizowane). */
+    private final RpmHarmonicsAnalyzer stationarityAnalyzer = new RpmHarmonicsAnalyzer();
+
+    /**
+     * M8 (audyt 2026-12-16): crest factor odniesiony do oczekiwanego maksimum szumu Gaussa sqrt(2 ln N).
+     * Stały próg 4.2 leżał w rozkładzie zwykłego szumu (mediana 4.42 dla 66 150 próbek).
+     * 1.167 * sqrt(2 ln 66150) = 5.50 (parytet z IMPULSIVE_CREST_RATIO w dsp_adversarial_guard.py).
+     */
+    public static final float IMPULSIVE_CREST_RATIO = 1.167f;
+    /** Kurtoza szumu Gaussa = 3.0; impulsy głowic podnoszą ją powyżej 3.5. */
+    public static final float IMPULSIVE_KURTOSIS = 3.5f;
+
+    /** Oczekiwane maksimum |x|/sigma dla n próbek szumu Gaussa: sqrt(2 ln N). */
+    public static float gaussianCrestReference(int nSamples) {
+        return (float) Math.sqrt(2.0 * Math.log(Math.max(nSamples, 2)));
+    }
+
+    /** Próg crest factor, powyżej którego okno jest impulsowe, a nie gaussowskie (~5.5 dla 3 s). */
+    public static float impulsiveCrestThreshold(int nSamples) {
+        return IMPULSIVE_CREST_RATIO * gaussianCrestReference(nSamples);
+    }
+
+    /** Najmniejszy bin k z k * bw >= freqHz (odpowiednik maski numpy freqs >= freqHz). */
+    private static int ceilBin(double freqHz, double binWidth) {
+        return (int) Math.ceil(freqHz / binWidth - 1e-9);
+    }
+
+    /** Największy bin k z k * bw <= freqHz (odpowiednik maski numpy freqs <= freqHz). */
+    private static int floorBin(double freqHz, double binWidth) {
+        return (int) Math.floor(freqHz / binWidth + 1e-9);
+    }
 
     private final float[] zeroMeanBuffer = new float[DspConstants.CHUNK_SAMPLES];
     private final float[] rawZeroMeanBuffer = new float[DspConstants.CHUNK_SAMPLES];
@@ -346,8 +377,10 @@ public class DspPhysicalGuard {
         // Indeksy klas: 0: beeping, 1: clicking, 2: normal, 3: scratching
 
         // WETO 1: CLICKING (indeks 1)
-        boolean hasClickingTransients = (crestFactor >= 4.2f && transientCount >= 1)
-                || (crestFactor >= 3.2f && transientCount >= 2);
+        // M8: transjent musi być impulsowy (crest ponad oczekiwane maksimum Gaussa lub kurtoza > 3.5);
+        // sam licznik transjentów fałszywie reaguje na kolorowy szum Gaussa (np. wentylator 1/f^2).
+        boolean hasClickingTransients = transientCount >= 1
+                && (crestFactor >= impulsiveCrestThreshold(samples.length) || kurtosis >= IMPULSIVE_KURTOSIS);
         boolean vetoClickingCondition = (!hasClickingTransients)
                 || isFanOrPurifier
                 || isPeriodicMetronome
@@ -465,14 +498,16 @@ public class DspPhysicalGuard {
             return new SpectralBands(0f, 0f, 0f, 0f, 0f, 1.0f, 0f);
         }
 
-        float binWidth = (float) SR / FFT_BAND_SIZE; // 22050 / 2048 ≈ 10.7666 Hz
-        int bin50 = Math.max(0, Math.round(50.0f / binWidth));
-        int bin300 = Math.min(FFT_BAND_SIZE / 2, Math.round(300.0f / binWidth));
-        int bin100 = Math.max(1, Math.round(100.0f / binWidth));
-        int bin1000 = Math.max(1, Math.round(1000.0f / binWidth));
-        int bin1500 = Math.min(FFT_BAND_SIZE / 2, Math.round(1500.0f / binWidth));
-        int bin4000 = Math.max(1, Math.round(4000.0f / binWidth));
-        int bin10000 = Math.min(FFT_BAND_SIZE / 2, Math.round(10000.0f / binWidth));
+        // L2: granice pasm jak maski numpy w _compute_spectral_bands: dolna ceil, górna floor (bez Math.round)
+        double binWidth = (double) SR / FFT_BAND_SIZE; // 22050 / 2048 ≈ 10.7666 Hz
+        int bin50 = Math.max(0, ceilBin(50.0, binWidth));            // 5
+        int bin300 = Math.min(FFT_BAND_SIZE / 2, floorBin(300.0, binWidth));   // 27
+        int bin100 = Math.max(1, ceilBin(100.0, binWidth));          // 10
+        int bin1000 = Math.max(1, ceilBin(1000.0, binWidth));        // 93
+        int bin1500 = Math.min(FFT_BAND_SIZE / 2, floorBin(1500.0, binWidth)); // 139
+        int bin4000 = Math.max(1, ceilBin(4000.0, binWidth));        // 372 (dolna granica pasma wysokiego)
+        int bin4000Slope = Math.min(FFT_BAND_SIZE / 2, floorBin(4000.0, binWidth)); // 371 (górna granica nachylenia)
+        int bin10000 = Math.min(FFT_BAND_SIZE / 2, floorBin(10000.0, binWidth)); // 928
 
         double accTotal = 0.0;
         double accLow = 0.0;
@@ -528,7 +563,7 @@ public class DspPhysicalGuard {
         // Regresja liniowa nachylenia 1/f w skali log-log (100 - 4000 Hz)
         double sumX = 0.0, sumY = 0.0, sumXX = 0.0, sumXY = 0.0;
         int slopeN = 0;
-        for (int k = bin100; k <= bin4000; k++) {
+        for (int k = bin100; k <= bin4000Slope; k++) {
             double x = Math.log(k * binWidth);
             double y = Math.log(avgPower2048[k] + 1e-12);
             sumX += x;
@@ -696,8 +731,8 @@ public class DspPhysicalGuard {
         if (transientCount > 0 || crestFactor >= 2.2f || bands.totalEnergy <= EPSILON) {
             return false;
         }
-        float binWidth = (float) SR / FFT_BAND_SIZE;
-        int bin2000 = Math.max(1, Math.round(2000.0f / binWidth));
+        double binWidth = (double) SR / FFT_BAND_SIZE;
+        int bin2000 = Math.max(1, ceilBin(2000.0, binWidth));
         int halfFft = FFT_BAND_SIZE / 2;
         double sumTotal = 1e-12;
         Arrays.fill(melTop6, 0f);
@@ -766,11 +801,14 @@ public class DspPhysicalGuard {
             avgPower4096[k] = Math.sqrt(avgPower4096[k] * invNorm);
         }
 
-        float binWidth = (float) SR / FFT_WINDAGE_SIZE;
-        float[] fCands = new float[]{166.7f, 250.0f};
-        for (float fCand : fCands) {
-            int bMin = Math.max(1, (int) Math.floor((fCand - 6.0f) / binWidth));
-            int bMax = Math.min(halfFft - 1, (int) Math.ceil((fCand + 6.0f) / binWidth));
+        // L1/M10: okna jak maski numpy w is_enterprise_spindle_windage (dolna ceil, górna floor)
+        double binWidth = (double) SR / FFT_WINDAGE_SIZE;
+        for (float fCand : WINDAGE_F0_CANDIDATES) {
+            int bMin = Math.max(1, ceilBin(fCand - 6.0, binWidth));
+            int bMax = Math.min(halfFft - 1, floorBin(fCand + 6.0, binWidth));
+            if (bMin > bMax) {
+                continue;
+            }
             int bestBin = bMin;
             double bestVal = 0.0;
             for (int b = bMin; b <= bMax; b++) {
@@ -779,37 +817,44 @@ public class DspPhysicalGuard {
                     bestBin = b;
                 }
             }
-            float f0Bg = computeWindageLocalMedian(binWidth, fCand, 25.0f, 6.0f, halfFft);
+            float f0Bg = computeWindageLocalMedian(binWidth, fCand, 25.0, 6.0, halfFft);
             if (bestVal / Math.max(f0Bg, 1e-12) < 2.2) {
                 continue;
             }
-            float f0 = bestBin * binWidth;
+            double f0 = bestBin * binWidth;
             int harmonicsFound = 0;
             for (int h = 2; h <= 5; h++) {
-                float target = f0 * h;
-                int hMin = Math.max(1, (int) Math.floor((target - 6.0f) / binWidth));
-                int hMax = Math.min(halfFft - 1, (int) Math.ceil((target + 6.0f) / binWidth));
+                double target = f0 * h;
+                int hMin = Math.max(1, ceilBin(target - 6.0, binWidth));
+                int hMax = Math.min(halfFft - 1, floorBin(target + 6.0, binWidth));
+                if (hMin > hMax) {
+                    continue;
+                }
                 double hPeak = 0.0;
                 for (int b = hMin; b <= hMax; b++) {
                     if (avgPower4096[b] > hPeak) {
                         hPeak = avgPower4096[b];
                     }
                 }
-                float hBg = computeWindageLocalMedian(binWidth, target, 30.0f, 6.0f, halfFft);
+                float hBg = computeWindageLocalMedian(binWidth, target, 30.0, 6.0, halfFft);
                 if (hPeak / Math.max(hBg, 1e-12) > 1.65) {
                     harmonicsFound++;
                 }
             }
-            if (harmonicsFound >= 2) {
+            // M10: parytet z Pythonem — wymagana stacjonarność f0 w czasie (odrzuca vibrato / syreny)
+            if (harmonicsFound >= 2
+                    && stationarityAnalyzer.verifyTemporalPitchStationarity(zeroMeanSamples, 0f, (float) f0)) {
                 return true;
             }
         }
         return false;
     }
 
-    private float computeWindageLocalMedian(float binWidth, float centerHz, float radiusHz, float excludeHz, int halfFft) {
-        int bMin = Math.max(0, (int) Math.floor((centerHz - radiusHz) / binWidth));
-        int bMax = Math.min(halfFft, (int) Math.ceil((centerHz + radiusHz) / binWidth));
+    private static final float[] WINDAGE_F0_CANDIDATES = new float[]{166.7f, 250.0f};
+
+    private float computeWindageLocalMedian(double binWidth, double centerHz, double radiusHz, double excludeHz, int halfFft) {
+        int bMin = Math.max(0, ceilBin(centerHz - radiusHz, binWidth));
+        int bMax = Math.min(halfFft, floorBin(centerHz + radiusHz, binWidth));
         int count = 0;
         for (int b = bMin; b <= bMax; b++) {
             if (Math.abs(b * binWidth - centerHz) > excludeHz && count < windageMedianScratch.length) {
@@ -971,7 +1016,9 @@ public class DspPhysicalGuard {
             float kurtosis,
             SpectralBands bands
     ) {
-        if (crestFactor >= 4.2f || transientCount >= 1 || kurtosis >= 4.5f) {
+        // M8: crest względem sqrt(2 ln N) zamiast stałego 4.2 (mieszczącego się w rozkładzie szumu Gaussa)
+        int nSamples = (zeroMeanSamples != null) ? zeroMeanSamples.length : DspConstants.CHUNK_SAMPLES;
+        if (crestFactor >= impulsiveCrestThreshold(nSamples) || transientCount >= 1 || kurtosis >= 4.5f) {
             return false;
         }
         if (bands == null || bands.totalEnergy < EPSILON) {
@@ -992,7 +1039,7 @@ public class DspPhysicalGuard {
 
     public static boolean isAerodynamicFanOrPurifier(float[] zeroMeanSamples, float crestFactor, int transientCount) {
         if (zeroMeanSamples == null || zeroMeanSamples.length < FFT_BAND_SIZE) return false;
-        if (crestFactor >= 4.2f || transientCount >= 1) return false;
+        if (crestFactor >= impulsiveCrestThreshold(zeroMeanSamples.length) || transientCount >= 1) return false;
 
         float rms = computeRms(zeroMeanSamples);
         float kurtosis = computeKurtosis(zeroMeanSamples, rms);
@@ -1071,9 +1118,9 @@ public class DspPhysicalGuard {
         int nSteps = (samples.length - nFft) / step + 1;
         if (nSteps <= 0) return 0f;
 
-        float binWidth = (float) sr / nFft;
-        int binLow = Math.max(0, Math.round(fLow / binWidth));
-        int binHigh = Math.min(nFft / 2, Math.round(fHigh / binWidth));
+        double binWidth = (double) sr / nFft;
+        int binLow = Math.max(0, ceilBin(fLow, binWidth));
+        int binHigh = Math.min(nFft / 2, floorBin(fHigh, binWidth));
 
         float[] window = STATIC_HANN_2048.get();
         float[] real = STATIC_REAL_2048.get();
@@ -1104,9 +1151,9 @@ public class DspPhysicalGuard {
         int nSteps = (samples.length - nFft) / step + 1;
         if (nSteps <= 0) return 1.0f;
 
-        float binWidth = (float) sr / nFft;
-        int bin4000 = Math.max(1, Math.round(4000.0f / binWidth));
-        int bin10000 = Math.min(nFft / 2, Math.round(10000.0f / binWidth));
+        double binWidth = (double) sr / nFft;
+        int bin4000 = Math.max(1, ceilBin(4000.0, binWidth));
+        int bin10000 = Math.min(nFft / 2, floorBin(10000.0, binWidth));
 
         float[] window = STATIC_HANN_2048.get();
         float[] real = STATIC_REAL_2048.get();
@@ -1145,9 +1192,9 @@ public class DspPhysicalGuard {
         int nSteps = (samples.length - nFft) / step + 1;
         if (nSteps <= 0) return 0f;
 
-        float binWidth = (float) sr / nFft;
-        int bin100 = Math.max(1, Math.round(100.0f / binWidth));
-        int bin4000 = Math.min(nFft / 2, Math.round(4000.0f / binWidth));
+        double binWidth = (double) sr / nFft;
+        int bin100 = Math.max(1, ceilBin(100.0, binWidth));
+        int bin4000 = Math.min(nFft / 2, floorBin(4000.0, binWidth));
 
         float[] window = STATIC_HANN_2048.get();
         float[] real = STATIC_REAL_2048.get();

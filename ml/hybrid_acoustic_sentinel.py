@@ -15,7 +15,7 @@ import torch
 from ml.rpm_harmonics_analyzer import analyze_frequency_peaks, TARGET_SR
 from ml.hdd_audio_encoder import encode_audio_chunk
 from ml.model_cnn import AcousticHddSentinelCNN
-from ml.dsp_adversarial_guard import DSPAdversarialGuard
+from ml.dsp_adversarial_guard import DSPAdversarialGuard, impulsive_crest_threshold
 
 
 class HybridAcousticSentinel:
@@ -135,8 +135,9 @@ class HybridAcousticSentinel:
                         "rms": round(rms, 5),
                     }
 
-        # Klikanie głowicy HDD ma wysoki Crest Factor (> 4.5) oraz wysokie prawdopodobieństwo clicking po sanityzacji DSP
-        has_mechanical_clicks = (crest_factor > 4.5 and cnn_probs[clicking_idx] > 0.40)
+        # Klikanie głowicy HDD ma crest factor powyżej maksimum szumu Gaussa (M8: ~5.5 zamiast 4.5 dla 3 s)
+        # oraz wysokie prawdopodobieństwo clicking po sanityzacji DSP
+        has_mechanical_clicks = (crest_factor >= impulsive_crest_threshold(y_zm.size) and cnn_probs[clicking_idx] > 0.40)
 
         # 4. Fuzja decyzyjna:
         # A. Jeśli wykryto stabilną rotację silnika 5400 RPM lub 7200 RPM,

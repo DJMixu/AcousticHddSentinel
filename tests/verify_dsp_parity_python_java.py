@@ -168,6 +168,7 @@ def compile_java_parity_runner(javac: Path, build_dir: Path) -> None:
         dsp_src_dir / "MelFilterBank.java",
         dsp_src_dir / "AudioPreprocessor.java",
         dsp_src_dir / "RpmHarmonicsAnalyzer.java",
+        dsp_src_dir / "DspPhysicalGuard.java",
     ]
     for src in required_sources:
         if not src.is_file():
@@ -185,8 +186,8 @@ import java.nio.file.Files;
 
 public final class ParityRunner {
     public static void main(String[] args) throws Exception {
-        if (args.length != 3 || (!"tensor".equals(args[0]) && !"rpm".equals(args[0]))) {
-            throw new IllegalArgumentException("Usage: ParityRunner <tensor|rpm> <inRawFloat32> <outFile>");
+        if (args.length != 3 || (!"tensor".equals(args[0]) && !"rpm".equals(args[0]) && !"guard".equals(args[0]))) {
+            throw new IllegalArgumentException("Usage: ParityRunner <tensor|rpm|guard> <inRawFloat32> <outFile>");
         }
         byte[] inBytes = Files.readAllBytes(new File(args[1]).toPath());
         FloatBuffer fb = ByteBuffer.wrap(inBytes).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer();
@@ -201,6 +202,23 @@ public final class ParityRunner {
                 outBb.putFloat(v);
             }
             Files.write(new File(args[2]).toPath(), outBb.array());
+        } else if ("guard".equals(args[0])) {
+            AudioPreprocessor preprocessor = new AudioPreprocessor();
+            float[] flatTensor = preprocessor.processAudioChunkToFlatTensor(samples);
+            DspPhysicalGuard guard = new DspPhysicalGuard();
+            DspPhysicalGuard.SpectralBands b = guard.computeSpectralBands(DspPhysicalGuard.removeDcOffset(samples));
+            DspPhysicalGuard.SanitizationResult rc = guard.sanitizeProbabilities(
+                    new float[]{0.05f, 0.80f, 0.10f, 0.05f}, samples, flatTensor, null, -1.0f, null);
+            DspPhysicalGuard.SanitizationResult rs = guard.sanitizeProbabilities(
+                    new float[]{0.10f, 0.10f, 0.20f, 0.60f}, samples, flatTensor, null, -1.0f, null);
+            String line = String.format(
+                    java.util.Locale.US,
+                    "%.6f|%.6f|%.6f|%.6f|%.6f|%.6f|%.4f|%d|%d|%d|%d",
+                    b.getLowFreqRatio(), b.getLowMidRatio(), b.getHighFreqFraction(), b.getMidHighRatio(),
+                    b.flatnessHigh, b.spectralSlope, rc.crestFactor, rc.transientPeakCount,
+                    rc.isAerodynamicFanOrPurifier ? 1 : 0, rc.vetoClicking ? 1 : 0, rs.isEnterpriseSpindleWindage ? 1 : 0
+            );
+            Files.writeString(new File(args[2]).toPath(), line);
         } else {
             RpmHarmonicsAnalyzer rpmAnalyzer = new RpmHarmonicsAnalyzer();
             RpmHarmonicsAnalyzer.RpmResult r = rpmAnalyzer.analyzeChunk(samples);
@@ -334,6 +352,14 @@ def verify_dsp_parity() -> bool:
         ("rpm:stall_beep_1500hz", (0.25 * np.sin(2 * np.pi * 1500 * t_rpm) + 0.08 * np.sin(2 * np.pi * 3000 * t_rpm) + 0.01 * rng_rpm.standard_normal(CHUNK_SAMPLES)).astype(np.float32)),
         ("rpm:silence", np.zeros(CHUNK_SAMPLES, dtype=np.float32)),
     ]
+    # Audyt 2026-12-16 (L1, L3, M7): przypadki brzegowe okien f0, granicy 1050 Hz i słabego tonu w szumie
+    for f0_edge in (83.5, 85.6, 94.4, 96.9):
+        motor = sum(a * np.sin(2 * np.pi * m * f0_edge * t_rpm) for a, m in [(0.35, 1), (0.22, 2), (0.15, 3), (0.10, 4), (0.05, 6)])
+        rpm_cases.append((f"rpm:f0_edge_{f0_edge}", (motor + 0.01 * rng_rpm.standard_normal(CHUNK_SAMPLES)).astype(np.float32)))
+    for f_tone in (1049.0, 1051.0):
+        rpm_cases.append((f"rpm:stall_edge_{f_tone:.0f}hz", (0.25 * np.sin(2 * np.pi * f_tone * t_rpm) + 0.01 * rng_rpm.standard_normal(CHUNK_SAMPLES)).astype(np.float32)))
+    for amp, tag in ((0.003, "m27db"), (0.0071, "m20db"), (0.02, "m11db")):
+        rpm_cases.append((f"rpm:tone1500_{tag}_in_noise", (0.05 * rng_rpm.standard_normal(CHUNK_SAMPLES) + amp * np.sin(2 * np.pi * 1500 * t_rpm)).astype(np.float32)))
 
     rpm_all_passed = True
     with tempfile.TemporaryDirectory(prefix="acoustic_rpm_parity_") as tmp:
@@ -366,16 +392,106 @@ def verify_dsp_parity() -> bool:
             py_stall_freq = float(py_res.get("stall_beep_freq_hz", 0.0))
 
             freq_ok = (not py_stall and not j_stall) or abs(py_stall_freq - j_stall_freq) <= 6.0
-            ok = (py_rot == j_rot) and (py_rpm == j_rpm) and (py_stall == j_stall) and freq_ok
+            j_f0 = float(parts[3])
+            py_f0 = float(py_res["rpm_details"]["f0_found"]) if py_res.get("rpm_details") else 0.0
+            f0_ok = (not py_rot and not j_rot) or abs(py_f0 - j_f0) <= 0.05
+            ok = (py_rot == j_rot) and (py_rpm == j_rpm) and (py_stall == j_stall) and freq_ok and f0_ok
             if not ok:
                 rpm_all_passed = False
-            print(f"{r_name:<24} PY(rot={py_rot}, rpm={py_rpm}, stall={py_stall}@{py_stall_freq:.1f}) vs JAVA(rot={j_rot}, rpm={j_rpm}, stall={j_stall}@{j_stall_freq:.1f}) -> {'PASS' if ok else 'FAIL'}")
+            print(f"{r_name:<30} PY(rot={py_rot}, rpm={py_rpm}, f0={py_f0:.2f}, stall={py_stall}@{py_stall_freq:.1f}) vs JAVA(rot={j_rot}, rpm={j_rpm}, f0={j_f0:.2f}, stall={j_stall}@{j_stall_freq:.1f}) -> {'PASS' if ok else 'FAIL'}")
 
     if not rpm_all_passed:
         print("\n[FAIL] Wykryto rozbieżność RpmHarmonicsAnalyzer Python vs Java!")
         return False
 
     print("\n[OK] Pełna parzystość RpmHarmonicsAnalyzer Python <-> Java 17 potwierdzona!")
+    print("=" * 88)
+
+    return verify_guard_parity(javac, java, test_cases)
+
+
+def _gauss_noise(fc: Optional[float], seed: int, rms: float = 0.05) -> np.ndarray:
+    import scipy.signal as ss
+    rng = np.random.default_rng(seed)
+    w = rng.standard_normal(CHUNK_SAMPLES + 4096)
+    y = w[4096:] if fc is None else ss.lfilter([1.0], [1.0, -float(np.exp(-2.0 * np.pi * fc / SAMPLE_RATE))], w)[4096:]
+    return (rms * y / np.std(y)).astype(np.float32)
+
+
+def verify_guard_parity(javac: Path, java: Path, wav_cases: List[Tuple[str, np.ndarray]]) -> bool:
+    """Parytet DSPAdversarialGuard <-> DspPhysicalGuard (audyt 2026-12-16: L2 pasma, M8 crest/wentylator, M10 windage)."""
+    import scipy.stats
+    from ml.dsp_adversarial_guard import DSPAdversarialGuard
+
+    print("\n" + "=" * 88)
+    print("TEST PARZYSTOŚCI STRAŻNIKA DSP: PYTHON (DSPAdversarialGuard) vs ANDROID (DspPhysicalGuard)")
+    print("=" * 88)
+    t = np.arange(CHUNK_SAMPLES) / float(SAMPLE_RATE)
+    cases: List[Tuple[str, np.ndarray]] = [(f"guard:{n}", y) for n, y in wav_cases if n.startswith("wav:")]
+    cases.append(("guard:white_noise", _gauss_noise(None, 1)))
+    for seed in range(3):
+        cases.append((f"guard:fan_gauss_fc150_s{seed}", _gauss_noise(150.0, 2000 + seed)))
+        cases.append((f"guard:fan_gauss_fc100_s{seed}", _gauss_noise(100.0, 1000 + seed)))
+    k = np.arange(int(0.012 * SAMPLE_RATE))
+    click = np.exp(-k / (0.003 * SAMPLE_RATE)) * np.sin(2.0 * np.pi * 3000.0 * k / SAMPLE_RATE)
+    clicks = _gauss_noise(300.0, 7).astype(np.float64)
+    for pos in range(2000, CHUNK_SAMPLES - len(click), int(0.21 * SAMPLE_RATE)):
+        clicks[pos:pos + len(click)] += 0.30 * click
+    cases.append(("guard:click_train_on_noise", clicks.astype(np.float32)))
+    for dev, tag in ((0.0, "steady"), (8.0, "vibrato8hz")):
+        ph = 2.0 * np.pi * np.cumsum(166.7 + dev * np.sin(2.0 * np.pi * 0.5 * t)) / SAMPLE_RATE
+        y = sum(a * np.sin(m * ph) for a, m in [(0.20, 1), (0.12, 2), (0.09, 3), (0.06, 4), (0.04, 5)])
+        cases.append((f"guard:windage_{tag}", (y + 0.01 * np.random.default_rng(0).standard_normal(CHUNK_SAMPLES)).astype(np.float32)))
+    bw = SAMPLE_RATE / 2048.0
+    # Ton dokładnie w binie 28 (301.5 Hz): granica pasma 50-300 Hz. Szum 0.002 usuwa zdegenerowane porównania
+    # listków bocznych okna Hanna na poziomie szumu numerycznego float32 (Java) vs float64 (numpy).
+    cases.append(("guard:tone_bin28_301hz", (0.1 * np.sin(2 * np.pi * 28 * bw * t) + _gauss_noise(None, 9, 0.002)).astype(np.float32)))
+    cases.append(("guard:hum90_plus_pink", (0.1 * np.sin(2 * np.pi * 90.0 * t) + _gauss_noise(150.0, 5, 0.03)).astype(np.float32)))
+
+    guard = DSPAdversarialGuard()
+    p_click = np.array([0.05, 0.80, 0.10, 0.05], dtype=np.float32)
+    all_ok = True
+    with tempfile.TemporaryDirectory(prefix="acoustic_guard_parity_") as tmp:
+        build_dir = Path(tmp)
+        compile_java_parity_runner(javac, build_dir)
+        for idx, (name, sig) in enumerate(cases):
+            sig_f32 = np.ascontiguousarray(sig, dtype=np.float32)
+            in_raw = build_dir / f"g_in_{idx}.raw"
+            out_txt = build_dir / f"g_out_{idx}.txt"
+            sig_f32.tofile(str(in_raw))
+            run_res = subprocess.run(
+                [str(java), "-cp", str(build_dir), "com.acoustichddsentinel.dsp.ParityRunner", "guard", str(in_raw), str(out_txt)],
+                capture_output=True, text=True,
+            )
+            if run_res.returncode != 0:
+                raise RuntimeError(f"Java guard ParityRunner błąd ({name}): {run_res.stderr}")
+            parts = out_txt.read_text(encoding="utf-8").strip().split("|")
+            j_vals = [float(x) for x in parts[:7]]
+            j_tr, j_fan, j_veto, j_ent = int(parts[7]), parts[8] == "1", parts[9] == "1", parts[10] == "1"
+
+            chunk, rms = DSPAdversarialGuard._sanitize_zero_mean(sig_f32)
+            if rms < 0.002:
+                continue
+            tensor = encode_audio_chunk(sig_f32, sr=SAMPLE_RATE, tensor_format="pytorch")
+            b = DSPAdversarialGuard._compute_spectral_bands(chunk)
+            py_vals = [b["low_freq_ratio"], b["low_mid_ratio"], b["high_freq_fraction"], b["mid_high_ratio"],
+                       b["flatness_high"], b["spectral_slope"], float(np.max(np.abs(chunk)) / rms)]
+            py_tr = DSPAdversarialGuard._count_transient_peaks(chunk)
+            py_fan = guard.is_aerodynamic_fan(tensor, waveform=chunk)[0]
+            new_p, _, _ = guard.protect_and_sanitize_predictions(p_click, tensor, waveform=sig_f32)
+            py_veto = bool(new_p[1] < 0.05)
+            py_ent = guard.is_enterprise_spindle_windage(tensor, waveform=chunk)[0]
+
+            num_diff = max(abs(a - c) for a, c in zip(py_vals, j_vals))
+            ok = num_diff <= 2e-3 and py_tr == j_tr and py_fan == j_fan and py_veto == j_veto and py_ent == j_ent
+            all_ok &= ok
+            print(f"{name:<46} max|d|={num_diff:.1e} tr={py_tr}/{j_tr} fan={py_fan}/{j_fan} "
+                  f"vetoClick={py_veto}/{j_veto} windage={py_ent}/{j_ent} -> {'PASS' if ok else 'FAIL'}")
+
+    if not all_ok:
+        print("\n[FAIL] Wykryto rozbieżność strażnika DSP Python vs Java!")
+        return False
+    print("\n[OK] Parytet strażnika DSP (pasma, crest, wentylator, weto clicking, windage) Python <-> Java 17 potwierdzony!")
     print("=" * 88)
     return True
 

@@ -469,10 +469,15 @@ class DSPAdversarialGuard:
         waveform: Optional[np.ndarray] = None,
         rpm_result: Optional[Dict[str, Any]] = None,
         sr: int = TARGET_SR,
+        pre_boost_waveform: Optional[np.ndarray] = None,
     ) -> Tuple[np.ndarray, bool, str]:
         """
         Weryfikuje predykcję modelu (parytet z DspPhysicalGuard.java):
         stosuje bramkę ciszy oraz 3 kumulatywne weta per klasa (clicking, scratching, beeping).
+
+        pre_boost_waveform: opcjonalne próbki sprzed sourcePreGain/Auto-Gain (AudioChunk.getRawSamples()).
+        Gdy podane, detekcja clippingu liczy się na nich, jak w DspPhysicalGuard.java:337-351.
+        Domyślnie (None) clipping liczony na `waveform` (dotychczasowe zachowanie).
         """
         if isinstance(probs, torch.Tensor):
             p = probs.detach().cpu().numpy().flatten().astype(np.float32)
@@ -520,9 +525,15 @@ class DSPAdversarialGuard:
         is_fan, reason_fan = self.is_aerodynamic_fan(
             tensor, waveform=chunk_zm, sr=sr, _feats=feats, _bands=bands, _transient_count=transient_count
         )
-        is_clip, reason_clip = self.is_microphone_clipped_or_distorted(
-            tensor, waveform=chunk_zm, sr=sr, _bands=bands
-        )
+        if pre_boost_waveform is not None and len(pre_boost_waveform) > 0:
+            # DspPhysicalGuard.java:339-351: clipping na surowym sygnale sprzed boosta (rawCleanRms < 0.002 -> brak)
+            is_clip, reason_clip = self.is_microphone_clipped_or_distorted(
+                tensor, waveform=np.asarray(pre_boost_waveform, dtype=np.float32), sr=sr
+            )
+        else:
+            is_clip, reason_clip = self.is_microphone_clipped_or_distorted(
+                tensor, waveform=chunk_zm, sr=sr, _bands=bands
+            )
         is_city, reason_city = self.is_city_traffic_noise(
             tensor, waveform=chunk_zm, sr=sr, _bands=bands
         )

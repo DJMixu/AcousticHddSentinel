@@ -129,7 +129,13 @@ Pełny opis (root cause, scenariusz, diff, testy): [docx/audit-ml-2026-12-16.md]
   Testy brzegowe: f0 = 85.6 i 94.4 Hz; ton 1049 i 1051 Hz.
 
 ### Python ≠ aplikacja
-- [ ] **H3 – testy fuzji:** `HybridAcousticSentinel` jest używany tylko w testach, a jego logika (gałęzie A–D, strażnik tylko bez rotacji) różni się od `MainViewModel.java` (strażnik zawsze, P(fault) ≥ 0.70).
+- [x] **(2026-12-17) H3:** `ml/app_parity.py` → `diagnose_chunk_app_parity()` (lustro `MainViewModel.java`: model na każdym oknie, potem bramka ciszy na surowym RMS i strażnik zawsze; gain/boost jak `AudioRecorder.prepareAudioChunk`; asset INT8). `test_computer_sound_rejection.py`: 13 OK + 2 expectedFailure (prawdziwe znaleziska):
+  - zatarte wrzeciono (seized spindle): aplikacja daje „normal” (P(fault) 0.26; głosowanie sesji też „nie awaria”); stary test przechodził tylko dzięki wymuszeniu beeping w gałęzi C fuzji Pythona;
+  - syntetyczny 7200 RPM + scratching 0.90: weto coil-whine (sygnał czysto harmoniczny) daje „normal”. Do sprawdzenia, czy realne nagrania drapiących dysków 7200 RPM też je wyzwalają.
+  - Wentylator, GPU i Toshiba przechodzą, bo model INT8 daje ~99% normal; strażnik nie zadziałał.
+  - `protect_and_sanitize_predictions(pre_boost_waveform=...)`: clipping na próbkach sprzed boosta, jak w Javie.
+- [ ] **Raporty → prawdziwe liczby aplikacji:** `scripts/evaluate_app_pipeline_on_dataset.py`, `simulate_full_pipeline_dataset.py` i ablacja DSP w `scripts/cv_analyze.py` przybliżają aplikację (bez gain/boost, cisza na RMS po przetworzeniu, clipping na sygnale po boostcie). Przepiąć na `diagnose_chunk_app_parity`.
+- Pierwotny opis H3: `HybridAcousticSentinel` jest używany tylko w testach, a jego logika (gałęzie A–D, strażnik tylko bez rotacji) różni się od `MainViewModel.java` (strażnik zawsze, P(fault) ≥ 0.70).
   - Dodać `diagnose_chunk_app_parity()` jako lustro aplikacji i przepiąć na nią asercje `test_computer_sound_rejection.py`.
   - Poprawić AGENTS.md, który cytuje 8/8 jako dowód odporności produktu.
   - Wiąże się z ablacją „CNN-only vs fuzja” wyżej.

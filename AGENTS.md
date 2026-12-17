@@ -60,7 +60,8 @@ AcousticHddSentinel/
 │   ├── dataset_pytorch.py             # PyTorch Dataset z preloadem RAM i SpecAugment (HddNpyDataset)
 │   ├── hdd_audio_encoder.py           # Enkoder audio do tensorów .npy zgodny z ADR-001
 │   ├── rpm_harmonics_analyzer.py      # Analizator pików częstotliwościowych, stacjonarności pitch w czasie (5 niespójnych przesunięć, interpolacja paraboliczna), ostrości piku (sharpness >= 6.0) oraz grzebienia harmonicznego RPM (5400/7200/10000)
-│   ├── hybrid_acoustic_sentinel.py    # Hybrydowa fuzja decyzyjna (DSP RPM Guard + OOD Ambient Rejection + SMPC Gałąź D + 2D CNN)
+│   ├── hybrid_acoustic_sentinel.py    # Hybrydowa fuzja decyzyjna (DSP RPM Guard + OOD Ambient Rejection + SMPC Gałąź D + 2D CNN); badawcza, NIE używana przez aplikację
+│   ├── app_parity.py                  # diagnose_chunk_app_parity: decyzja okna 1:1 z MainViewModel.java (strażnik zawsze, P(fault) >= 0.70)
 │   ├── dsp_adversarial_guard.py       # Strażnik adwersarialny (detekcja wentylatorów PC slope<=-1.80, kurtoza, clipping, VAD)
 │   ├── prepare_audio_dataset.py       # Kategoryzator bazy audio i generator klasy 'normal'
 │   ├── train_cnn.py                   # Kompletny pipeline treningowy w PyTorch (AdamW, Label Smoothing, ROCm, SMPC)
@@ -70,10 +71,10 @@ AcousticHddSentinel/
 │
 ├── tests/                             # 🧪 Wyłącznie testy z asercjami (niezerowy kod wyjścia przy błędzie)
 │   ├── test_project_logic.py          # Automatyczny test integralności projektu i niezmienników ADR-001 (6/6)
-│   ├── test_smpc_architecture.py      # Testy jednostkowe architektury Sub-Center Multi-Prototype Cosine (SMPC Option A, 11/11)
-│   ├── test_rpm_harmonics_analyzer.py # Testy jednostkowe analizatora harmonicznych obrotowych RPM i odrzucania głosu (9/9)
-│   ├── test_computer_sound_rejection.py # Testy odporności fuzji hybrydowej na szumy wentylatorów, GPU i cichy sygnał 45 dB (8/8)
-│   ├── test_dsp_guard_and_pipeline.py # Testy jednostkowe strażnika DSP, deduplikacji datasetu, enkodera oraz eksportu ONNX
+│   ├── test_smpc_architecture.py      # Testy jednostkowe architektury Sub-Center Multi-Prototype Cosine (SMPC Option A, 17/17)
+│   ├── test_rpm_harmonics_analyzer.py # Testy jednostkowe analizatora harmonicznych obrotowych RPM i odrzucania głosu (14/14)
+│   ├── test_computer_sound_rejection.py # Decyzja okna jak w aplikacji (ml/app_parity.py, model INT8 z assetów): wentylatory, GPU, 45 dB, kolejność operacji (13 OK + 2 expectedFailure = znane różnice; nie jest dowodem odporności produktu)
+│   ├── test_dsp_guard_and_pipeline.py # Testy jednostkowe strażnika DSP, deduplikacji datasetu, enkodera oraz eksportu ONNX (14/14)
 │   ├── test_sampler_and_drive_split.py # Testy składu klasy 'normal' w samplerze i podziału po fizycznym dysku
 │   ├── verify_binary_verdict_and_real_drives.py # Test 320 okien rzeczywistych dysków laboratoryjnych + ambient + unseen test
 │   ├── verify_dsp_parity_python_java.py # Weryfikacja numerycznej parzystości DSP & RPM (Python vs Android Java 17)
@@ -100,7 +101,7 @@ AcousticHddSentinel/
 │   │   ├── src/main/assets/           # Skwantyzowany model ONNX INT8, classes.json, model_card.json
 │   │   ├── src/main/java/             # Pakiety: audio (AudioRecord, RAW mode), data (SQLite), dsp (Zero GC Churn), ml (Wzorzec Strategii Dual-Model), ui (MVVM & LiveData)
 │   │   ├── src/main/res/              # Zasoby UI (układ radarowy, motywy Material 3, kolory, ikony)
-│   │   ├── src/test/java/             # 20 klas testowych (122 testy jednostkowe w czystej Javie 17)
+│   │   ├── src/test/java/             # 20 klas testowych (133 testy jednostkowe w czystej Javie 17)
 │   │   ├── build.gradle.kts           # Zależności: ONNX Runtime Mobile, AndroidX AppCompat, Material 3, Lifecycle (0 Kotlina)
 │   │   └── AndroidManifest.xml        # Uprawnienia RECORD_AUDIO, deklaracje aktywności
 │   ├── build.gradle.kts / settings.gradle.kts # Konfiguracja projektu Gradle
@@ -157,13 +158,13 @@ Każdy agent lub programista może uruchomić kluczowe etapy za pomocą gotowych
 # 1. Automatyczny test integralności projektu i niezmienników ADR-001 (6/6, 0 MD5 leakage):
 python tests/test_project_logic.py
 
-# 2. Test architektury wielomodalnych podcentrów (SMPC Option A, 11/11):
+# 2. Test architektury wielomodalnych podcentrów (SMPC Option A, 17/17):
 python tests/test_smpc_architecture.py
 
-# 3. Test analizatora harmonicznych obrotowych RPM i odrzucania głosu (9/9):
+# 3. Test analizatora harmonicznych obrotowych RPM i odrzucania głosu (14/14):
 python tests/test_rpm_harmonics_analyzer.py
 
-# 4. Test odporności fuzji hybrydowej na szumy wentylatorów PC i cichy sygnał 45 dB (8/8):
+# 4. Decyzja okna jak w aplikacji (ml/app_parity.py): 13 OK + 2 expectedFailure (znane różnice, zob. docstringi):
 python tests/test_computer_sound_rejection.py
 
 # 5. Testy jednostkowe strażnika DSP, deduplikacji datasetu, enkodera oraz eksportu ONNX:
@@ -175,7 +176,7 @@ python scripts/full_dataset_fault_detection_rate.py
 # 7. Raport (nie test): ewaluacja potoku aplikacji (z DSP vs bez DSP):
 python scripts/evaluate_app_pipeline_on_dataset.py
 
-# 8. Zestaw testów jednostkowych aplikacji mobilnej Android (Czysta Java 17, 20 klas, 122 testy):
+# 8. Zestaw testów jednostkowych aplikacji mobilnej Android (Czysta Java 17, 20 klas, 133 testy):
 cd android && ./gradlew test && cd ..
 ```
 
@@ -240,7 +241,7 @@ cd android && ./gradlew test
 - **Niezależne zbiory Holdout oraz Macierz Testów:**
   - **Holdout `4-min study` (320 okien rzeczywistych dysków HGST, Seagate, Toshiba, WD):** Raw FPR **0.00%** → DSP FPR **0.00%** (`0/320` fałszywych alarmów w FP32 i INT8!), detekcja RPM **40.9%**.
   - **Holdout `PC ambient` (33 okna):** FP32 Raw FPR **3.03%** → DSP FPR **0.00%** (`0/33`); INT8 PO DSP FPR **3.03%** (`1/33`).
-  - **Macierz testów:** Android `./gradlew test` **122/122 PASS** (20 klas testowych, czysta Java 17); Python: `test_project_logic.py` **6/6**, `test_smpc_architecture.py` **11/11**, `test_rpm_harmonics_analyzer.py` **9/9**, `test_computer_sound_rejection.py` **8/8**, `verify_dsp_parity_python_java.py` (`max_abs_diff = 6.01e-05 < 1e-4` + parytet RPM **7/7**).
+  - **Macierz testów:** Android `./gradlew test` **133/133 PASS** (20 klas testowych, czysta Java 17); Python: `test_project_logic.py` **6/6**, `test_smpc_architecture.py` **17/17**, `test_rpm_harmonics_analyzer.py` **14/14**, `test_dsp_guard_and_pipeline.py` **14/14**, `test_computer_sound_rejection.py` **13 OK + 2 expectedFailure** (od H3 sprawdza decyzję aplikacji, nie fuzję hybrydową; dawne 8/8 dotyczyło `HybridAcousticSentinel`, którego aplikacja nie używa, więc nie dowodziło odporności produktu), `verify_dsp_parity_python_java.py` (`max_abs_diff = 6.01e-05 < 1e-4` + parytet RPM **7/7**).
 
 ---
 

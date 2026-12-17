@@ -6,6 +6,10 @@ Hybrydowy system diagnostyki akustycznej Acoustic HDD Sentinel.
 3. Głęboki model 2D CNN dla precyzyjnej klasyfikacji specyficznych uszkodzeń mechanicznych
 
 Zgodność: ADR-001, fizyka akustyczna HDD, wymagania testowe w tests/.
+
+UWAGA (H3): fuzja badawcza, NIE logika aplikacji. Aplikacja (MainViewModel.java) zawsze stosuje strażnika DSP
+i alarmuje przy P(fault) >= 0.70, bez gałęzi A-D. Decyzję produktową odwzorowuje
+ml/app_parity.py::diagnose_chunk_app_parity.
 """
 
 from typing import Dict, Any, List, Optional, Union

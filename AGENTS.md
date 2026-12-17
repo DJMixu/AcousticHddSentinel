@@ -113,7 +113,7 @@ AcousticHddSentinel/
 │       └── PROCESSED_SOURCES_REGISTRY.json # Rejestr unikalnych próbek i sum kontrolnych MD5
 │
 ├── dataset_categorized/               # Nagrania źródłowe podzielone na 4 klasy
-├── dataset_encoded/                   # 4 683 tensory .npy (Zero Data Leakage, 0 duplikatów MD5: train 4218, validate 224, test 241)
+├── dataset_encoded/                   # 4 248 tensorów .npy z 313 nagrań (split_manifest.json: train 3 788, validate 170, test 290); synth_*, oe_* i github_hdds_* (oryginalne nagrania HDDSynth, nie syntetyki) tylko w train
 │
 ├── training_output/                   # Produkcyjny model SMPC CNN v4, wagi i raporty ewaluacji (val_macro_f1 46.31%, test PyTorch Acc 59.34%)
 │   ├── best_hdd_cnn_model.pt          # Wagi produkcyjnego modelu SMPC CNN v4 PyTorch
@@ -203,7 +203,9 @@ python ml/train_cnn.py --epochs 35 --batch-size 32 --output-dir ./training_outpu
 
 ### F. Trening komitetu modeli (Seed Ensembling):
 ```bash
-python ml/train_ensemble.py --epochs 35 --batch-size 32 --output-dir ./training_output
+python ml/train_ensemble.py --seeds 42 123 777 --use-smpc --epochs 35 --batch-size 32 --output-dir ./training_output/ensemble
+# każdy członek przez train_cnn.run_training (flagi train_cnn przekazywane bez zmian); porównanie na validate:
+python ml/compare_ensembles.py --ensemble-dir ./training_output/ensemble
 ```
 
 ### G. Eksport do formatów produkcyjnych (ONNX, TorchScript, Android Java 17):
@@ -221,7 +223,7 @@ cd android && ./gradlew test
 ## 5. Aktualne wyniki modelu produkcyjnego i ewaluacja całego datasetu (czysty dataset v4, 0 MD5 leakage)
 
 > [!WARNING]
-> **Liczby w tej sekcji są nieaktualne (audyt 2026-12-16).** Dotyczą modelu v4 i starego podziału (4 683 tensory). Obecny model produkcyjny to `smpc_v5_calibrated` (zob. `training_output/LAST_RUN_SUMMARY.md`), wytrenowany na podziale sprzed czyszczenia. `dataset_encoded/` liczy teraz 4 300 tensorów (train 3 908 / validate 167 / test 225) i nie jest niezależną ewaluacją tego modelu.
+> **Liczby w tej sekcji są nieaktualne (audyt 2026-12-16).** Dotyczą modelu v4 i starego podziału (4 683 tensory). Obecny model produkcyjny to `smpc_v5_calibrated` (zob. `training_output/LAST_RUN_SUMMARY.md`), wytrenowany na podziale sprzed czyszczenia. `dataset_encoded/` liczy teraz 4 248 tensorów z 313 nagrań (train 3 788 / validate 170 / test 290, wg `split_manifest.json`) i nie jest niezależną ewaluacją tego modelu.
 > Zbiór `test` oraz holdouty (`4-min study` = 4 dyski z jednej sesji, `PC ambient` = 3 pliki) były używane przy wyborze wariantów. Wyniki raportuj z przedziałami ufności (bootstrap po nagraniach). Bramka „FPR <= 1% na 320 oknach” jest statystycznie nierozstrzygalna.
 - **Zbiór danych i ograniczenie pokrycia domenowego:**
   - Po deduplikacji MD5 PCM oraz cross-formatowej deduplikacji obwiedniowej RMS (`corr >= 0.90`), usunięciu próbek syntetycznych/OE z `validate` i `test` oraz wydzieleniu `tests/recordings_4min_study/` i `data/raw/computer_ambient/` jako niezależnych zbiorów holdout, czysty zbiór `dataset_encoded/` liczy **4 683 tensory**: `train = 4 218`, `validate = 224` (100% real), `test = 241` (100% real, **0 wspólnych MD5** między splitami).

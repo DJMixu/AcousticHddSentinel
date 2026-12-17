@@ -43,7 +43,6 @@ from ml.hdd_audio_encoder import (
 from ml.model_cnn import FusedEnsemblePyTorch, build_hdd_cnn_model
 from ml.prepare_audio_dataset import (
     categorize_real_files,
-    check_and_boost_audio,
     compute_envelope_signature,
     generate_healthy_hdd_sound,
     is_envelope_near_duplicate,
@@ -88,16 +87,8 @@ class TestDspGuardAndPipeline(unittest.TestCase):
         self.assertTrue(is_clip)
         self.assertIn("clipping", reason_clip.lower())
 
-    def test_boost_peak_limiting_and_near_duplicate_envelope(self):
-        """check_and_boost_audio nie dopuszcza do clippingu, a obwiednia wykrywa near-duplikaty."""
-        self.assertEqual(check_and_boost_audio(np.array([], dtype=np.float32)).size, 0)
-
-        # Cichy impuls o niskim RMS i relatywnie dużym piku
-        spiky = np.zeros(TARGET_SR * 3, dtype=np.float32)
-        spiky[1000] = 0.05
-        spiky[2000] = -0.05
-        boosted = check_and_boost_audio(spiky, target_rms=0.05)
-        self.assertLessEqual(float(np.max(np.abs(boosted))), 0.9501)
+    def test_near_duplicate_envelope(self):
+        """Obwiednia wykrywa near-duplikaty."""
 
         t = np.linspace(0.0, 3.0, 3 * TARGET_SR, endpoint=False)
         base = np.zeros_like(t, dtype=np.float32)
@@ -189,23 +180,6 @@ class TestDspGuardAndPipeline(unittest.TestCase):
             self.assertTrue(normal_dir.exists())
             names = sorted(p.name for p in normal_dir.glob("*.wav"))
             self.assertEqual(names, ["oe_test_noise.wav", "oe_test_noise_2.wav"])
-
-    def test_check_and_boost_audio_lower_rms_threshold(self):
-        """Cisza i szum <= 1e-4 nie są podbijane, a sygnał 1e-4 < RMS < 0.002 jest wzmacniany."""
-        silent = np.zeros(3 * TARGET_SR, dtype=np.float32)
-        self.assertTrue(np.allclose(check_and_boost_audio(silent), silent, atol=1e-8))
-
-        rng = np.random.default_rng(7)
-        ultra_quiet = rng.normal(0.0, 1.0, 3 * TARGET_SR).astype(np.float32)
-        ultra_quiet *= 5e-5 / float(np.sqrt(np.mean(ultra_quiet ** 2)))
-        out_ultra = check_and_boost_audio(ultra_quiet)
-        self.assertTrue(np.allclose(out_ultra, ultra_quiet, atol=1e-8))
-
-        quiet = rng.normal(0.0, 1.0, 3 * TARGET_SR).astype(np.float32)
-        quiet *= 5e-4 / float(np.sqrt(np.mean(quiet ** 2)))
-        out_quiet = check_and_boost_audio(quiet, target_rms=0.025)
-        out_rms = float(np.sqrt(np.mean(out_quiet ** 2)))
-        self.assertGreater(out_rms, 0.01)
 
     def test_generate_healthy_hdd_sound_broadband_seeks(self):
         """generate_healthy_hdd_sound z add_seeks=True generuje szerokopasmowe impulsy 200-3000 Hz."""

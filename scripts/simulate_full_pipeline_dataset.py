@@ -16,11 +16,13 @@ Cel skryptu:
    - Fizyczny strażnik DSP (DSPAdversarialGuard / DspPhysicalGuard)
 3. Decyzja modelu ONNX (AcousticHddSentinelCNN):
    - Wariant BEZ DSP (surowy Softmax modelu neuronowego)
-   - Wariant PO UŻYCIU DSP (hybrydowy potok decyzyjny aplikacji)
+   - Wariant PO UŻYCIU DSP: prawdziwa decyzja aplikacji dla okna (ml/app_parity.diagnose_chunk_app_parity:
+     sourcePreGain + Auto-Gain, bramka ciszy na surowym RMS, strażnik zawsze, clipping sprzed boosta)
 4. Dwa poziomy ewaluacji:
    - Poziom A: Okienkowy (Window-level, 3.0s okna, krok 3.0s, N=2539 wycinków)
    - Poziom B: Sesyjny (Session-level, streaming adaptive listening z oknami co 1.5s,
-               dokładnie tak jak w Android MainViewModel.java z Early Stopping i konsensusem)
+               z Early Stopping i konsensusem; reguły early stop są przybliżeniem MainViewModel.java:351-372,
+               poza zakresem app_parity; część „awaria” werdyktu = app_parity.app_session_is_fault)
 5. Generowanie pełnych macierzy pomyłek (Confusion Matrix 4x4), raportów klasyfikacji,
    wskaźników wykrywalności usterek (Fault Detection Rate) oraz wykresów graficznych.
 """
@@ -35,7 +37,6 @@ from typing import Dict, List, Tuple, Any, Optional
 import numpy as np
 import soundfile as sf
 import librosa
-import onnxruntime as ort
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -57,8 +58,8 @@ from ml.hdd_audio_encoder import (
     INPUT_DIR,
     OUTPUT_DIR as ENCODED_DIR,
 )
-from ml.rpm_harmonics_analyzer import analyze_frequency_peaks
 from ml.dsp_adversarial_guard import DSPAdversarialGuard
+from ml.app_parity import app_session_is_fault, diagnose_chunk_app_parity, onnx_predictor
 
 CLASSES = ["beeping", "clicking", "normal", "scratching"]
 CHUNK_SAMPLES = int(CHUNK_DURATION * TARGET_SR)  # 66150 próbek
@@ -68,76 +69,38 @@ class FullPipelineSimulator:
     """
     Symulator zachowania aplikacji mobilnej Android Acoustic HDD Sentinel.
     """
-    def __init__(self, model_path: Path):
+    def __init__(self, model_path: Path, source_pre_gain: float = 1.0):
         self.model_path = model_path
-        self.session = ort.InferenceSession(str(model_path), providers=["CPUExecutionProvider"])
+        self.predict = onnx_predictor(str(model_path))
         self.guard = DSPAdversarialGuard()
-        self.input_name = self.session.get_inputs()[0].name
-        print(f"[Init] Załadowano model ONNX: {model_path.name}")
+        self.source_pre_gain = float(source_pre_gain)
+        print(f"[Init] Załadowano model ONNX: {model_path.name} (sourcePreGain={self.source_pre_gain})")
 
     def process_and_classify_chunk(self, chunk: np.ndarray) -> Dict[str, Any]:
         """
-        Przetwarza pojedynczy 3-sekundowy wycinek fali dźwiękowej (66 150 próbek)
-        dokładnie tak, jak robi to aplikacja mobilna Android (AudioPreprocessor + Model + DSP Guard).
+        Decyzja aplikacji dla jednego 3-sekundowego okna surowego audio (66 150 próbek, przed wzmocnieniem):
+        ml/app_parity.diagnose_chunk_app_parity (AudioRecorder + AudioPreprocessor + model + DspPhysicalGuard).
         """
-        rms = float(np.sqrt(np.mean(chunk ** 2)))
-
-        # 1. Enkoder DSP -> Tensor [3, 128, 259]
-        tensor = encode_audio_chunk(chunk, sr=TARGET_SR, tensor_format="pytorch")
-        tensor_in = np.expand_dims(tensor, axis=0).astype(np.float32)
-
-        # 2. Surowa inferencja modelu neuronowego ONNX
-        raw_probs = self.session.run(None, {self.input_name: tensor_in})[0][0].astype(np.float32)
-        raw_pred_idx = int(np.argmax(raw_probs))
-        raw_pred_class = CLASSES[raw_pred_idx]
-        raw_fault_prob = float(raw_probs[0] + raw_probs[1] + raw_probs[3])
-        raw_is_fault = (raw_fault_prob >= 0.70)
-
-        # 3. Potok DSP aplikacji (dokładnie jak w AudioPreprocessor, RpmHarmonicsAnalyzer i DspPhysicalGuard):
-        if rms < 0.002:
-            # Bramka ciszy cyfrowej ADR-001 (RMS < 0.002)
-            dsp_probs = np.array([0.0, 0.0, 1.0, 0.0], dtype=np.float32)
-            dsp_pred_class = "normal"
-            dsp_is_fault = False
-            rpm_res = {"has_rotation": False, "detected_rpm": None, "has_stall_beep": False}
-            guard_reason = "ADR-001 Silence Gate (RMS < 0.002)"
-        else:
-            # Analiza harmonicznych obrotowych RPM oraz tonów zablokowanego stojana (Stall Beep)
-            rpm_res = analyze_frequency_peaks(chunk, sr=TARGET_SR)
-
-            # Fizyczny strażnik DSP (weta szumu wentylatorów, tła miejskiego, przesterowań, wzmocnienie pisków)
-            san_probs, guarded, guard_reason = self.guard.protect_and_sanitize_predictions(
-                raw_probs, tensor, waveform=chunk, rpm_result=rpm_res
-            )
-
-            total_p = np.sum(san_probs)
-            if total_p > 0:
-                dsp_probs = san_probs / total_p
-            else:
-                dsp_probs = np.array([0.0, 0.0, 1.0, 0.0], dtype=np.float32)
-
-            dsp_fault_prob = float(dsp_probs[0] + dsp_probs[1] + dsp_probs[3])
-            dsp_is_fault = (dsp_fault_prob >= 0.70)
-
-            if dsp_is_fault:
-                fault_indices = [0, 1, 3]  # beeping, clicking, scratching
-                best_fault_idx = fault_indices[int(np.argmax([dsp_probs[i] for i in fault_indices]))]
-                dsp_pred_class = CLASSES[best_fault_idx]
-            else:
-                dsp_pred_class = "normal"
-
+        res = diagnose_chunk_app_parity(
+            np.asarray(chunk, dtype=np.float32), self.predict,
+            source_pre_gain=self.source_pre_gain, guard=self.guard, sr=TARGET_SR,
+        )
+        raw_probs = np.array([res["raw_probabilities"][c] for c in CLASSES], dtype=np.float32)
+        dsp_probs = np.array([res["sanitized_probabilities"][c] for c in CLASSES], dtype=np.float32)
+        raw_fault_prob = float(np.float32(raw_probs[0] + raw_probs[1] + raw_probs[3]))
         return {
-            "rms": rms,
+            "rms": res["raw_rms"],
             "raw_probs": raw_probs,
-            "raw_pred_class": raw_pred_class,
-            "raw_is_fault": raw_is_fault,
+            "raw_pred_class": CLASSES[int(np.argmax(raw_probs))],
+            "raw_is_fault": raw_fault_prob >= 0.70,
             "raw_fault_prob": raw_fault_prob,
             "dsp_probs": dsp_probs,
-            "dsp_pred_class": dsp_pred_class,
-            "dsp_is_fault": dsp_is_fault,
-            "dsp_fault_prob": float(dsp_probs[0] + dsp_probs[1] + dsp_probs[3]),
-            "rpm_res": rpm_res,
-            "guard_reason": guard_reason
+            "dsp_pred_class": res["dominant_class"],
+            "dsp_is_fault": res["is_fault_window"],
+            "is_fault_window": res["is_fault_window"],
+            "dsp_fault_prob": res["fault_probability"],
+            "rpm_res": {"has_rotation": res["has_rotation"], "detected_rpm": res["rpm_detected"]},
+            "guard_reason": res["guard_reason"],
         }
 
     def simulate_session_recording(self, waveform: np.ndarray, max_windows: int = 5) -> Dict[str, Any]:
@@ -220,10 +183,7 @@ class FullPipelineSimulator:
 
         # Reguła aplikacji Android: Werdykt "AWARIA" wyłącznie po potwierdzeniu w min. 2 oknach
         # (lub w jedynym oknie, jeśli nagranie było bardzo krótkie < 4.5s i miało 1 okno)
-        if num_evaluated == 1:
-            is_final_dsp_fault = (fault_windows_count >= 1 and best_anomaly_res is not None)
-        else:
-            is_final_dsp_fault = (fault_windows_count >= 2 and best_anomaly_res is not None)
+        is_final_dsp_fault = app_session_is_fault(window_results) and best_anomaly_res is not None
 
         if is_final_dsp_fault:
             final_dsp_class = best_anomaly_res["dsp_pred_class"]
@@ -333,16 +293,20 @@ def load_manifest_splits(model_path: Path, categorized_dir: Path, encoded_dir: P
             for s in ("train", "validate", "test")}
 
 
-def run_full_pipeline_simulation(encoded_dir: Path = ENCODED_DIR, allow_legacy_split: bool = False):
+def run_full_pipeline_simulation(encoded_dir: Path = ENCODED_DIR, allow_legacy_split: bool = False,
+                                 onnx_path: Path = None, output_dir: Path = None, source_pre_gain: float = 1.0):
     print("=" * 85)
     print("SYMULACJA PEŁNEGO POTOKU APLIKACJI DLA CAŁEGO DATASETU (388 PLIKÓW WAV)")
     print("Potok: Mikrofon -> Resampling -> DSP Enkoder -> ONNX CNN -> RPM Guard -> Werdykt")
     print("=" * 85)
 
-    model_path = PROJECT_ROOT / "exported_models" / "best_hdd_cnn_model.onnx"
-    if not model_path.exists():
-        model_path = PROJECT_ROOT / "exported_models" / "best_hdd_cnn_model_int8.onnx"
-    simulator = FullPipelineSimulator(model_path)
+    if onnx_path is not None:
+        model_path = Path(onnx_path)
+    else:
+        model_path = PROJECT_ROOT / "exported_models" / "best_hdd_cnn_model.onnx"
+        if not model_path.exists():
+            model_path = PROJECT_ROOT / "exported_models" / "best_hdd_cnn_model_int8.onnx"
+    simulator = FullPipelineSimulator(model_path, source_pre_gain=source_pre_gain)
 
     # Przygotowanie podziału plików źródłowych ADR-001 (Zero Data Leakage)
     print("\n[Krok 1] Podział bazy 388 nagrań źródłowych na splity...")
@@ -544,7 +508,7 @@ def run_full_pipeline_simulation(encoded_dir: Path = ENCODED_DIR, allow_legacy_s
     # =========================================================================
     # RYSOWANIE I ZAPIS WYKRESÓW MACIERZY POMYŁEK
     # =========================================================================
-    out_dir = PROJECT_ROOT / "training_output"
+    out_dir = Path(output_dir) if output_dir is not None else PROJECT_ROOT / "training_output"
     out_dir.mkdir(parents=True, exist_ok=True)
 
     plot_win_path = out_dir / "confusion_matrix_full_dataset_windows.png"
@@ -601,7 +565,12 @@ def run_full_pipeline_simulation(encoded_dir: Path = ENCODED_DIR, allow_legacy_s
                 } for i, cls in enumerate(CLASSES)
             }
         },
-        "splits": split_metrics
+        "splits": split_metrics,
+        "pipeline": {
+            "decision": "ml.app_parity.diagnose_chunk_app_parity",
+            "onnx": str(model_path),
+            "source_pre_gain": float(source_pre_gain),
+        },
     }
 
     json_path = out_dir / "full_pipeline_simulation_results.json"
@@ -617,5 +586,12 @@ if __name__ == "__main__":
     _ap.add_argument("--encoded-dir", default=str(ENCODED_DIR), help="Katalog z split_manifest.json")
     _ap.add_argument("--allow-legacy-split", action="store_true",
                      help="Zezwól na model bez split_manifest_sha256 (validate/test mogą zawierać nagrania treningowe)")
+    _ap.add_argument("--onnx", default=None,
+                     help="Model ONNX (domyślnie exported_models/best_hdd_cnn_model.onnx, aplikacja ładuje INT8)")
+    _ap.add_argument("--output-dir", default=None, help="Katalog wykresów i JSON (domyślnie training_output/)")
+    _ap.add_argument("--source-pre-gain", type=float, default=1.0,
+                     help="sourcePreGain aplikacji (1.0; RAW_MIC 4.0; UNPROCESSED 8.0)")
     _args = _ap.parse_args()
-    run_full_pipeline_simulation(encoded_dir=Path(_args.encoded_dir), allow_legacy_split=_args.allow_legacy_split)
+    run_full_pipeline_simulation(encoded_dir=Path(_args.encoded_dir), allow_legacy_split=_args.allow_legacy_split,
+                                 onnx_path=_args.onnx, output_dir=_args.output_dir,
+                                 source_pre_gain=_args.source_pre_gain)

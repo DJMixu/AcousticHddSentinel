@@ -37,26 +37,9 @@ if str(PROJECT_ROOT / "ml") not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT / "ml"))
 
 TARGET_SR = 22050
+VALID_CLASSES = ("clicking", "beeping", "scratching", "normal")
 DATA_RAW_DIR = PROJECT_ROOT / "data" / "raw"
 CATEGORIZED_DIR = PROJECT_ROOT / "dataset_categorized"
-
-
-def check_and_boost_audio(y: np.ndarray, target_rms: float = 0.025, min_rms: float = 1e-4) -> np.ndarray:
-    """Wzmacnia zbyt ciche nagrania (min_rms < RMS < 0.002) z ograniczeniem szczytu zapobiegającym hard clippingowi.
-
-    Nieużywana w potoku od 2026-12-16: bramka ciszy musi działać przed wzmocnieniem (ADR-001),
-    a ta funkcja podbijała nagrania leżące poniżej bramki.
-    """
-    y_arr = np.nan_to_num(np.asarray(y, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
-    if y_arr.size == 0:
-        return y_arr
-    rms = float(np.sqrt(np.mean(y_arr ** 2)))
-    if min_rms < rms < 0.002:
-        max_abs = max(float(np.max(np.abs(y_arr))), 1e-9)
-        max_gain = 0.95 / max_abs
-        gain = min(target_rms / rms, max_gain)
-        return (y_arr * gain).astype(np.float32)
-    return y_arr
 
 
 def compute_envelope_signature(y: np.ndarray, sr: int = TARGET_SR, frame_ms: float = 20.0) -> np.ndarray:
@@ -281,16 +264,86 @@ def classify_by_filename(fname: str) -> Optional[str]:
     return None
 
 
+def load_independent_metadata(meta_path: Path) -> Dict[str, str]:
+    """
+    Mapa plik -> category_hint z independent_web_hdd/metadata.json.
+    Błąd parsowania i category_hint spoza VALID_CLASSES (audyt L17) są fatalne. Brak pliku = pusta mapa,
+    category_hint = null oznacza brak podpowiedzi.
+    """
+    meta_path = Path(meta_path)
+    if not meta_path.exists():
+        return {}
+    try:
+        raw_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        raise RuntimeError(f"Nie można sparsować {meta_path}: {e}") from e
+    if not isinstance(raw_meta, dict):
+        raise RuntimeError(f"{meta_path}: oczekiwano obiektu JSON, otrzymano {type(raw_meta).__name__}")
+    out: Dict[str, str] = {}
+    for key, v in raw_meta.items():
+        if not isinstance(v, dict):
+            raise RuntimeError(f"{meta_path}: wpis {key!r} nie jest obiektem")
+        target_file = v.get("file")
+        hint = v.get("category_hint")
+        if hint is None:
+            continue
+        if hint not in VALID_CLASSES:
+            raise ValueError(f"{meta_path}: nieznany category_hint {hint!r} dla {target_file or key!r} "
+                             f"(dozwolone: {', '.join(VALID_CLASSES)})")
+        if target_file:
+            out[target_file] = hint
+    return out
+
+
+def load_speech_rejected_ids(vad_path: Path, max_speech_pct: float = 5.0) -> Set[str]:
+    """
+    Kanoniczne ID źródeł ("freesound:<id>") z mową ludzką (speech_pct > max_speech_pct).
+    Błąd parsowania speech_vad_results.json jest fatalny (audyt L17). Brak pliku = pusty zbiór.
+    """
+    vad_path = Path(vad_path)
+    if not vad_path.exists():
+        return set()
+    try:
+        vad_meta = json.loads(vad_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        raise RuntimeError(f"Nie można sparsować {vad_path}: {e}") from e
+    if not isinstance(vad_meta, dict):
+        raise RuntimeError(f"{vad_path}: oczekiwano obiektu JSON, otrzymano {type(vad_meta).__name__}")
+    rejected: Set[str] = set()
+    for key, item in vad_meta.items():
+        if not isinstance(item, dict):
+            raise RuntimeError(f"{vad_path}: wpis {key!r} nie jest obiektem")
+        try:
+            pct = float(item.get("speech_pct", 0.0))
+        except (TypeError, ValueError) as e:
+            raise RuntimeError(f"{vad_path}: niepoprawne speech_pct we wpisie {key!r}") from e
+        if pct <= max_speech_pct:
+            continue
+        sid = extract_source_id(Path(str(item.get("file", ""))))
+        if sid is None and str(key).isdigit():
+            sid = f"freesound:{key}"
+        if sid is None:
+            raise RuntimeError(f"{vad_path}: nie można ustalić ID źródła wpisu {key!r}")
+        rejected.add(sid)
+    return rejected
+
+
 def categorize_real_files(
     output_dir: Path = CATEGORIZED_DIR,
     raw_dir: Path = DATA_RAW_DIR,
     include_study_holdout: bool = False,
     include_ambient_holdout: bool = False,
-):
+) -> Dict[str, object]:
     """
     Kopiuje i kategoryzuje nagrania uszkodzeń oraz autentyczne pliki zdrowych dysków.
     Zapewnia pełną deduplikację po MD5 fali PCM oraz ID źródła (Freesound ID)
     oraz izoluje zbiory holdout (tests/recordings_4min_study oraz computer_ambient).
+
+    ID źródeł odrzuconych (mowa wg VAD, known_ood_non_acoustic) są blokowane we wszystkich katalogach,
+    także w kopiach o zmienionej nazwie (np. harvested_archive/freesound_<id>_*).
+
+    Zwraca {"counts": {klasa: liczba}, "errors": [opis]}. Błędy wczytania pojedynczych plików są liczone,
+    a nie przemilczane (audyt L17); wywołujący decyduje o kodzie wyjścia.
     """
     raw_dir = Path(raw_dir)
     output_dir = Path(output_dir)
@@ -306,6 +359,15 @@ def categorize_real_files(
     raw_ambient_dir = raw_dir / "computer_ambient"
     raw_outliers_dir = raw_dir / "outliers_oe"
 
+    errors: List[str] = []
+
+    # Metadane wczytywane PRZED kasowaniem output_dir (M3): błąd parsowania / zły category_hint
+    # przerywa działanie bez niszczenia istniejącego dataset_categorized.
+    # 1. Metadane independent_web_hdd
+    indep_metadata = load_independent_metadata(raw_independent_dir / "metadata.json")
+    # 2. Wyniki VAD mowy dla freesound_hdd (odrzucenie ID ze speech_pct > 5.0%)
+    speech_rejected_ids = load_speech_rejected_ids(raw_freesound_dir / "speech_vad_results.json")
+
     from hdd_audio_encoder import assert_safe_output_dir
     assert_safe_output_dir(output_dir, raw_dir)
     if output_dir.exists():
@@ -314,34 +376,8 @@ def categorize_real_files(
     for c in ["clicking", "beeping", "scratching", "normal"]:
         (output_dir / c).mkdir(parents=True, exist_ok=True)
 
-    # 1. Wczytanie metadanych z independent_web_hdd
-    indep_metadata = {}
-    indep_meta_path = raw_independent_dir / "metadata.json"
-    if indep_meta_path.exists():
-        try:
-            with open(indep_meta_path, "r", encoding="utf-8") as f:
-                raw_meta = json.load(f)
-                for k, v in raw_meta.items():
-                    target_file = v.get("file")
-                    hint = v.get("category_hint")
-                    if target_file and hint:
-                        indep_metadata[target_file] = hint
-        except Exception as e:
-            print(f"[Ostrzeżenie] Nie udało się wczytać metadata.json dla independent_web_hdd: {e}")
-
-    # 2. Wczytanie wyników VAD mowy dla freesound_hdd (odrzucenie plików ze speech_pct > 5.0%)
-    speech_rejected_files = set()
-    vad_path = raw_freesound_dir / "speech_vad_results.json"
-    if vad_path.exists():
-        try:
-            with open(vad_path, "r", encoding="utf-8") as f:
-                vad_meta = json.load(f)
-                for item in vad_meta.values():
-                    if item.get("speech_pct", 0.0) > 5.0 and item.get("file"):
-                        speech_rejected_files.add(item["file"])
-            print(f"Odrzucono {len(speech_rejected_files)} plików z mową ludzką (speech_pct > 5.0%) z freesound_hdd.")
-        except Exception as e:
-            print(f"[Ostrzeżenie] Błąd podczas wczytywania speech_vad_results.json: {e}")
+    if speech_rejected_ids:
+        print(f"Odrzucono {len(speech_rejected_ids)} ID źródeł z mową ludzką (speech_pct > 5.0%).")
 
     candidate_files = []
     # 1. Northwind
@@ -362,9 +398,6 @@ def categorize_real_files(
     if raw_freesound_dir.exists():
         for ff in sorted(raw_freesound_dir.glob("*.*")):
             if ff.suffix.lower() in [".wav", ".ogg", ".mp3"]:
-                if ff.name in speech_rejected_files:
-                    print(f"  [VAD Mowy Odrzucono] {ff.name}")
-                    continue
                 candidate_files.append(ff)
     # 6. Zewnętrzne nagrania Independent Web HDD
     if raw_independent_dir.exists():
@@ -535,6 +568,13 @@ def categorize_real_files(
         "freesound_569760_hdd2_mixdown2_wav.wav": "Zmontowany mixdown audio - Out-of-Distribution",
     }
 
+    # ID źródeł zablokowanych we wszystkich katalogach: mowa (VAD) + nagrania spoza domeny.
+    blocked_source_ids: Set[str] = set(speech_rejected_ids)
+    for ood_name in known_ood_non_acoustic:
+        ood_id = extract_source_id(Path(ood_name))
+        if ood_id:
+            blocked_source_ids.add(ood_id)
+
     skipped_count = 0
     dedup_skipped_count = 0
     seen_pcm_md5: Set[str] = set()
@@ -546,6 +586,12 @@ def categorize_real_files(
         nl = fname.lower()
 
         if fname in known_ood_non_acoustic:
+            skipped_count += 1
+            continue
+        blocked_id = extract_source_id(p)
+        if blocked_id in blocked_source_ids:
+            reason = "mowa (VAD)" if blocked_id in speech_rejected_ids else "ID poza domeną"
+            print(f"  [Zablokowane ID źródła: {reason}] {p.parent.name}/{fname}")
             skipped_count += 1
             continue
 
@@ -604,6 +650,7 @@ def categorize_real_files(
             counts[cls] += 1
         except Exception as e:
             print(f"  [Błąd wczytywania] {p}: {e}")
+            errors.append(f"{p}: {e}")
             continue
 
     if skipped_count > 0:
@@ -626,6 +673,7 @@ def categorize_real_files(
                 counts["normal"] += 1
             except Exception as e:
                 print(f"  [Błąd wczytywania tła] {af}: {e}")
+                errors.append(f"{af}: {e}")
 
     # 6. Dołączenie próbek Outlier Exposure (OE: usta, gwizd, mowa, klawiatura, szumy) do klasy 'normal'
     if raw_outliers_dir.exists():
@@ -653,6 +701,7 @@ def categorize_real_files(
                 counts["normal"] += 1
             except Exception as e:
                 print(f"  [Błąd wczytywania OE] {oef}: {e}")
+                errors.append(f"{oef}: {e}")
 
     # 7. Nagrania studyjne tests/recordings_4min_study/* pozostają czystym holdoutem testowym (domyślnie wyłączone)
     study_dir = PROJECT_ROOT / "tests" / "recordings_4min_study"
@@ -678,10 +727,14 @@ def categorize_real_files(
                         counts["normal"] += 1
                     except Exception as e:
                         print(f"  [Błąd wczytywania study recording] {mf}: {e}")
+                        errors.append(f"{mf}: {e}")
 
     print("\nPodsumowanie kategoryzacji zbioru danych:")
     for c, cnt in counts.items():
         print(f"  - {c:12s}: {cnt} plików")
+    if errors:
+        print(f"[BŁĄD] {len(errors)} plików nie udało się przetworzyć.")
+    return {"counts": counts, "errors": errors}
 
 
 def generate_comprehensive_normal_class(output_dir: Path = CATEGORIZED_DIR, seed: int = 42):
@@ -730,6 +783,12 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     out_dir = Path(args.output_dir)
-    categorize_real_files(output_dir=out_dir, raw_dir=Path(args.raw_dir))
+    summary = categorize_real_files(output_dir=out_dir, raw_dir=Path(args.raw_dir))
+    if summary["errors"]:
+        print(f"\n[BŁĄD] Kategoryzacja zakończona z {len(summary['errors'])} błędami (L17); "
+              f"dataset w {out_dir} jest niekompletny:")
+        for err in summary["errors"]:
+            print(f"  - {err}")
+        sys.exit(1)
     generate_comprehensive_normal_class(output_dir=out_dir, seed=args.seed)
     print(f"\n[OK] Zbiór audio w {out_dir} przygotowany pomyślnie!")

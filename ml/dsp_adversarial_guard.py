@@ -10,7 +10,7 @@ Wykrywa i neutralizuje specyficzne wzorce Out-Of-Distribution:
 import numpy as np
 import torch
 import scipy.stats
-from typing import Dict, Tuple, Union, Optional, Any
+from typing import Dict, Tuple, Union, Optional, Any, Sequence
 
 CLASSES = ["beeping", "clicking", "normal", "scratching"]
 TARGET_SR = 22050
@@ -57,7 +57,7 @@ class DSPAdversarialGuard:
         if isinstance(tensor, torch.Tensor):
             arr = tensor.detach().cpu().numpy()
         else:
-            arr = np.array(tensor, copy=False)
+            arr = np.asarray(tensor)
 
         if arr.ndim == 4:  # (B, 3, 128, 259) lub (B, 128, 259, 3)
             arr = arr[0]
@@ -470,6 +470,7 @@ class DSPAdversarialGuard:
         rpm_result: Optional[Dict[str, Any]] = None,
         sr: int = TARGET_SR,
         pre_boost_waveform: Optional[np.ndarray] = None,
+        classes: Optional[Sequence[str]] = None,
     ) -> Tuple[np.ndarray, bool, str]:
         """
         Weryfikuje predykcję modelu (parytet z DspPhysicalGuard.java):
@@ -478,16 +479,25 @@ class DSPAdversarialGuard:
         pre_boost_waveform: opcjonalne próbki sprzed sourcePreGain/Auto-Gain (AudioChunk.getRawSamples()).
         Gdy podane, detekcja clippingu liczy się na nich, jak w DspPhysicalGuard.java:337-351.
         Domyślnie (None) clipping liczony na `waveform` (dotychczasowe zachowanie).
+
+        classes: kolejność klas w `probs` (domyślnie CLASSES). Musi zawierać dokładnie te same 4 klasy.
+        Niefinityczne wartości `probs` (NaN, ±inf) są zerowane, jak w LegacyCnnDetector.java:143.
         """
         if isinstance(probs, torch.Tensor):
             p = probs.detach().cpu().numpy().flatten().astype(np.float32)
         else:
             p = np.array(probs, dtype=np.float32).flatten()
+        p = np.nan_to_num(p, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
 
-        normal_idx = CLASSES.index("normal")
-        scratching_idx = CLASSES.index("scratching")
-        clicking_idx = CLASSES.index("clicking")
-        beeping_idx = CLASSES.index("beeping")
+        order = list(CLASSES) if classes is None else list(classes)
+        if sorted(order) != sorted(CLASSES):
+            raise ValueError(f"classes musi być permutacją {CLASSES}, otrzymano {order}")
+        if p.size != len(order):
+            raise ValueError(f"probs ma {p.size} elementów, a classes {len(order)}")
+        normal_idx = order.index("normal")
+        scratching_idx = order.index("scratching")
+        clicking_idx = order.index("clicking")
+        beeping_idx = order.index("beeping")
 
         has_waveform = waveform is not None and len(waveform) >= 1024
         chunk_zm: Optional[np.ndarray] = None

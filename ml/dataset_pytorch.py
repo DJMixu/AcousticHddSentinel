@@ -8,6 +8,8 @@ Zawiera implementację SpecAugment (Time & Frequency Masking) oraz ważenie klas
 """
 
 import re
+import random
+import warnings
 from pathlib import Path
 from typing import List, Tuple, Dict, Optional, Union, Callable
 import numpy as np
@@ -123,15 +125,27 @@ class HddNpyDataset(Dataset):
         )
         self.preload = preload
 
+        if len(self.labels) != len(self.file_paths):
+            raise ValueError(f"HddNpyDataset: {len(self.file_paths)} plików, ale {len(self.labels)} etykiet")
+
         if self.preload:
-            self.tensors = []
-            for p in self.file_paths:
-                data = np.load(p).astype(np.float32)
-                if data.shape == INPUT_SHAPE_TF:
-                    data = np.transpose(data, (2, 0, 1))
-                self.tensors.append(torch.from_numpy(data))
+            self.tensors = [torch.from_numpy(self._load_channel_first(p)) for p in self.file_paths]
         else:
             self.tensors = None
+
+    @staticmethod
+    def _load_channel_first(path: Path) -> np.ndarray:
+        """Wczytuje tensor .npy jako (3, 128, 259) float32; zły kształt lub NaN/Inf to błąd (audyt L18)."""
+        data = np.load(path).astype(np.float32)
+        if data.shape == INPUT_SHAPE_TF:
+            data = np.transpose(data, (2, 0, 1))
+        elif data.shape != INPUT_SHAPE_PT:
+            raise ValueError(
+                f"{path}: kształt {data.shape}, oczekiwano {INPUT_SHAPE_TF} lub {INPUT_SHAPE_PT}"
+            )
+        if not np.isfinite(data).all():
+            raise ValueError(f"{path}: tensor zawiera NaN/Inf ({int((~np.isfinite(data)).sum())} wartości)")
+        return data
 
     def __len__(self) -> int:
         return len(self.file_paths)
@@ -140,11 +154,7 @@ class HddNpyDataset(Dataset):
         if self.tensors is not None:
             tensor = self.tensors[idx]
         else:
-            file_path = self.file_paths[idx]
-            data = np.load(file_path).astype(np.float32)
-            if data.shape == INPUT_SHAPE_TF:
-                data = np.transpose(data, (2, 0, 1))
-            tensor = torch.from_numpy(data)
+            tensor = torch.from_numpy(self._load_channel_first(self.file_paths[idx]))
 
         if self.augment and self.spec_augment is not None:
             tensor = self.spec_augment(tensor)
@@ -193,6 +203,15 @@ def discover_classes_and_files(
         return ["default"], npy_files, [0] * len(npy_files)
 
     class_names = expected_classes if expected_classes is not None else [d.name for d in subdirs]
+    if expected_classes is not None:
+        # Audyt L15: klasa w val/test, której nie ma w train, nie może zostać cicho pominięta.
+        extra = sorted(d.name for d in subdirs if d.name not in set(expected_classes)
+                       and any(d.glob("*.npy")))
+        if extra:
+            raise ValueError(
+                f"{split_dir}: klasy {extra} nie występują w zbiorze referencyjnym {list(expected_classes)} "
+                f"(brak nagrań tej klasy w train?)."
+            )
     class_to_idx = {name: idx for idx, name in enumerate(class_names)}
 
     all_files: List[Path] = []
@@ -227,8 +246,10 @@ def compute_balanced_class_weights(
     computed = compute_class_weight(class_weight="balanced", classes=unique_present, y=labels)
     weight_dict = dict(zip(unique_present, computed))
 
-    low_clip = 0.85 if normal_weight_cap is not None else 0.7
-    high_clip = float(normal_weight_cap) if normal_weight_cap is not None else 1.5
+    # Audyt L18: normal_weight_cap ogranicza wyłącznie wagę klasy 'normal'; zakres przycięcia
+    # pozostałych klas jest taki sam jak bez tego argumentu.
+    low_clip = 0.7
+    high_clip = 1.5
 
     weights = []
     for i in range(num_classes):
@@ -247,13 +268,19 @@ def compute_balanced_class_weights(
 
 
 def _make_worker_init_fn(seed: Optional[int]):
+    """
+    Seeduje numpy i random w workerze z torch.initial_seed() (audyt L18). DataLoader nadaje każdemu workerowi
+    w każdej epoce inne ziarno torch (base_seed + worker_id, base_seed losowany z generatora loadera),
+    więc maski SpecAugment nie powtarzają się między epokami. Stałe seed + worker_id powtarzało je co epokę.
+    Przy num_workers=0 funkcja nie jest wywoływana.
+    """
     if seed is None:
         return None
 
     def _init_fn(worker_id: int) -> None:
-        s = int(seed) + worker_id
+        s = torch.initial_seed() % (2 ** 32)
         np.random.seed(s)
-        torch.manual_seed(s)
+        random.seed(s)
 
     return _init_fn
 
@@ -375,6 +402,12 @@ def create_pytorch_dataloaders(
     classes, train_files, train_labels = discover_classes_and_files(train_dir)
     _, val_files, val_labels = discover_classes_and_files(val_dir, expected_classes=classes)
     _, test_files, test_labels = discover_classes_and_files(test_dir, expected_classes=classes)
+    # Audyt L15: klasa z pustym katalogiem train, a z oknami w val/test, też nie ma czego się nauczyć.
+    absent_in_train = sorted(
+        classes[c] for c in (set(val_labels) | set(test_labels)) - set(train_labels)
+    )
+    if absent_in_train:
+        raise ValueError(f"Klasy {absent_in_train} mają okna w validate/test, ale 0 okien w train ({train_dir}).")
 
     loader_gen = torch.Generator().manual_seed(int(seed)) if seed is not None else None
 
@@ -454,6 +487,9 @@ def create_pytorch_dataloaders(
 
     pin_mem = torch.cuda.is_available()
     worker_init = _make_worker_init_fn(seed)
+    # Audyt L11: ostatni batch o rozmiarze 1 wywraca BatchNorm1d w trybie train; odrzucamy go tylko wtedy.
+    n_train_samples = len(train_sampler) if train_sampler is not None else len(train_ds)
+    train_drop_last = batch_size > 1 and n_train_samples % batch_size == 1
     train_loader = DataLoader(
         train_ds,
         batch_size=batch_size,
@@ -463,6 +499,7 @@ def create_pytorch_dataloaders(
         pin_memory=pin_mem,
         worker_init_fn=worker_init,
         generator=loader_gen if train_sampler is None else None,
+        drop_last=train_drop_last,
     )
     val_loader = DataLoader(
         val_ds, batch_size=batch_size, shuffle=False, num_workers=eff_workers, pin_memory=pin_mem
@@ -533,7 +570,6 @@ def calibrate_open_set_prototypes(
     prev_train_aug = None
     if train_ds is not None and val_ds is not None:
         prev_train_aug = train_ds.augment
-        train_ds.augment = False
         train_clean_ds = train_ds
         val_clean_ds = val_ds
     else:
@@ -553,34 +589,37 @@ def calibrate_open_set_prototypes(
         train_clean_ds = HddNpyDataset(train_files, train_labels, is_training=False, augment=False, preload=False)
         val_clean_ds = HddNpyDataset(val_files, val_labels, is_training=False, augment=False, preload=False)
 
-    if classes is None:
-        classes = ["beeping", "clicking", "normal", "scratching"]
-
-    assert not train_clean_ds.augment and not val_clean_ds.augment
-
-    pin_mem = torch.cuda.is_available() and resolved_device.type == "cuda"
-    train_clean_loader = DataLoader(
-        train_clean_ds, batch_size=batch_size, shuffle=False, num_workers=0, pin_memory=pin_mem
-    )
-    val_clean_loader = DataLoader(
-        val_clean_ds, batch_size=batch_size, shuffle=False, num_workers=0, pin_memory=pin_mem
-    )
-
-    was_training = model.training
-    model.eval()
-    model.to(resolved_device)
-
-    fault_names = tuple(c for c in classes if c != "normal")
-    fault_indices = [classes.index(c) for c in fault_names]
-    normal_idx = classes.index("normal") if "normal" in classes else -1
-    if not fault_indices:
-        fault_indices = [0, 1, 3]
-
+    # Audyt L13: augment wyłączamy wewnątrz try, by wyjątek w dowolnym kroku go przywrócił.
     try:
+        if prev_train_aug is not None:
+            train_ds.augment = False
+        if classes is None:
+            classes = ["beeping", "clicking", "normal", "scratching"]
+
+        assert not train_clean_ds.augment and not val_clean_ds.augment
+
+        pin_mem = torch.cuda.is_available() and resolved_device.type == "cuda"
+        train_clean_loader = DataLoader(
+            train_clean_ds, batch_size=batch_size, shuffle=False, num_workers=0, pin_memory=pin_mem
+        )
+        val_clean_loader = DataLoader(
+            val_clean_ds, batch_size=batch_size, shuffle=False, num_workers=0, pin_memory=pin_mem
+        )
+
+        was_training = model.training
+        model.eval()
+        model.to(resolved_device)
+
+        fault_names = tuple(c for c in classes if c != "normal")
+        fault_indices = [classes.index(c) for c in fault_names]
+        normal_idx = classes.index("normal") if "normal" in classes else -1
+        if not fault_indices:
+            fault_indices = [0, 1, 3]
+
         train_feats = _extract_features_by_class(model, train_clean_loader, resolved_device, fault_indices)
         val_feats = _extract_features_by_class(model, val_clean_loader, resolved_device, fault_indices)
     finally:
-        if train_ds is not None and prev_train_aug is not None:
+        if prev_train_aug is not None:
             train_ds.augment = prev_train_aug
 
     if use_smpc is None:
@@ -769,6 +808,25 @@ def calibrate_normal_logit_bias(
         resolved_device = next(model.parameters()).device if any(True for _ in model.parameters()) else torch.device("cpu")
     else:
         resolved_device = torch.device(device)
+
+    if hasattr(model, "use_open_set") and not bool(model.use_open_set.item()):
+        # Audyt L6: forward() dodaje normal_logit_bias tylko w gałęzi Open-Set; bez niej bias nic by nie zmienił.
+        warnings.warn(
+            "calibrate_normal_logit_bias: use_open_set jest wyłączone, więc normal_logit_bias nie działa "
+            "w forward(). Bias pozostaje 0 (włącz Open-Set przez set_fault_prototypes przed kalibracją).",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        if hasattr(model, "normal_logit_bias"):
+            model.normal_logit_bias.fill_(0.0)
+        return {
+            "normal_logit_bias": 0.0,
+            "val_fpr": None,
+            "val_recall": None,
+            "val_acc": None,
+            "val_macro_f1": None,
+            "skipped_open_set_disabled": True,
+        }
 
     was_training = model.training
     model.eval()

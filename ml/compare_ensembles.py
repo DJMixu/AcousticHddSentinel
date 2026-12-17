@@ -3,10 +3,12 @@ HDD Acoustic Sentinel — Porównanie Komitetów Modeli (Ensembles) z Modelem Ba
 Single Source of Truth: ADR-001, AGENTS.md, NOTES.md
 
 Skrypt:
-1. Trenuje na GPU/CPU komitety modeli w PyTorch (Seed Ensembles z seeds=[42, 123, 777]) dla wybranych epok (np. 25, 30, 40).
-2. Wczytuje i ewaluuje model bazowy (training_output/best_hdd_cnn_model.pt).
-3. Porównuje wszystkie konfiguracje komitetów z modelem bazowym.
-4. Generuje zbiorczy raport numeryczny (JSON, CSV) oraz wielopanelowy wykres (PNG).
+1. Opcjonalnie trenuje komitet (train_ensemble.run_ensemble_pipeline -> train_cnn.run_training), z --use-smpc.
+2. Wczytuje model bazowy i członków komitetu (architektura z buforów checkpointu), sprawdza, czy
+   fused_ensemble_model.pt odpowiada członkom (ValueError przy niezgodności).
+3. Porównuje modele na zbiorze --split (domyślnie validate: ranking i wybór nie mogą korzystać z test).
+   Progi OOD/bias członków kalibrowano na validate, więc to porównanie jest in-sample.
+4. Generuje raport (JSON, CSV) oraz wykres (PNG).
 """
 
 import os
@@ -30,136 +32,71 @@ current_dir = Path(__file__).resolve().parent
 if str(current_dir) not in sys.path:
     sys.path.insert(0, str(current_dir))
 
-from torch.utils.data import DataLoader
-
-from model_cnn import build_hdd_cnn_model, FusedEnsemblePyTorch
-from dataset_pytorch import (
-    resolve_dataset_dir,
-    discover_classes_and_files,
-    HddNpyDataset,
+from train_ensemble import (
+    evaluate_predictions,
+    extract_state_dict,
+    load_member_model,
+    predict_probs,
+    run_ensemble_pipeline,
+    seed_from_member_path,
+    sorted_member_paths,
+    split_loader,
+    verify_fused_matches_members,
 )
-from train_ensemble import run_ensemble_pipeline, evaluate_predictions
-
-
-def _extract_state_dict_and_smpc(checkpoint: object) -> Tuple[Dict[str, torch.Tensor], bool, int]:
-    if isinstance(checkpoint, dict):
-        state_dict = checkpoint.get("state_dict") or checkpoint.get("model_state_dict") or checkpoint
-        use_smpc = bool(checkpoint.get("use_smpc", False))
-    else:
-        state_dict = checkpoint
-        use_smpc = False
-    if isinstance(state_dict, dict):
-        if "use_smpc_head" in state_dict:
-            use_smpc = bool(state_dict["use_smpc_head"].item())
-        sub_t = state_dict.get("smpc_prototypes")
-        smpc_subcenters = int(sub_t.shape[1]) if sub_t is not None and sub_t.ndim == 3 else 3
-    else:
-        smpc_subcenters = 3
-    return state_dict, use_smpc, smpc_subcenters
+from dataset_pytorch import resolve_dataset_dir, discover_classes_and_files
 
 
 def evaluate_single_pytorch_model(
     model_path: Path,
-    test_loader,
+    loader,
     y_true: np.ndarray,
     class_names: List[str],
     device: torch.device
 ) -> Dict:
-    """Ewaluuje pojedynczy zapisany model PyTorch na DataLoaderze testowym."""
+    """Ewaluuje pojedynczy zapisany model PyTorch na podanym DataLoaderze."""
     if not model_path.exists():
         raise FileNotFoundError(f"Nie znaleziono pliku modelu: {model_path}")
-
     print(f"Wczytywanie modelu: {model_path}")
-    checkpoint = torch.load(model_path, map_location=device, weights_only=True)
-    state_dict, use_smpc, smpc_subcenters = _extract_state_dict_and_smpc(checkpoint)
-    model = build_hdd_cnn_model(
-        num_classes=len(class_names),
-        use_smpc_head=use_smpc,
-        smpc_subcenters=smpc_subcenters,
-    )
-    model.load_state_dict(state_dict)
-    model.to(device)
-    model.eval()
-
-    probs_list = []
-    with torch.no_grad():
-        for x_b, _ in test_loader:
-            x_b = x_b.to(device)
-            p = model(x_b, return_logits=False)
-            probs_list.append(p.cpu().numpy())
-    probs = np.concatenate(probs_list, axis=0)
-
-    return evaluate_predictions(y_true, probs, class_names)
+    model, _ = load_member_model(model_path, len(class_names), device)
+    return evaluate_predictions(y_true, predict_probs(model, loader, device), class_names)
 
 
 def evaluate_ensemble_models(
     member_paths: List[Path],
-    test_loader,
+    loader,
     y_true: np.ndarray,
     class_names: List[str],
     device: torch.device,
     fused_path: Path = None
 ) -> Tuple[Dict[str, Dict], Dict]:
-    """Ewaluuje członków komitetu oraz zagregowany komitet Soft Voting (FusedEnsemblePyTorch)."""
+    """
+    Ewaluuje członków komitetu oraz Soft Voting. Gdy fused_ensemble_model.pt istnieje, musi zawierać
+    dokładnie tych członków (te same tensory, ta sama kolejność, zgodne seeds), inaczej ValueError.
+    """
+    if not member_paths:
+        raise ValueError("Brak członków komitetu do ewaluacji.")
     member_metrics: Dict[str, Dict] = {}
     member_probs_list: List[np.ndarray] = []
-    has_fused_file = fused_path is not None and fused_path.exists()
-
-    members = []
+    member_states = []
     for p in member_paths:
-        ckpt = torch.load(p, map_location=device, weights_only=True)
-        state, use_smpc, smpc_subcenters = _extract_state_dict_and_smpc(ckpt)
-        m = build_hdd_cnn_model(
-            num_classes=len(class_names),
-            use_smpc_head=use_smpc,
-            smpc_subcenters=smpc_subcenters,
-        )
-        m.load_state_dict(state)
-        m.to(device)
-        m.eval()
-
-        probs_batches = []
-        with torch.no_grad():
-            for x_b, _ in test_loader:
-                probs_batches.append(m(x_b.to(device), return_logits=False).cpu().numpy())
-        probs_arr = np.concatenate(probs_batches, axis=0)
+        m, ckpt = load_member_model(p, len(class_names), device)
+        member_states.append(extract_state_dict(ckpt))
+        probs_arr = predict_probs(m, loader, device)
         member_probs_list.append(probs_arr)
         member_metrics[p.stem] = evaluate_predictions(y_true, probs_arr, class_names)
+        del m
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
 
-        if has_fused_file:
-            del m
-            if device.type == "cuda":
-                torch.cuda.empty_cache()
-        else:
-            members.append(m)
-
-    if has_fused_file:
-        fused_ckpt = torch.load(fused_path, map_location=device, weights_only=True)
-        fused_state = fused_ckpt.get("state_dict") or fused_ckpt.get("model_state_dict") or fused_ckpt
-        member_indices = {int(k.split(".")[1]) for k in fused_state.keys() if k.startswith("models.") and k.split(".")[1].isdigit()}
-        n_members = max(member_indices) + 1 if member_indices else len(member_paths)
-        fused_members = []
-        for idx in range(n_members):
-            prefix = f"models.{idx}."
-            sub_state = {k[len(prefix):]: v for k, v in fused_state.items() if k.startswith(prefix)}
-            _, use_smpc_i, sub_i = _extract_state_dict_and_smpc(sub_state)
-            fused_members.append(build_hdd_cnn_model(
-                num_classes=len(class_names),
-                use_smpc_head=use_smpc_i,
-                smpc_subcenters=sub_i,
-            ))
-        fused = FusedEnsemblePyTorch(fused_members)
-        fused.load_state_dict(fused_state)
-        fused.to(device)
-        fused.eval()
-        ens_batches = []
-        with torch.no_grad():
-            for x_b, _ in test_loader:
-                ens_batches.append(fused(x_b.to(device), return_logits=False).cpu().numpy())
-        ensemble_probs = np.concatenate(ens_batches, axis=0)
-    else:
-        ensemble_probs = np.mean(member_probs_list, axis=0)
-
+    if fused_path is not None and Path(fused_path).exists():
+        verify_fused_matches_members(
+            torch.load(fused_path, map_location="cpu", weights_only=True),
+            member_states,
+            [seed_from_member_path(p) for p in member_paths],
+        )
+        print(f"[OK] {Path(fused_path).name} zgodny z {len(member_paths)} członkami.")
+    # Soft Voting = średnia prawdopodobieństw członków (FusedEnsemblePyTorch.forward), zgodność sprawdzona wyżej.
+    ensemble_probs = np.mean(member_probs_list, axis=0)
     ensemble_metrics = evaluate_predictions(y_true, ensemble_probs, class_names)
     return member_metrics, ensemble_metrics
 
@@ -171,13 +108,19 @@ def _strip_predictions(metrics: Dict) -> Dict:
 def save_comparison_outputs(
     comparison: Dict[str, Dict],
     class_names: List[str],
-    output_dir: Path
+    output_dir: Path,
+    split: str = "validate",
 ) -> None:
     """Zapisuje zestawienie porównawcze komitetu i modelu bazowego w formatach JSON, CSV i PNG."""
     output_dir.mkdir(parents=True, exist_ok=True)
     serializable = {name: _strip_predictions(m) for name, m in comparison.items()}
     with open(output_dir / "ensemble_comparison.json", "w", encoding="utf-8") as f:
-        json.dump(serializable, f, indent=2)
+        json.dump({
+            "split": split,
+            "in_sample_note": ("Progi OOD i normal_logit_bias kalibrowano na validate: porównanie in-sample."
+                               if split == "validate" else "Test: raport końcowy, nie do wyboru wariantu."),
+            "models": serializable,
+        }, f, indent=2)
 
     csv_path = output_dir / "ensemble_comparison.csv"
     fieldnames = ["model", "accuracy", "macro_f1", "weighted_f1"] + [f"f1_{c}" for c in class_names]
@@ -207,7 +150,7 @@ def save_comparison_outputs(
     ax1.set_xticks(x)
     ax1.set_xticklabels(names, rotation=25, ha="right")
     ax1.set_ylim(0, 105)
-    ax1.set_title("Baseline vs Ensemble (Accuracy & Macro F1)")
+    ax1.set_title(f"Baseline vs Ensemble on {split} (Accuracy & Macro F1)")
     ax1.legend()
     ax1.grid(True, axis="y", alpha=0.3)
 
@@ -228,9 +171,15 @@ def save_comparison_outputs(
 def main():
     parser = argparse.ArgumentParser(description="Porównanie komitetów PyTorch z modelem bazowym.")
     parser.add_argument("--baseline-path", type=str, default=str(PROJECT_ROOT / "training_output" / "best_hdd_cnn_model.pt"))
-    parser.add_argument("--ensemble-dir", type=str, default=str(PROJECT_ROOT / "training_output"))
+    parser.add_argument("--ensemble-dir", type=str, default=str(PROJECT_ROOT / "training_output" / "ensemble"),
+                        help="Katalog komitetu (domyślnie jak train_ensemble; stary komitet: training_output)")
     parser.add_argument("--dataset-dir", type=str, default=str(PROJECT_ROOT / "dataset_encoded"))
+    parser.add_argument("--split", type=str, default="validate", choices=["validate", "test"],
+                        help="Zbiór porównania (domyślnie validate; test tylko do raportu końcowego, nie do wyboru)")
     parser.add_argument("--train-epochs", type=int, default=None, help="Opcjonalny trening komitetu przed porównaniem")
+    parser.add_argument("--seeds", type=int, nargs="+", default=None, help="Ziarna komitetu dla --train-epochs")
+    parser.add_argument("--use-smpc", action="store_true", default=False, help="Głowica SMPC dla --train-epochs")
+    parser.add_argument("--overwrite", action="store_true", default=False, help="Nadpisz istniejący komitet (--train-epochs)")
     args = parser.parse_args()
 
     ds_dir = resolve_dataset_dir(args.dataset_dir)
@@ -243,26 +192,28 @@ def main():
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Urządzenie: {device}")
+    if args.split == "test":
+        print("[UWAGA] Porównanie na test: nie wybieraj na tej podstawie wariantu (użyj validate).")
     classes, _, _ = discover_classes_and_files(ds_dir / "train")
-    _, test_files, test_labels = discover_classes_and_files(ds_dir / "test", expected_classes=classes)
-    test_ds = HddNpyDataset(test_files, test_labels, is_training=False, augment=False, preload=True)
-    test_loader = DataLoader(test_ds, batch_size=32, shuffle=False, num_workers=0)
-    y_true = np.array(test_labels)
 
     if args.train_epochs is not None:
         run_ensemble_pipeline(
             dataset_dir=ds_dir,
             output_dir=ensemble_dir,
+            seeds=args.seeds,
+            use_smpc=args.use_smpc,
+            overwrite=args.overwrite,
             epochs=args.train_epochs,
         )
 
-    comparison: Dict[str, Dict] = {}
-    baseline_metrics = evaluate_single_pytorch_model(baseline_path, test_loader, y_true, classes, device)
-    comparison["Baseline"] = baseline_metrics
+    loader, y_true = split_loader(ds_dir, args.split, classes)
 
-    member_paths = sorted(ensemble_dir.glob("ensemble_model_*_seed_*.pt"))
+    comparison: Dict[str, Dict] = {}
+    comparison["Baseline"] = evaluate_single_pytorch_model(baseline_path, loader, y_true, classes, device)
+
+    member_paths = sorted_member_paths(ensemble_dir)
     fused_path = ensemble_dir / "fused_ensemble_model.pt"
-    if not member_paths and not fused_path.exists():
+    if not member_paths:
         raise FileNotFoundError(
             f"Nie znaleziono modeli komitetu w {ensemble_dir}. "
             "Uruchom train_ensemble.py lub podaj --train-epochs N."
@@ -270,7 +221,7 @@ def main():
 
     member_metrics, ensemble_metrics = evaluate_ensemble_models(
         member_paths=member_paths,
-        test_loader=test_loader,
+        loader=loader,
         y_true=y_true,
         class_names=classes,
         device=device,
@@ -279,14 +230,16 @@ def main():
     comparison.update(member_metrics)
     comparison["Ensemble (Soft Voting)"] = ensemble_metrics
 
+    ranked = sorted(comparison.items(), key=lambda kv: kv[1]["macro_f1"], reverse=True)
     print("\n" + "=" * 75)
+    print(f"Ranking na '{args.split}' (macro F1)")
     print(f"{'Model':<28} | {'Accuracy':<10} | {'Macro F1':<10} | {'Weighted F1':<10}")
     print("-" * 75)
-    for name, m in comparison.items():
+    for name, m in ranked:
         print(f"{name:<28} | {m['accuracy']*100:6.2f}%    | {m['macro_f1']*100:6.2f}%    | {m['weighted_f1']*100:6.2f}%")
     print("=" * 75)
 
-    save_comparison_outputs(comparison, classes, ensemble_dir)
+    save_comparison_outputs(dict(ranked), classes, ensemble_dir, split=args.split)
     print(f"[OK] Zapisano raporty porównawcze do: {ensemble_dir}")
 
 

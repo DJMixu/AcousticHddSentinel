@@ -154,66 +154,88 @@ class AcousticHddSentinelCNN(nn.Module):
         self.register_buffer("normal_class_index", torch.tensor(2, dtype=torch.long))
         self.register_buffer("normal_logit_bias", torch.tensor(0.0, dtype=torch.float32))
 
+    # Bufory opcjonalne, których mogą nie mieć checkpointy sprzed SMPC/OOD (np. ensemble_model_*.pt).
+    _LEGACY_OPTIONAL_KEYS = (
+        "use_smpc_head",
+        "smpc_scale",
+        "smpc_prototypes",
+        "use_open_set",
+        "fault_prototypes",
+        "fault_thresholds",
+        "gamma",
+        "fault_class_indices",
+        "normal_class_index",
+        "normal_logit_bias",
+    )
+
+    def _set_smpc_mode(self, enabled: bool, proto_shape: torch.Size, device: torch.device) -> None:
+        """Przełącza głowicę między SMPC (prototypy jako Parameter) a liniową (bufor zer, predictions trenowalne)."""
+        if "smpc_prototypes" in self._parameters:
+            del self._parameters["smpc_prototypes"]
+        if "smpc_prototypes" in self._buffers:
+            del self._buffers["smpc_prototypes"]
+        zeros = torch.zeros(proto_shape, dtype=torch.float32, device=device)
+        if enabled:
+            self.smpc_prototypes = nn.Parameter(zeros, requires_grad=True)
+        else:
+            self.register_buffer("smpc_prototypes", zeros)
+        for p in self.predictions.parameters():
+            p.requires_grad = not enabled
+        if len(proto_shape) == 3:
+            self.smpc_subcenters = int(proto_shape[1])
+
     def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs):
-        """Dynamicznie dopasowuje kształty fault_prototypes oraz smpc_prototypes i zapewnia kompatybilność wsteczną."""
+        """
+        Dopasowuje kształty fault_prototypes / smpc_prototypes i tryb głowicy (SMPC <-> liniowa) do checkpointu.
+        Audyt L5:
+        - bufory odtwarzane są na urządzeniu modelu (nie checkpointu), z dtype checkpointu;
+        - checkpoint liniowy (use_smpc_head=False lub brak klucza = checkpoint sprzed SMPC) przełącza model SMPC
+          w tryb liniowy (prototypy -> bufor zer, predictions odmrożone), zamiast zostawiać losowe prototypy;
+        - brakujące klucze opcjonalne (checkpointy sprzed SMPC/OOD) są uzupełniane bieżącymi wartościami
+          buforów modelu (dla świeżo zbudowanego modelu: domyślnymi), use_smpc_head wartością False,
+          a smpc_prototypes zerami. To jedyne, celowe odstępstwo od strict=True.
+        """
         use_smpc_key = prefix + "use_smpc_head"
         incoming_smpc = bool(state_dict[use_smpc_key].item()) if use_smpc_key in state_dict else False
+        model_device = self.use_smpc_head.device
+
+        def _realloc(name: str, src: torch.Tensor) -> None:
+            self.register_buffer(name, torch.zeros(src.shape, dtype=src.dtype, device=model_device))
 
         proto_key = prefix + "fault_prototypes"
-        if proto_key in state_dict:
-            proto_tensor = state_dict[proto_key]
-            if proto_tensor.shape != self.fault_prototypes.shape:
-                self.register_buffer("fault_prototypes", torch.zeros_like(proto_tensor))
+        if proto_key in state_dict and state_dict[proto_key].shape != self.fault_prototypes.shape:
+            _realloc("fault_prototypes", state_dict[proto_key])
 
         thresh_key = prefix + "fault_thresholds"
-        if thresh_key in state_dict:
-            thresh_tensor = state_dict[thresh_key]
-            if thresh_tensor.shape != self.fault_thresholds.shape:
-                self.register_buffer("fault_thresholds", torch.zeros_like(thresh_tensor))
+        if thresh_key in state_dict and state_dict[thresh_key].shape != self.fault_thresholds.shape:
+            _realloc("fault_thresholds", state_dict[thresh_key])
 
         fidx_key = prefix + "fault_class_indices"
         if fidx_key in state_dict and state_dict[fidx_key].shape != self.fault_class_indices.shape:
-            self.register_buffer("fault_class_indices", torch.zeros_like(state_dict[fidx_key]))
+            _realloc("fault_class_indices", state_dict[fidx_key])
 
         smpc_proto_key = prefix + "smpc_prototypes"
-        if smpc_proto_key in state_dict:
-            smpc_tensor = state_dict[smpc_proto_key]
-            if smpc_tensor.shape != self.smpc_prototypes.shape or (
-                incoming_smpc and not isinstance(self.smpc_prototypes, nn.Parameter)
-            ):
-                if incoming_smpc or isinstance(self.smpc_prototypes, nn.Parameter):
-                    if "smpc_prototypes" in self._buffers:
-                        del self._buffers["smpc_prototypes"]
-                    self.smpc_prototypes = nn.Parameter(
-                        torch.zeros_like(smpc_tensor),
-                        requires_grad=True
-                    )
-                    for p in self.predictions.parameters():
-                        p.requires_grad = False
-                else:
-                    self.register_buffer("smpc_prototypes", torch.zeros_like(smpc_tensor))
-                if smpc_tensor.ndim == 3:
-                    self.smpc_subcenters = int(smpc_tensor.shape[1])
+        model_smpc = isinstance(self.smpc_prototypes, nn.Parameter)
+        incoming_shape = (
+            state_dict[smpc_proto_key].shape if smpc_proto_key in state_dict else self.smpc_prototypes.shape
+        )
+        if incoming_smpc != model_smpc or incoming_shape != self.smpc_prototypes.shape:
+            self._set_smpc_mode(incoming_smpc, incoming_shape, model_device)
 
         # Kompatybilność wsteczna dla starszych checkpointów bez kluczy SMPC lub OOD
-        optional_keys = (
-            "use_smpc_head",
-            "smpc_scale",
-            "smpc_prototypes",
-            "use_open_set",
-            "fault_prototypes",
-            "fault_thresholds",
-            "gamma",
-            "fault_class_indices",
-            "normal_class_index",
-            "normal_logit_bias",
-        )
-        for opt_name in optional_keys:
+        filled = False
+        for opt_name in self._LEGACY_OPTIONAL_KEYS:
             full_key = prefix + opt_name
             if full_key not in state_dict:
-                state_dict = dict(state_dict)
-                curr_attr = getattr(self, opt_name)
-                state_dict[full_key] = curr_attr.detach().clone()
+                if not filled:
+                    state_dict = dict(state_dict)
+                    filled = True
+                if opt_name == "use_smpc_head":
+                    state_dict[full_key] = torch.tensor(False, dtype=torch.bool)
+                elif opt_name == "smpc_prototypes":
+                    state_dict[full_key] = torch.zeros_like(self.smpc_prototypes.detach())
+                else:
+                    state_dict[full_key] = getattr(self, opt_name).detach().clone()
 
         super()._load_from_state_dict(state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs)
 
@@ -244,6 +266,12 @@ class AcousticHddSentinelCNN(nn.Module):
     def _encode_backbone(self, x: torch.Tensor, apply_dropout: bool = True) -> torch.Tensor:
         """Wspólny ekstraktor cech 128-d dla forward() i extract_features()."""
         x = self._normalize_input_layout(x)
+        # Audyt L10: (2, 259, 128, 3) albo (1, 3, 64, 100) nie mogą przejść cicho przez GAP.
+        if x.ndim != 4 or tuple(x.shape[1:]) != INPUT_SHAPE_PT:
+            raise ValueError(
+                f"Nieoczekiwany kształt wejścia {tuple(x.shape)} po normalizacji układu "
+                f"(oczekiwano (B, {INPUT_SHAPE_PT[0]}, {INPUT_SHAPE_PT[1]}, {INPUT_SHAPE_PT[2]}), ADR-001)"
+            )
 
         # BLOK 1
         x = self.relu1_1(self.bn1_1(self.conv1_1(x)))

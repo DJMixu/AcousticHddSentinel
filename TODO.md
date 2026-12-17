@@ -6,7 +6,7 @@
 Po audycie i czyszczeniu nagrań (`ml/prepare_audio_dataset.py` + `ml/hdd_audio_encoder.py`):
 - usunięto **11** nagrań nie-HDD / foley / syntetyków / mikrofonów kontaktowych / duplikatów (w tym przeciek `train <-> test`: `freesound_272347` <-> `hitachi_laptop_60gb_nospin_buzzing`),
 - poprawiono klasyfikację **4** plików (`wd_5000gb_slowclicking_spindown` -> `clicking`; `freesound_71929`, `freesound_637063`, `freesound_825619` -> `normal`),
-- odizolowano syntetyczne pliki `github_hdds_*` (`HDDSynth`) wyłącznie do `train`.
+- odizolowano pliki `github_hdds_*` (oryginalne nagrania `HDDSynth`, liczone jako `real`) wyłącznie do `train`.
 
 Nowy `dataset_encoded/` liczy **4 300 tensorów `.npy`** (`train = 3 908` / 248 plików, `validate = 167` / 25 plików, `test = 225` / 40 plików: 142 awarie, 83 sprawne). Obecny model produkcyjny `smpc_v5_calibrated` był trenowany przed czyszczeniem (inne przetasowanie grup), więc na nowym `dataset_encoded/test` osiąga `Recall = 61.27%`, `Precision = 89.69%`, ale `FPR = 12.05%` (`> 10.0%`). Konieczne jest czyste przetrenowanie `smpc_v6` od zera.
 
@@ -134,13 +134,18 @@ Pełny opis (root cause, scenariusz, diff, testy): [docx/audit-ml-2026-12-16.md]
   - syntetyczny 7200 RPM + scratching 0.90: weto coil-whine (sygnał czysto harmoniczny) daje „normal”. Do sprawdzenia, czy realne nagrania drapiących dysków 7200 RPM też je wyzwalają.
   - Wentylator, GPU i Toshiba przechodzą, bo model INT8 daje ~99% normal; strażnik nie zadziałał.
   - `protect_and_sanitize_predictions(pre_boost_waveform=...)`: clipping na próbkach sprzed boosta, jak w Javie.
-- [ ] **Raporty → prawdziwe liczby aplikacji:** `scripts/evaluate_app_pipeline_on_dataset.py`, `simulate_full_pipeline_dataset.py` i ablacja DSP w `scripts/cv_analyze.py` przybliżają aplikację (bez gain/boost, cisza na RMS po przetworzeniu, clipping na sygnale po boostcie). Przepiąć na `diagnose_chunk_app_parity`.
+- [x] **(2026-12-17, poza ablacją w `cv_analyze.py`, która ma logity bez gain/boost) Raporty → prawdziwe liczby aplikacji:** `scripts/evaluate_app_pipeline_on_dataset.py`, `simulate_full_pipeline_dataset.py` i ablacja DSP w `scripts/cv_analyze.py` przybliżają aplikację (bez gain/boost, cisza na RMS po przetworzeniu, clipping na sygnale po boostcie). Przepiąć na `diagnose_chunk_app_parity`.
 - Pierwotny opis H3: `HybridAcousticSentinel` jest używany tylko w testach, a jego logika (gałęzie A–D, strażnik tylko bez rotacji) różni się od `MainViewModel.java` (strażnik zawsze, P(fault) ≥ 0.70).
   - Dodać `diagnose_chunk_app_parity()` jako lustro aplikacji i przepiąć na nią asercje `test_computer_sound_rejection.py`.
   - Poprawić AGENTS.md, który cytuje 8/8 jako dowód odporności produktu.
   - Wiąże się z ablacją „CNN-only vs fuzja” wyżej.
 
 ### Niski priorytet (ścieżki latentne)
+- **Stan 2026-12-17:** zrobione wszystkie pozycje poniżej poza L14 (zmieniłoby split: 9 plików przeszłoby między validate/train/test; do decyzji przy następnej regeneracji). Wyjście bez zmian bit w bit (tensory, logity 5 checkpointów, split, wagi samplera). Testy: `tests/test_low_priority_ml.py` (19), `tests/test_low_priority_scripts.py` (15).
+  - **Do decyzji (L5):** przy wczytaniu checkpointu z inną głowicą (liniowa/SMPC) model przełącza się na typ z checkpointu zamiast rzucać wyjątek przy `strict=True` (stare `ensemble_model_*.pt` wczytują się bez zmian).
+  - L16: jeden klucz grupy się zmienił (`acs_seagate_500gb_7200_10_m4a` → `acs_seagate_500gb_7200`); split bez zmian, bo nadpisuje go mapa dysków.
+  - `train_ensemble.py` trenuje członków przez `train_cnn.run_training`, domyślnie do `training_output/ensemble`; ranking na validate. Raporty aplikacji używają `diagnose_chunk_app_parity`. Na obecnych danych liczby się nie zmieniły (okna z RMS < 0.002 i tak są odrzucane wcześniej).
+  - Usunięto `check_and_boost_audio` razem z jego testami.
 - [ ] **`model_cnn.py`:**
   - `_load_from_state_dict` obchodzi `strict=True` i tworzy `zeros_like` na urządzeniu checkpointu (L5);
   - walidacja H/W = (128, 259) (L10);

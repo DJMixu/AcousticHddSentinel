@@ -98,24 +98,32 @@ def normalize_tensor_zscore(tensor: np.ndarray, channel_axis: int = -1, eps: flo
     - Kanał 1 (Delta): min_std = 0.15
     - Kanał 2 (Delta-Delta): min_std = 0.08
     - Bezpieczny próg globalny MIN_STD = 1e-2 zapobiega rozciąganiu mikroszumów kwantyzacji.
+
+    Jak AudioPreprocessor.normalizeChannelZScore (Java): wartości NaN/Inf są zerowane przed liczeniem
+    średniej i odchylenia, a niefinite wyniki zerowane na wyjściu (audyt L18). channel_axis może być
+    dowolną osią (np. 1 dla (B, 3, H, W)); statystyki liczone są wtedy po wszystkich pozostałych osiach.
     """
-    norm_tensor = np.empty_like(tensor, dtype=np.float32)
-    num_channels = tensor.shape[channel_axis]
+    src = np.asarray(tensor)
+    axis = channel_axis % src.ndim
+    moved = np.moveaxis(src, axis, -1)
+    if not np.isfinite(moved).all():
+        moved = np.nan_to_num(moved, nan=0.0, posinf=0.0, neginf=0.0)
+    norm_moved = np.empty(moved.shape, dtype=np.float32)
+    num_channels = moved.shape[-1]
     channel_min_stds = [1.0, 0.15, 0.08]
 
     for c in range(num_channels):
-        channel_slice = np.take(tensor, indices=c, axis=channel_axis)
+        # Kopia ciągła (jak dawniej np.take): ta sama kolejność sumowania w np.mean/np.std, wynik bit w bit.
+        channel_slice = np.ascontiguousarray(moved[..., c])
         mean = np.mean(channel_slice)
         std = np.std(channel_slice)
         min_std = channel_min_stds[c] if c < len(channel_min_stds) else eps
         eff_std = max(float(std), float(min_std), MIN_STD, eps)
-        normalized_channel = (channel_slice - mean) / eff_std
-        if channel_axis == -1 or channel_axis == tensor.ndim - 1:
-            norm_tensor[..., c] = normalized_channel
-        else:
-            norm_tensor[c, ...] = normalized_channel
+        norm_moved[..., c] = (channel_slice - mean) / eff_std
 
-    return norm_tensor
+    if not np.isfinite(norm_moved).all():
+        norm_moved = np.nan_to_num(norm_moved, nan=0.0, posinf=0.0, neginf=0.0)
+    return np.ascontiguousarray(np.moveaxis(norm_moved, -1, axis))
 
 
 def normalize_tensor_minmax(tensor: np.ndarray, channel_axis: int = -1, eps: float = 1e-6) -> np.ndarray:
@@ -193,6 +201,9 @@ def encode_audio_chunk(
     - (128, 259, 3) dla tensor_format="tf" (Channel-Last, format na dysku .npy)
     - (3, 128, 259) dla tensor_format="pytorch" (Channel-First)
     """
+    if int(sr) != TARGET_SR:
+        # Audyt L18: filtry Mel i liczba ramek (259) są policzone dla 22 050 Hz.
+        raise ValueError(f"encode_audio_chunk wymaga sr={TARGET_SR} Hz (ADR-001), otrzymano {sr}")
     target_samples = int(CHUNK_DURATION * sr)  # 66 150 próbek
     if len(y_chunk) < target_samples:
         y_chunk = loop_pad_with_crossfade(y_chunk, target_samples, sr=sr, crossfade_ms=CROSSFADE_MS)
@@ -322,8 +333,10 @@ def extract_recording_group_key(path: Path) -> str:
         fid = fs_match.group(1)
         return _SESSION_ID_CLUSTERS.get(fid, f"freesound_{fid}")
 
-    base = re.sub(r"(_part\d+|_load\d+|_loop_?\d+|_loop|_v\d+|_chunk\d+|_\d+)$", "", stem)
-    base = re.sub(r"(_mp3|_m4a)$", "", base)
+    # Audyt L16: przyrostek kodeka zdejmujemy PRZED przyrostkiem segmentacji, inaczej 'foo_part1_mp3'
+    # dawało 'foo_part' (reguła [a-z]{4,}\d$), a 'foo_part2' dawało 'foo'.
+    base = re.sub(r"(_mp3|_m4a)$", "", stem)
+    base = re.sub(r"(_part\d+|_load\d+|_loop_?\d+|_loop|_v\d+|_chunk\d+|_\d+)$", "", base)
     base = re.sub(r"([a-z]{4,})\d$", r"\1", base)
     return base
 
@@ -385,7 +398,7 @@ def split_files(
     Dzieli zbiór na poziomie grup fizycznych nagrań źródłowych (Group Split — Zero Data Leakage).
     Grupą jest fizyczny dysk z zatwierdzonej mapy (load_drive_map); drive_map={} wymusza grupowanie
     po kluczu nagrania (tylko testy na danych syntetycznych).
-    Pliki syntetyczne (synth_*, oe_*, github_hdds_*) kieruje wyłącznie do train, utrzymując validate i test
+    Pliki synth_* i oe_* (syntetyczne) oraz github_hdds_* (oryginalne nagrania HDDSynth) kieruje wyłącznie do train, utrzymując validate i test
     w 100% na autentycznych nagraniach. Gwarantuje globalną rozłączność kluczy grup.
     """
     drive_map = load_drive_map() if drive_map is None else drive_map
@@ -525,6 +538,34 @@ def manifest_split_files(split: str, categorized_dir: Path = INPUT_DIR, encoded_
     return [(Path(categorized_dir) / f["file"], f["class"]) for f in manifest["files"] if f["split"] == split]
 
 
+AUGMENTED_TRAIN_LABELS = ("scratching", "beeping")
+N_PITCH_VARIANTS = 2
+
+
+def output_name_prefixes(fpath: Path, label: str, is_train: bool) -> List[str]:
+    """Prefiksy nazw tensorów {prefiks}_chunkNNN.npy, które encode_file_to_dir zapisze dla danego nagrania."""
+    stem = Path(fpath).stem
+    prefixes = [stem]
+    if is_train and label in AUGMENTED_TRAIN_LABELS:
+        prefixes += [f"{stem}_v{i}" for i in range(1, N_PITCH_VARIANTS + 1)]
+    return prefixes
+
+
+def find_output_name_collisions(splits: Dict[str, List[Tuple[Path, str]]]) -> Dict[str, List[str]]:
+    """
+    Audyt L18: dwa różne nagrania, które w tym samym katalogu split/klasa dałyby te same nazwy
+    {stem}{_vN}_chunkNNN.npy (ten sam stem z innym rozszerzeniem lub podkatalogiem, albo stem równy
+    'inny_stem_v1' przy augmentacji), nadpisałyby sobie tensory. Zwraca {split/klasa/prefiks: [pliki]}.
+    """
+    owners: Dict[Tuple[str, str, str], List[str]] = {}
+    for split_name, file_tuples in splits.items():
+        is_train = split_name == "train"
+        for fpath, label in file_tuples:
+            for prefix in output_name_prefixes(fpath, label, is_train):
+                owners.setdefault((split_name, label, prefix), []).append(str(fpath))
+    return {"/".join(k): sorted(set(v)) for k, v in owners.items() if len(set(v)) > 1}
+
+
 def encode_file_to_dir(fpath: Path, label: str, out_class_dir: Path, is_train: bool) -> int:
     """
     Koduje jedno nagranie do tensorów .npy w out_class_dir i zwraca ich liczbę.
@@ -544,7 +585,7 @@ def encode_file_to_dir(fpath: Path, label: str, out_class_dir: Path, is_train: b
 
     # Augmentacja audio WYŁĄCZNIE w zbiorze treningowym dla klas mniejszościowych
     # (bez pitch_shift dla 'normal', aby zachować fizyczną dokładność częstotliwości RPM 90/120 Hz)
-    if is_train and label in ["scratching", "beeping"]:
+    if is_train and label in AUGMENTED_TRAIN_LABELS:
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
@@ -577,6 +618,9 @@ def process_dataset(
     assert_safe_output_dir(output_dir, input_dir)
     # Podział liczymy przed kasowaniem: błąd mapy dysków nie może zostawić pustego dataset_encoded/.
     splits = split_files(input_dir, ratios)
+    collisions = find_output_name_collisions(splits)
+    if collisions:
+        raise ValueError(f"Kolizje nazw tensorów .npy (nadpisałyby się): {collisions}")
     if output_dir.exists():
         shutil.rmtree(output_dir)
 

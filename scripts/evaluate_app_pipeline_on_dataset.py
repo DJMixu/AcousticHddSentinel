@@ -18,6 +18,12 @@ Cel ewaluacji:
    - False Positive Rate (FPR) na dyskach sprawnych i szumach tła
    - Wskaźnik wykrywania rotacji wrzeciona (5400 / 7200 RPM)
    - Liczba błędów surowego modelu naprawionych przez filtry DSP.
+
+Decyzja „PO DSP” to prawdziwa decyzja aplikacji dla okna (ml/app_parity.diagnose_chunk_app_parity):
+sourcePreGain + Auto-Gain boost, bramka ciszy na surowym RMS (przed wzmocnieniem), strażnik DSP
+zawsze (także przy wykrytej rotacji), clipping liczony na sygnale sprzed boosta, P(fault) >= 0.70.
+„BEZ DSP” to argmax/P(fault) surowego modelu na tym samym tensorze (po wzmocnieniu aplikacji).
+Okna z RMS < 0.002 są pomijane przez slice_waveform (jak przy budowie dataset_encoded).
 """
 
 import os
@@ -29,7 +35,6 @@ from typing import Dict, List, Tuple, Any
 
 import numpy as np
 import soundfile as sf
-import onnxruntime as ort
 from sklearn.metrics import classification_report, confusion_matrix, precision_recall_fscore_support
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -48,86 +53,46 @@ from ml.hdd_audio_encoder import (
     INPUT_DIR,
     OUTPUT_DIR as ENCODED_DIR,
 )
-from ml.rpm_harmonics_analyzer import analyze_frequency_peaks
 from ml.dsp_adversarial_guard import DSPAdversarialGuard
+from ml.app_parity import diagnose_chunk_app_parity, onnx_predictor
 
 CLASSES = ["beeping", "clicking", "normal", "scratching"]
 CHUNK_SAMPLES = int(CHUNK_DURATION * TARGET_SR)  # 66150 próbek
 
 
 class AppPipelineTester:
-    def __init__(self, model_path: Path):
+    def __init__(self, model_path: Path, source_pre_gain: float = 1.0):
         self.model_path = model_path
-        self.session = ort.InferenceSession(str(model_path), providers=["CPUExecutionProvider"])
+        self.predict = onnx_predictor(str(model_path))
         self.guard = DSPAdversarialGuard()
-        self.input_name = self.session.get_inputs()[0].name
-        print(f"[Init] Załadowano model ONNX: {model_path.name}")
+        self.source_pre_gain = float(source_pre_gain)
+        print(f"[Init] Załadowano model ONNX: {model_path.name} (sourcePreGain={self.source_pre_gain})")
 
     def evaluate_chunk(self, chunk: np.ndarray) -> Dict[str, Any]:
         """
-        Ocenia pojedynczy 3-sekundowy chunk audio dwiema metodami:
-        1. Surowy model ONNX (bez logiki DSP Guard / RPM)
-        2. Pełny potok aplikacji po użyciu DSP (Bramka ciszy + RPM Comb Filter + DSP Guard)
+        Ocenia pojedynczy 3-sekundowy chunk audio (surowy, przed jakimkolwiek wzmocnieniem):
+        1. Surowy model ONNX (bez strażnika DSP), na tensorze z przetworzonego sygnału aplikacji
+        2. Decyzja aplikacji dla okna (diagnose_chunk_app_parity)
         """
-        rms = float(np.sqrt(np.mean(chunk ** 2)))
-        
-        # 1. DSP Audio Preprocessing do tensora [3, 128, 259]
-        tensor = encode_audio_chunk(chunk, sr=TARGET_SR, tensor_format="pytorch")
-        tensor_in = np.expand_dims(tensor, axis=0).astype(np.float32)
-
-        # 2. Inferencja modelu ONNX
-        raw_probs = self.session.run(None, {self.input_name: tensor_in})[0][0].astype(np.float32)
-        raw_top_idx = int(np.argmax(raw_probs))
-        raw_pred_class = CLASSES[raw_top_idx]
-        raw_fault_prob = float(raw_probs[0] + raw_probs[1] + raw_probs[3])
-        raw_is_fault = (raw_fault_prob >= 0.70)
-
-        # 3. Potok DSP Aplikacji:
-        # A. Bramka ciszy ADR-001
-        if rms < 0.002:
-            dsp_probs = np.array([0.0, 0.0, 1.0, 0.0], dtype=np.float32)
-            dsp_pred_class = "normal"
-            dsp_is_fault = False
-            rpm_res = {"has_rotation": False, "detected_rpm": None, "has_stall_beep": False}
-            guard_reason = "ADR-001 Silence Gate (RMS < 0.002)"
-        else:
-            # B. Analizator częstotliwościowy RPM i Stall Beep
-            rpm_res = analyze_frequency_peaks(chunk, sr=TARGET_SR)
-
-            # C. Fizyczny strażnik DSP (identycznie jak w MainViewModel.java)
-            san_probs, guarded, guard_reason = self.guard.protect_and_sanitize_predictions(
-                raw_probs, tensor, waveform=chunk, rpm_result=rpm_res
-            )
-
-            # Normalizacja do sumy 1.0
-            total_p = np.sum(san_probs)
-            if total_p > 0:
-                dsp_probs = san_probs / total_p
-            else:
-                dsp_probs = np.array([0.0, 0.0, 1.0, 0.0], dtype=np.float32)
-
-            # P(fault) = beeping + clicking + scratching (zgodnie z ADR-002 i MainViewModel)
-            dsp_fault_prob = float(dsp_probs[0] + dsp_probs[1] + dsp_probs[3])
-            dsp_is_fault = (dsp_fault_prob >= 0.70)
-
-            if dsp_is_fault:
-                fault_indices = [0, 1, 3]  # beeping, clicking, scratching
-                best_fault_idx = fault_indices[int(np.argmax([dsp_probs[i] for i in fault_indices]))]
-                dsp_pred_class = CLASSES[best_fault_idx]
-            else:
-                dsp_pred_class = "normal"
-
+        res = diagnose_chunk_app_parity(
+            np.asarray(chunk, dtype=np.float32), self.predict,
+            source_pre_gain=self.source_pre_gain, guard=self.guard, sr=TARGET_SR,
+        )
+        raw_probs = np.array([res["raw_probabilities"][c] for c in CLASSES], dtype=np.float32)
+        dsp_probs = np.array([res["sanitized_probabilities"][c] for c in CLASSES], dtype=np.float32)
+        raw_fault_prob = float(np.float32(raw_probs[0] + raw_probs[1] + raw_probs[3]))
         return {
-            "rms": rms,
-            "raw_pred_class": raw_pred_class,
+            "rms": res["raw_rms"],
+            "raw_pred_class": CLASSES[int(np.argmax(raw_probs))],
             "raw_probs": raw_probs,
-            "raw_is_fault": raw_is_fault,
-            "dsp_pred_class": dsp_pred_class,
+            "raw_is_fault": raw_fault_prob >= 0.70,
+            "dsp_pred_class": res["dominant_class"],
             "dsp_probs": dsp_probs,
-            "dsp_is_fault": dsp_is_fault,
-            "rpm_detected": rpm_res.get("detected_rpm"),
-            "has_rotation": rpm_res.get("has_rotation", False),
-            "guard_reason": guard_reason
+            "dsp_is_fault": res["is_fault_window"],
+            "rpm_detected": res["rpm_detected"],
+            "has_rotation": res["has_rotation"],
+            "silence_gate": res["silence_gate"],
+            "guard_reason": res["guard_reason"],
         }
 
 
@@ -155,16 +120,20 @@ def load_manifest_splits(model_path: Path, categorized_dir: Path, encoded_dir: P
             for s in ("train", "validate", "test")}
 
 
-def run_full_evaluation(encoded_dir: Path = ENCODED_DIR, allow_legacy_split: bool = False):
+def run_full_evaluation(encoded_dir: Path = ENCODED_DIR, allow_legacy_split: bool = False,
+                        onnx_path: Path = None, output_dir: Path = None, source_pre_gain: float = 1.0):
     print("=" * 80)
     print("PEŁNY TEST EWALUACYJNY POTOKU APLIKACJI I MODELU (Z DSP vs BEZ DSP)")
     print("=" * 80)
 
     # 1. Sprawdzenie modelu
-    model_path = PROJECT_ROOT / "exported_models" / "best_hdd_cnn_model.onnx"
-    if not model_path.exists():
-        model_path = PROJECT_ROOT / "exported_models" / "best_hdd_cnn_model_int8.onnx"
-    tester = AppPipelineTester(model_path)
+    if onnx_path is not None:
+        model_path = Path(onnx_path)
+    else:
+        model_path = PROJECT_ROOT / "exported_models" / "best_hdd_cnn_model.onnx"
+        if not model_path.exists():
+            model_path = PROJECT_ROOT / "exported_models" / "best_hdd_cnn_model_int8.onnx"
+    tester = AppPipelineTester(model_path, source_pre_gain=source_pre_gain)
 
     # 2. Podział plików źródłowych (Zero Data Leakage)
     print("\n[Krok 1] Przygotowanie podziału plików źródłowych ADR-001...")
@@ -428,7 +397,14 @@ def run_full_evaluation(encoded_dir: Path = ENCODED_DIR, allow_legacy_split: boo
     print(f"Fałszywe alarmy awarii PO UŻYCIU DSP:          {amb_dsp_false_alarms} (FPR: {amb_dsp_fpr:.2f}%)")
 
     # Zapis raportu do JSON
-    report_file = PROJECT_ROOT / "training_output" / "evaluation_with_vs_without_dsp.json"
+    out_dir = Path(output_dir) if output_dir is not None else PROJECT_ROOT / "training_output"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    report_file = out_dir / "evaluation_with_vs_without_dsp.json"
+    results_summary["pipeline"] = {
+        "decision": "ml.app_parity.diagnose_chunk_app_parity",
+        "onnx": str(model_path),
+        "source_pre_gain": float(source_pre_gain),
+    }
     results_summary["real_drives_study"] = {
         "total_windows": study_total_windows,
         "raw_fpr": study_raw_fpr,
@@ -455,5 +431,12 @@ if __name__ == "__main__":
     _ap.add_argument("--encoded-dir", default=str(ENCODED_DIR), help="Katalog z split_manifest.json")
     _ap.add_argument("--allow-legacy-split", action="store_true",
                      help="Zezwól na model bez split_manifest_sha256 (validate/test mogą zawierać nagrania treningowe)")
+    _ap.add_argument("--onnx", default=None,
+                     help="Model ONNX (domyślnie exported_models/best_hdd_cnn_model.onnx, aplikacja ładuje INT8)")
+    _ap.add_argument("--output-dir", default=None, help="Katalog raportu JSON (domyślnie training_output/)")
+    _ap.add_argument("--source-pre-gain", type=float, default=1.0,
+                     help="sourcePreGain aplikacji (1.0; RAW_MIC 4.0; UNPROCESSED 8.0)")
     _args = _ap.parse_args()
-    run_full_evaluation(encoded_dir=Path(_args.encoded_dir), allow_legacy_split=_args.allow_legacy_split)
+    run_full_evaluation(encoded_dir=Path(_args.encoded_dir), allow_legacy_split=_args.allow_legacy_split,
+                        onnx_path=_args.onnx, output_dir=_args.output_dir,
+                        source_pre_gain=_args.source_pre_gain)

@@ -2,6 +2,7 @@ package com.acoustichddsentinel.ui;
 
 import android.app.Activity;
 import android.content.Context;
+import android.content.res.ColorStateList;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.os.Handler;
@@ -159,21 +160,46 @@ public class DiagnosticAdapter extends RecyclerView.Adapter<DiagnosticAdapter.Vi
             holder.tvConfidence.setVisibility(View.GONE);
         } else {
             holder.tvConfidence.setVisibility(View.VISIBLE);
-            holder.tvConfidence.setText(String.format(Locale.US, "%.1f%%", item.getConfidence() * 100.0f));
+            holder.tvConfidence.setText(String.format(Locale.US, "• pewność %.0f%%", item.getConfidence() * 100.0f));
         }
 
+        int verdictColorRes;
+        int chipBgRes;
+        int chipTextRes;
+        int iconRes;
+        String detail;
         if (item.hasAnomaly()) {
-            holder.tvBadge.setText(item.getPredictedClass().toUpperCase(Locale.US));
-            holder.tvBadge.setBackground(ContextCompat.getDrawable(context, R.drawable.bg_badge_anomaly));
-            holder.tvBadge.setTextColor(ContextCompat.getColor(context, R.color.status_fault_text));
+            verdictColorRes = R.color.verdict_fault;
+            chipBgRes = R.drawable.bg_chip_fault;
+            chipTextRes = R.string.chip_fault;
+            iconRes = R.drawable.ic_warning;
+            detail = faultTypeLabel(context, item.getPredictedClass());
         } else if (isAmbient) {
-            holder.tvBadge.setText("SZUM TŁA / BRAK DYSKU");
-            holder.tvBadge.setBackground(ContextCompat.getDrawable(context, R.drawable.badge_ambient_background));
-            holder.tvBadge.setTextColor(ContextCompat.getColor(context, R.color.status_ambient_text));
+            verdictColorRes = R.color.verdict_ambient;
+            chipBgRes = R.drawable.bg_chip_ambient;
+            chipTextRes = R.string.chip_ambient;
+            iconRes = R.drawable.ic_info;
+            detail = context.getString(R.string.history_ambient_detail);
         } else {
-            holder.tvBadge.setText("SPRAWNY");
-            holder.tvBadge.setBackground(ContextCompat.getDrawable(context, R.drawable.bg_badge_normal));
-            holder.tvBadge.setTextColor(ContextCompat.getColor(context, R.color.status_normal_text));
+            verdictColorRes = R.color.verdict_normal;
+            chipBgRes = R.drawable.bg_chip_normal;
+            chipTextRes = R.string.chip_normal;
+            iconRes = R.drawable.ic_check_circle;
+            detail = context.getString(R.string.verdict_normal_subtitle);
+        }
+        int verdictColor = ContextCompat.getColor(context, verdictColorRes);
+        holder.tvBadge.setText(chipTextRes);
+        holder.tvBadge.setBackground(ContextCompat.getDrawable(context, chipBgRes));
+        holder.tvBadge.setTextColor(ContextCompat.getColor(context, R.color.verdict_on));
+        if (holder.viewStripe != null) {
+            holder.viewStripe.setBackgroundColor(verdictColor);
+        }
+        if (holder.ivIcon != null) {
+            holder.ivIcon.setImageResource(iconRes);
+            holder.ivIcon.setImageTintList(ColorStateList.valueOf(verdictColor));
+        }
+        if (holder.tvVerdictDetail != null) {
+            holder.tvVerdictDetail.setText(detail);
         }
 
         // Konfiguracja przycisku odtwarzania audio WAV (bez File.exists() na wątku UI - H11)
@@ -249,10 +275,10 @@ public class DiagnosticAdapter extends RecyclerView.Adapter<DiagnosticAdapter.Vi
         holder.tvDuration.setText(String.format(Locale.US, "Czas: %.1fs", item.getScanDurationS()));
         holder.tvPeakRms.setText(String.format(Locale.US, "RMS: %.3f", item.getPeakRms()));
 
-        holder.tvProbNormal.setText(String.format(Locale.US, "Normal: %.0f%%", item.getProbNormal() * 100.0f));
-        holder.tvProbClicking.setText(String.format(Locale.US, "Click: %.0f%%", item.getProbClicking() * 100.0f));
-        holder.tvProbBeeping.setText(String.format(Locale.US, "Beep: %.0f%%", item.getProbBeeping() * 100.0f));
-        holder.tvProbScratching.setText(String.format(Locale.US, "Scratch: %.0f%%", item.getProbScratching() * 100.0f));
+        holder.tvProbNormal.setText(String.format(Locale.US, "Sprawny: %.0f%%", item.getProbNormal() * 100.0f));
+        holder.tvProbClicking.setText(String.format(Locale.US, "Klikanie: %.0f%%", item.getProbClicking() * 100.0f));
+        holder.tvProbBeeping.setText(String.format(Locale.US, "Piszczenie: %.0f%%", item.getProbBeeping() * 100.0f));
+        holder.tvProbScratching.setText(String.format(Locale.US, "Tarcie: %.0f%%", item.getProbScratching() * 100.0f));
 
         if (item.getRecommendation() != null && !item.getRecommendation().trim().isEmpty()) {
             holder.tvRecommendation.setVisibility(View.VISIBLE);
@@ -367,6 +393,18 @@ public class DiagnosticAdapter extends RecyclerView.Adapter<DiagnosticAdapter.Vi
         }
     }
 
+    private static String faultTypeLabel(Context context, @Nullable String rawClass) {
+        if (rawClass == null) {
+            return context.getString(R.string.fault_unknown);
+        }
+        switch (rawClass.toLowerCase(Locale.US)) {
+            case "clicking": return context.getString(R.string.fault_clicking);
+            case "beeping": return context.getString(R.string.fault_beeping);
+            case "scratching": return context.getString(R.string.fault_scratching);
+            default: return context.getString(R.string.fault_unknown);
+        }
+    }
+
     int findPositionByAudioPath(@Nullable String filePath) {
         if (filePath == null) {
             return RecyclerView.NO_POSITION;
@@ -431,6 +469,9 @@ public class DiagnosticAdapter extends RecyclerView.Adapter<DiagnosticAdapter.Vi
         final TextView tvDate;
         final TextView tvConfidence;
         final TextView tvBadge;
+        final View viewStripe;
+        final ImageView ivIcon;
+        final TextView tvVerdictDetail;
         final ImageButton btnPlayAudio;
         final ImageButton btnDelete;
 
@@ -453,6 +494,9 @@ public class DiagnosticAdapter extends RecyclerView.Adapter<DiagnosticAdapter.Vi
             tvDate = itemView.findViewById(R.id.tvHistoryDate);
             tvConfidence = itemView.findViewById(R.id.tvHistoryConfidence);
             tvBadge = itemView.findViewById(R.id.tvHistoryBadge);
+            viewStripe = itemView.findViewById(R.id.viewHistoryStripe);
+            ivIcon = itemView.findViewById(R.id.ivHistoryIcon);
+            tvVerdictDetail = itemView.findViewById(R.id.tvHistoryVerdictDetail);
             btnPlayAudio = itemView.findViewById(R.id.btnHistoryPlayAudio);
             btnDelete = itemView.findViewById(R.id.btnHistoryDelete);
 

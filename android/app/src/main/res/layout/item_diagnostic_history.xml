@@ -9,7 +9,7 @@
     android:focusable="true"
     android:foreground="?attr/selectableItemBackground"
     app:cardBackgroundColor="@color/surface"
-    app:cardCornerRadius="12dp"
+    app:cardCornerRadius="14dp"
     app:cardElevation="1dp"
     app:strokeColor="@color/card_stroke"
     app:strokeWidth="1dp">
@@ -19,37 +19,78 @@
         android:layout_height="wrap_content"
         android:orientation="vertical">
 
-        <!-- Główny wiersz elementu historii -->
+        <!-- Główny wiersz elementu historii: kolorowy pasek werdyktu + ikona + opis + chip -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:gravity="center_vertical"
-            android:orientation="horizontal"
-            android:padding="12dp">
+            android:orientation="horizontal">
+
+            <View
+                android:id="@+id/viewHistoryStripe"
+                android:layout_width="6dp"
+                android:layout_height="match_parent"
+                android:background="@color/verdict_normal" />
+
+            <ImageView
+                android:id="@+id/ivHistoryIcon"
+                android:layout_width="30dp"
+                android:layout_height="30dp"
+                android:layout_marginStart="12dp"
+                android:contentDescription="@null"
+                android:src="@drawable/ic_check_circle" />
 
             <!-- Kolumna informacyjna o dysku -->
             <LinearLayout
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
-                android:layout_marginEnd="8dp"
+                android:layout_marginStart="12dp"
+                android:layout_marginEnd="4dp"
                 android:layout_weight="1"
-                android:orientation="vertical">
+                android:orientation="vertical"
+                android:paddingVertical="12dp">
 
                 <TextView
-                    android:id="@+id/tvHistoryHddName"
+                    android:id="@+id/tvHistoryBadge"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:background="@drawable/bg_chip_normal"
+                    android:ellipsize="end"
+                    android:maxLines="1"
+                    android:paddingHorizontal="10dp"
+                    android:paddingVertical="3dp"
+                    android:text="@string/chip_normal"
+                    android:textColor="@color/verdict_on"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/tvHistoryVerdictDetail"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
                     android:ellipsize="end"
                     android:singleLine="true"
                     android:textColor="@color/text_primary"
                     android:textSize="15sp"
                     android:textStyle="bold"
+                    tools:text="Klikanie głowic" />
+
+                <TextView
+                    android:id="@+id/tvHistoryHddName"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="1dp"
+                    android:ellipsize="end"
+                    android:singleLine="true"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="13sp"
                     tools:text="HDD WDC WD10EZEX" />
 
                 <LinearLayout
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="3dp"
+                    android:layout_marginTop="1dp"
                     android:gravity="center_vertical"
                     android:orientation="horizontal">
 
@@ -64,48 +105,23 @@
                         tools:text="11.11.2026 23:45" />
 
                     <TextView
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:paddingHorizontal="4dp"
-                        android:text="•"
-                        android:textColor="@color/text_secondary"
-                        android:textSize="12sp" />
-
-                    <TextView
                         android:id="@+id/tvHistoryConfidence"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
+                        android:layout_marginStart="6dp"
                         android:ellipsize="end"
                         android:singleLine="true"
                         android:textColor="@color/text_secondary"
                         android:textSize="12sp"
-                        tools:text="98.4%" />
+                        tools:text="• pewność 98%" />
                 </LinearLayout>
             </LinearLayout>
-
-            <!-- Badge statusu -->
-            <TextView
-                android:id="@+id/tvHistoryBadge"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:background="@drawable/bg_badge_normal"
-                android:ellipsize="end"
-                android:gravity="center"
-                android:maxWidth="120dp"
-                android:maxLines="1"
-                android:paddingHorizontal="8dp"
-                android:paddingVertical="4dp"
-                android:text="SPRAWNY"
-                android:textColor="@color/status_normal_text"
-                android:textSize="11sp"
-                android:textStyle="bold" />
 
             <!-- Przycisk odtwarzania nagrania audio WAV -->
             <ImageButton
                 android:id="@+id/btnHistoryPlayAudio"
                 android:layout_width="48dp"
                 android:layout_height="48dp"
-                android:layout_marginStart="4dp"
                 android:background="?attr/selectableItemBackgroundBorderless"
                 android:contentDescription="Odtwórz nagranie dźwięku HDD"
                 android:src="@drawable/ic_audio_play"
@@ -118,7 +134,7 @@
                 android:id="@+id/btnHistoryDelete"
                 android:layout_width="48dp"
                 android:layout_height="48dp"
-                android:layout_marginStart="2dp"
+                android:layout_marginEnd="4dp"
                 android:background="?attr/selectableItemBackgroundBorderless"
                 android:contentDescription="Usuń wpis"
                 android:src="@android:drawable/ic_menu_delete"
@@ -183,7 +199,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="6dp"
-                android:text="Rozkład klas AI (2D CNN):"
+                android:text="Szczegóły techniczne • średni rozkład klas:"
                 android:textColor="@color/text_primary"
                 android:textSize="11sp"
                 android:textStyle="bold" />
@@ -250,7 +266,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="8dp"
-                android:text="Spektrogram akustyczny Mel (Inferno):"
+                android:text="@string/label_spectrogram"
                 android:textColor="@color/text_primary"
                 android:textSize="11sp"
                 android:textStyle="bold" />
@@ -294,7 +310,7 @@
                     android:minWidth="48dp"
                     android:minHeight="48dp"
                     android:paddingHorizontal="8dp"
-                    android:text="Zapisz w Galerii"
+                    android:text="@string/btn_save_gallery"
                     android:textColor="@color/accent"
                     android:textSize="12sp"
                     app:icon="@android:drawable/ic_menu_save"

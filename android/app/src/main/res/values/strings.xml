@@ -47,4 +47,52 @@
     <string name="desc_open_drawer">Otwórz menu nawigacyjne</string>
     <string name="desc_audio_play">Odtwórz nagranie</string>
     <string name="desc_audio_stop">Zatrzymaj odtwarzanie</string>
+    <!-- Ekran wyniku (prezentacja werdyktu) -->
+    <string name="verdict_fault">DYSK USZKODZONY</string>
+    <string name="verdict_normal">DYSK SPRAWNY</string>
+    <string name="verdict_ambient">BRAK DYSKU / SZUM TŁA</string>
+    <string name="verdict_fault_type_fmt">Typ usterki: %1$s</string>
+    <string name="verdict_normal_subtitle">Profil akustyczny prawidłowy</string>
+    <string name="verdict_ambient_subtitle">Nie wykryto pracy dysku twardego</string>
+    <string name="fault_clicking">Klikanie głowic</string>
+    <string name="fault_scratching">Tarcie / drapanie głowic</string>
+    <string name="fault_beeping">Piszczenie (beeping)</string>
+    <string name="fault_unknown">Nieznana usterka mechaniczna</string>
+    <string name="confidence_fault">Pewność awarii</string>
+    <string name="confidence_normal">Pewność: dysk sprawny</string>
+    <string name="advice_fault">Natychmiast zrób kopię zapasową danych i wymień dysk.</string>
+    <string name="advice_normal">Nie wykryto oznak uszkodzenia mechanicznego.</string>
+    <string name="advice_ambient">Zbliż telefon do pracującego dysku i powtórz badanie.</string>
+    <string name="advice_short_scan_suffix"> Pomiar skrócony – dla pewności powtórz pełne badanie.</string>
+    <string name="title_prob_chart">Średni rozkład z okien analizy</string>
+    <string name="prob_label_normal">Sprawny</string>
+    <string name="prob_label_clicking">Klikanie głowic</string>
+    <string name="prob_label_beeping">Piszczenie (beeping)</string>
+    <string name="prob_label_scratching">Tarcie / drapanie</string>
+    <string name="title_tech_details">Szczegóły techniczne</string>
+    <string name="title_advanced_settings">Ustawienia zaawansowane</string>
+    <string name="label_spectrogram">Spektrogram Mel (reprezentatywne okno)</string>
+    <string name="btn_save_gallery">Zapisz w Galerii</string>
+    <string name="btn_scan_again">Zbadaj ponownie</string>
+
+    <!-- Nasłuch na żywo -->
+    <string name="hero_hint_idle">Stuknij, aby rozpocząć badanie</string>
+    <string name="hero_hint_recording">Słucham… stuknij, aby zakończyć</string>
+    <string name="hero_hint_processing">Analiza AI…</string>
+    <string name="hero_hint_again">Stuknij, aby zbadać ponownie</string>
+    <string name="hero_hint_error">Stuknij, aby spróbować ponownie</string>
+    <string name="label_signal_level">Poziom sygnału</string>
+    <string name="level_too_quiet">Za cicho – zbliż telefon</string>
+    <string name="level_good">Dobry poziom</string>
+    <string name="level_loud">Bardzo głośno</string>
+    <string name="window_progress_fmt">Okno %1$d/5</string>
+    <string name="elapsed_fmt">%1$.1f s / %2$.0f s</string>
+    <string name="processing_title">Analiza AI</string>
+    <string name="processing_subtitle">Klasyfikacja sieci CNN</string>
+
+    <!-- Historia -->
+    <string name="chip_fault">USZKODZONY</string>
+    <string name="chip_normal">SPRAWNY</string>
+    <string name="chip_ambient">BRAK DYSKU</string>
+    <string name="history_ambient_detail">Szum tła / brak dysku</string>
 </resources>

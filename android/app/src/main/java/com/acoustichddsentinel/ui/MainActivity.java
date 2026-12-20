@@ -5,12 +5,14 @@ import android.animation.AnimatorSet;
 import android.animation.ObjectAnimator;
 import android.animation.ValueAnimator;
 import android.content.pm.PackageManager;
+import android.content.res.ColorStateList;
 import android.graphics.Bitmap;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.view.View;
 import android.view.animation.DecelerateInterpolator;
+import android.view.animation.OvershootInterpolator;
 import android.widget.Toast;
 
 import androidx.activity.OnBackPressedCallback;
@@ -48,6 +50,8 @@ public class MainActivity extends AppCompatActivity {
     private MainViewModel viewModel;
     private DiagnosticAdapter adapter;
     private AudioPlaybackHelper playbackHelper;
+    private DiagnosticUiState.Status lastRenderedStatus;
+    private boolean heroShowsStop = false;
 
     private final ActivityResultLauncher<String> requestPermissionLauncher =
             registerForActivityResult(new ActivityResultContracts.RequestPermission(), isGranted -> {
@@ -87,6 +91,13 @@ public class MainActivity extends AppCompatActivity {
     private void setupViews() {
         // Interakcja jednym dotknięciem - pojedynczy przycisk Hero
         binding.btnHeroRadar.setOnClickListener(v -> handleHeroClick());
+        binding.btnScanAgain.setOnClickListener(v -> handleHeroClick());
+
+        // Zwijane sekcje: ustawienia zaawansowane i szczegóły techniczne wyniku
+        binding.btnToggleAdvanced.setOnClickListener(v ->
+                toggleSection(binding.layoutAdvancedSettings, binding.btnToggleAdvanced));
+        binding.btnToggleTechDetails.setOnClickListener(v ->
+                toggleSection(binding.layoutTechDetails, binding.btnToggleTechDetails));
 
         // Przycisk czyszczenia historii
         binding.btnClearHistory.setOnClickListener(v -> showClearHistoryConfirmationDialog());
@@ -275,8 +286,8 @@ public class MainActivity extends AppCompatActivity {
 
     private void startPulseAnimation() {
         if (pulseAnimatorSet == null) {
-            ObjectAnimator scaleX = ObjectAnimator.ofFloat(binding.viewPulseRing, View.SCALE_X, 1.0f, 1.25f);
-            ObjectAnimator scaleY = ObjectAnimator.ofFloat(binding.viewPulseRing, View.SCALE_Y, 1.0f, 1.25f);
+            ObjectAnimator scaleX = ObjectAnimator.ofFloat(binding.viewPulseRing, View.SCALE_X, 1.0f, 1.35f);
+            ObjectAnimator scaleY = ObjectAnimator.ofFloat(binding.viewPulseRing, View.SCALE_Y, 1.0f, 1.35f);
             ObjectAnimator alpha = ObjectAnimator.ofFloat(binding.viewPulseRing, View.ALPHA, 0.75f, 0.0f);
 
             scaleX.setRepeatCount(ValueAnimator.INFINITE);
@@ -320,31 +331,38 @@ public class MainActivity extends AppCompatActivity {
         binding.btnModelLegacy.setEnabled(!isBusy);
         binding.btnModelAlternative.setEnabled(!isBusy && alternativeModelAvailable);
         binding.switchRawAudio.setEnabled(!isBusy);
+        binding.etHddName.setEnabled(!isBusy);
 
-        if (state.getStatus() == DiagnosticUiState.Status.RECORDING) {
-            getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        } else {
-            getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        DiagnosticUiState.Status previousStatus = lastRenderedStatus;
+        lastRenderedStatus = state.getStatus();
+        if (state.getStatus() != DiagnosticUiState.Status.ERROR) {
+            binding.tvErrorBanner.setVisibility(View.GONE);
         }
 
         switch (state.getStatus()) {
             case IDLE:
                 stopPulseAnimation();
-                binding.btnHeroRadar.setEnabled(true);
-                binding.tvHeroHint.setText("Stuknij, aby zbadać stan HDD");
+                setHeroMode(false, true);
+                binding.tvHeroHint.setText(R.string.hero_hint_idle);
                 binding.layoutProgressSection.setVisibility(View.GONE);
                 binding.progressBarAudio.setIndeterminate(false);
                 binding.progressBarAudio.setProgress(0);
-                binding.progressBarMicLevel.setProgress(0);
-                binding.tvRecordingStatus.setText("Gotowy do badania (Tryb Adaptacyjny)");
+                binding.levelMeter.reset();
+                binding.tvRecordingStatus.setText(R.string.status_idle);
                 break;
 
-            case RECORDING:
+            case RECORDING: {
                 binding.cardResult.setVisibility(View.GONE);
+                if (previousStatus != DiagnosticUiState.Status.RECORDING) {
+                    binding.levelMeter.reset();
+                    // Panel nasłuchu (okno n/5, poziom sygnału) zawsze widoczny na starcie badania
+                    binding.nestedScrollView.smoothScrollTo(0, 0);
+                }
                 startPulseAnimation();
-                binding.btnHeroRadar.setEnabled(true);
-                binding.tvHeroHint.setText("Trwa badanie akustyczne HDD...");
+                setHeroMode(true, true);
+                binding.tvHeroHint.setText(R.string.hero_hint_recording);
                 binding.layoutProgressSection.setVisibility(View.VISIBLE);
+                binding.levelMeter.setVisibility(View.VISIBLE);
                 binding.progressBarAudio.setIndeterminate(false);
 
                 int elapsedMs = state.getRecordingElapsedMs();
@@ -352,84 +370,111 @@ public class MainActivity extends AppCompatActivity {
                 int progress = totalMs > 0 ? Math.min(100, (elapsedMs * 100) / totalMs) : 0;
                 binding.progressBarAudio.setProgress(progress, true);
 
-                // Czas badania
-                binding.tvProgressTime.setText(String.format(Locale.US, "Czas: %.1f s / %.1f s", elapsedMs / 1000.0f, totalMs / 1000.0f));
+                binding.tvProgressTime.setText(getString(R.string.elapsed_fmt, elapsedMs / 1000.0f, totalMs / 1000.0f));
 
-                // Faza okna analitycznego
+                // Numer okna analitycznego (okna 3.0 s co 1.5 s: 3.0 / 4.5 / 6.0 / 7.5 / 9.0 s)
+                int windowNo;
                 if (elapsedMs < 3000) {
-                    int pct3s = (elapsedMs * 100) / 3000;
-                    binding.tvProgressWindow.setText(String.format(Locale.US, "Okno 1/5 • Wymagane min. 3.0s (%d%%)", pct3s));
+                    windowNo = 1;
                 } else if (elapsedMs < 4500) {
-                    binding.tvProgressWindow.setText("Okno 2/5 • Weryfikacja spójności");
+                    windowNo = 2;
                 } else if (elapsedMs < 6000) {
-                    binding.tvProgressWindow.setText("Okno 3/5 • Potwierdzenie profilu");
+                    windowNo = 3;
                 } else if (elapsedMs < 7500) {
-                    binding.tvProgressWindow.setText("Okno 4/5 • Konsensus wielookienkowy");
+                    windowNo = 4;
                 } else {
-                    binding.tvProgressWindow.setText("Okno 5/5 • Maksymalny czas");
+                    windowNo = 5;
                 }
+                binding.tvProgressWindow.setText(getString(R.string.window_progress_fmt, windowNo));
 
-                // Poziom sygnału mikrofonu na żywo (VU Meter)
+                // Poziom sygnału mikrofonu na żywo (to samo mapowanie co dawny VU meter)
                 float rms = state.getRecordingRms();
-                int micPercent = (int) Math.min(100f, Math.max(0f, (float) (Math.sqrt(Math.max(0f, rms)) * 260.0f)));
-                binding.progressBarMicLevel.setProgress(micPercent, true);
+                float level = (float) Math.min(1.0, Math.sqrt(Math.max(0f, rms)) * 2.6);
+                binding.levelMeter.push(level);
 
+                int levelColor;
                 if (rms < DspConstants.RMS_MIN_BOOSTABLE_THRESHOLD) {
-                    binding.tvMicLevelLabel.setText("Zbyt cicho • zbliż telefon do HDD");
-                    binding.tvMicLevelLabel.setTextColor(ContextCompat.getColor(this, R.color.status_warning_text));
+                    binding.tvMicLevelLabel.setText(R.string.level_too_quiet);
+                    levelColor = ContextCompat.getColor(this, R.color.status_warning_text);
                 } else if (rms < 0.25f) {
-                    binding.tvMicLevelLabel.setText(String.format(Locale.US, "Optymalny (RMS: %.4f)", rms));
-                    binding.tvMicLevelLabel.setTextColor(ContextCompat.getColor(this, R.color.status_normal_text));
+                    binding.tvMicLevelLabel.setText(R.string.level_good);
+                    levelColor = ContextCompat.getColor(this, R.color.status_normal_text);
                 } else {
-                    binding.tvMicLevelLabel.setText(String.format(Locale.US, "Bardzo głośny (RMS: %.3f)", rms));
-                    binding.tvMicLevelLabel.setTextColor(ContextCompat.getColor(this, R.color.status_danger_text));
+                    binding.tvMicLevelLabel.setText(R.string.level_loud);
+                    levelColor = ContextCompat.getColor(this, R.color.status_danger_text);
                 }
+                binding.tvMicLevelLabel.setTextColor(levelColor);
+                binding.levelMeter.setBarColor(rms < DspConstants.RMS_MIN_BOOSTABLE_THRESHOLD
+                        ? levelColor : ContextCompat.getColor(this, R.color.accent));
 
                 if (state.getStatusMessage() != null) {
                     binding.tvRecordingStatus.setText(state.getStatusMessage());
                 }
                 break;
+            }
 
             case PROCESSING:
                 binding.cardResult.setVisibility(View.GONE);
                 stopPulseAnimation();
-                binding.btnHeroRadar.setEnabled(false);
-                binding.tvHeroHint.setText("Analizowanie sygnatury akustycznej...");
+                setHeroMode(false, false);
+                binding.tvHeroHint.setText(R.string.hero_hint_processing);
                 binding.layoutProgressSection.setVisibility(View.VISIBLE);
-                binding.tvProgressTime.setText("Przetwarzanie AI...");
-                binding.tvProgressWindow.setText("Klasyfikacja 2D CNN");
+                binding.tvProgressWindow.setText(R.string.processing_title);
+                binding.tvProgressTime.setText("");
                 binding.progressBarAudio.setIndeterminate(true);
-                binding.progressBarMicLevel.setProgress(100);
-                binding.tvMicLevelLabel.setText("DSP & ONNX");
+                binding.levelMeter.setVisibility(View.GONE);
+                binding.tvMicLevelLabel.setText(R.string.processing_subtitle);
                 binding.tvMicLevelLabel.setTextColor(ContextCompat.getColor(this, R.color.accent));
-                binding.tvRecordingStatus.setText(state.getStatusMessage());
+                binding.tvRecordingStatus.setText(state.getStatusMessage() != null
+                        ? state.getStatusMessage().replace(" (Early Stopping)", "")
+                        : "");
                 break;
 
             case SUCCESS:
                 stopPulseAnimation();
-                binding.btnHeroRadar.setEnabled(true);
-                binding.tvHeroHint.setText("Stuknij, aby zbadać ponownie");
+                setHeroMode(false, true);
+                binding.tvHeroHint.setText(R.string.hero_hint_again);
                 binding.layoutProgressSection.setVisibility(View.GONE);
                 binding.progressBarAudio.setIndeterminate(false);
-                binding.tvRecordingStatus.setText("Diagnoza zakończona pomyślnie.");
+                binding.levelMeter.setVisibility(View.VISIBLE);
+                binding.tvRecordingStatus.setText(R.string.status_ready);
 
-                renderSuccessCard(state);
+                renderSuccessCard(state, previousStatus != DiagnosticUiState.Status.SUCCESS);
                 break;
 
             case ERROR:
                 stopPulseAnimation();
-                binding.btnHeroRadar.setEnabled(true);
-                binding.tvHeroHint.setText("Stuknij, aby spróbować ponownie");
+                setHeroMode(false, true);
+                binding.tvHeroHint.setText(R.string.hero_hint_error);
                 binding.layoutProgressSection.setVisibility(View.GONE);
                 binding.progressBarAudio.setIndeterminate(false);
+                binding.levelMeter.setVisibility(View.VISIBLE);
                 binding.tvRecordingStatus.setText("Błąd: " + state.getErrorMessage());
-
-                Toast.makeText(this, state.getErrorMessage(), Toast.LENGTH_LONG).show();
+                // Na banerze bez liczb RMS (pełny komunikat zostaje w tvRecordingStatus)
+                String bannerMsg = state.getErrorMessage() != null
+                        ? state.getErrorMessage().replaceAll("\\s*\\(RMS:[^)]*\\)", "")
+                        : "";
+                binding.tvErrorBanner.setText(bannerMsg);
+                binding.tvErrorBanner.setVisibility(View.VISIBLE);
                 break;
         }
     }
 
-    private void renderSuccessCard(DiagnosticUiState state) {
+    /** Przełącza wygląd przycisku Hero: mikrofon (start) / czerwony stop (nasłuch). */
+    private void setHeroMode(boolean recording, boolean enabled) {
+        binding.btnHeroRadar.setEnabled(enabled);
+        binding.btnHeroRadar.setAlpha(enabled ? 1.0f : 0.45f);
+        if (recording == heroShowsStop) {
+            return;
+        }
+        heroShowsStop = recording;
+        binding.btnHeroRadar.setBackgroundResource(recording ? R.drawable.bg_radar_button_stop : R.drawable.bg_radar_button);
+        binding.btnHeroRadar.setImageResource(recording ? R.drawable.ic_audio_stop : R.drawable.ic_mic_radar);
+        binding.btnHeroRadar.setImageTintList(ColorStateList.valueOf(ContextCompat.getColor(this, R.color.text_primary)));
+        binding.btnHeroRadar.setContentDescription(getString(recording ? R.string.hero_hint_recording : R.string.hero_hint_idle));
+    }
+
+    private void renderSuccessCard(DiagnosticUiState state, boolean animate) {
         DiagnosticModel model = state.getCompletedDiagnostic();
         ClassificationResult result = state.getClassificationResult();
 
@@ -438,54 +483,77 @@ public class MainActivity extends AppCompatActivity {
         binding.cardResult.setVisibility(View.VISIBLE);
         binding.tvResultHddName.setText(model.getHddName());
 
+        String recommendation = model.getRecommendation() != null ? model.getRecommendation() : result.getRecommendation();
+        boolean shortScan = recommendation != null && recommendation.contains(MainViewModel.SHORT_SCAN_ANNOTATION.trim());
+
+        int verdictColorRes;
+        String advice;
+        // Ta sama trójdzielna gałąź co wcześniej: awaria -> ambient -> sprawny (bez zmian w logice decyzji)
         if (model.hasAnomaly()) {
+            verdictColorRes = R.color.verdict_fault;
             binding.ivResultIcon.setImageResource(R.drawable.ic_warning);
-            binding.tvResultBadge.setText("AWARIA");
-            binding.tvResultBadge.setBackground(ContextCompat.getDrawable(this, R.drawable.bg_badge_anomaly));
-            binding.tvResultBadge.setTextColor(ContextCompat.getColor(this, R.color.status_fault_text));
-            binding.tvResultClass.setText(formatFaultClassName(model.getPredictedClass()));
-            binding.tvResultConfidence.setText(String.format(Locale.US,
-                    "Pewność: %.1f%% (czas inferencji: %d ms)",
-                    model.getConfidence() * 100.0f, result.getInferenceTimeMs()));
+            binding.tvResultBadge.setText(R.string.verdict_fault);
+            binding.tvResultClass.setText(getString(R.string.verdict_fault_type_fmt, formatFaultClassName(model.getPredictedClass())));
+            binding.layoutResultConfidence.setVisibility(View.VISIBLE);
+            binding.tvResultConfidenceLabel.setText(R.string.confidence_fault);
+            advice = getString(R.string.advice_fault);
         } else if ("ambient".equalsIgnoreCase(model.getPredictedClass())) {
+            verdictColorRes = R.color.verdict_ambient;
             binding.ivResultIcon.setImageResource(R.drawable.ic_info);
-            binding.tvResultBadge.setText("BRAK OBECNOŚCI DYSKU");
-            binding.tvResultBadge.setBackground(ContextCompat.getDrawable(this, R.drawable.bg_badge_ambient));
-            binding.tvResultBadge.setTextColor(ContextCompat.getColor(this, R.color.status_ambient_text));
-            binding.tvResultClass.setText("SZUM TŁA / INNE URZĄDZENIE");
-            binding.tvResultConfidence.setText("Brak harmonicznych obrotów silnika 5400/7200 RPM");
+            binding.tvResultBadge.setText(R.string.verdict_ambient);
+            binding.tvResultClass.setText(R.string.verdict_ambient_subtitle);
+            // M6: pewność dla szumu tła (probNormal lub 1.0 przy ciszy) nie ma znaczenia - ukryta
+            binding.layoutResultConfidence.setVisibility(View.GONE);
+            advice = getString(R.string.advice_ambient);
         } else {
+            verdictColorRes = R.color.verdict_normal;
             binding.ivResultIcon.setImageResource(R.drawable.ic_check_circle);
-            binding.tvResultBadge.setText("DYSK SPRAWNY");
-            binding.tvResultBadge.setBackground(ContextCompat.getDrawable(this, R.drawable.bg_badge_normal));
-            binding.tvResultBadge.setTextColor(ContextCompat.getColor(this, R.color.status_normal_text));
-            String rpmInfo = result.getDetectedRpm() != null ? " (" + result.getDetectedRpm() + ")" : "";
-            binding.tvResultClass.setText("PROFIL PRAWIDŁOWY" + rpmInfo);
-            binding.tvResultConfidence.setText(String.format(Locale.US,
-                    "Pewność: %.1f%% (czas inferencji: %d ms)",
-                    model.getConfidence() * 100.0f, result.getInferenceTimeMs()));
+            binding.tvResultBadge.setText(R.string.verdict_normal);
+            String rpmInfo = result.getDetectedRpm() != null ? " • " + result.getDetectedRpm() : "";
+            binding.tvResultClass.setText(getString(R.string.verdict_normal_subtitle) + rpmInfo);
+            binding.layoutResultConfidence.setVisibility(View.VISIBLE);
+            binding.tvResultConfidenceLabel.setText(R.string.confidence_normal);
+            advice = getString(R.string.advice_normal);
+        }
+        if (shortScan) {
+            advice = advice + getString(R.string.advice_short_scan_suffix);
         }
 
-        binding.tvResultRecommendation.setText(result.getRecommendation());
+        int verdictColor = ContextCompat.getColor(this, verdictColorRes);
+        binding.layoutVerdictHeader.setBackgroundColor(verdictColor);
+        binding.cardResult.setStrokeColor(verdictColor);
+        binding.ivResultIcon.setImageTintList(ColorStateList.valueOf(ContextCompat.getColor(this, R.color.verdict_on)));
 
-        // Rozkład prawdopodobieństw Softmax
+        int confidencePct = Math.round(Math.max(0f, Math.min(1f, model.getConfidence())) * 100.0f);
+        binding.tvResultConfidence.setText(String.format(Locale.US, "%d%%", confidencePct));
+        binding.progressResultConfidence.setProgress(animate ? 0 : confidencePct);
+        binding.tvResultRecommendation.setText(advice);
+
+        // Średni rozkład prawdopodobieństw z okien (Softmax po strażniku DSP)
         Map<String, Float> probs = result.getProbabilities();
         float probNormal = probs.getOrDefault("normal", 0.0f);
         float probClicking = probs.getOrDefault("clicking", 0.0f);
         float probBeeping = probs.getOrDefault("beeping", 0.0f);
         float probScratching = probs.getOrDefault("scratching", 0.0f);
 
-        binding.progressNormal.setProgress((int) (probNormal * 100.0f));
-        binding.tvProbNormal.setText(String.format(Locale.US, "%.1f%%", probNormal * 100.0f));
+        bindProbRow(binding.progressNormal, binding.tvProbNormal, probNormal);
+        bindProbRow(binding.progressClicking, binding.tvProbClicking, probClicking);
+        bindProbRow(binding.progressBeeping, binding.tvProbBeeping, probBeeping);
+        bindProbRow(binding.progressScratching, binding.tvProbScratching, probScratching);
 
-        binding.progressClicking.setProgress((int) (probClicking * 100.0f));
-        binding.tvProbClicking.setText(String.format(Locale.US, "%.1f%%", probClicking * 100.0f));
-
-        binding.progressBeeping.setProgress((int) (probBeeping * 100.0f));
-        binding.tvProbBeeping.setText(String.format(Locale.US, "%.1f%%", probBeeping * 100.0f));
-
-        binding.progressScratching.setProgress((int) (probScratching * 100.0f));
-        binding.tvProbScratching.setText(String.format(Locale.US, "%.1f%%", probScratching * 100.0f));
+        // Szczegóły techniczne (dawniej widoczne na wierzchu)
+        StringBuilder tech = new StringBuilder();
+        ModelType shownModel = viewModel.getSelectedModelType().getValue();
+        tech.append("Model: ").append(shownModel != null ? shownModel.getTitle() : "-").append('\n');
+        tech.append(String.format(Locale.US, "Klasa dominująca: %s%n", model.getPredictedClass()));
+        tech.append(String.format(Locale.US, "Pewność (surowa): %.1f%%%n", model.getConfidence() * 100.0f));
+        tech.append(String.format(Locale.US, "Czas nasłuchu: %.1f s%n", model.getScanDurationS()));
+        tech.append(String.format(Locale.US, "Śr. czas inferencji: %d ms%n", result.getInferenceTimeMs()));
+        tech.append("Wykryte obroty: ").append(result.getDetectedRpm() != null ? result.getDetectedRpm() : "brak").append('\n');
+        tech.append(String.format(Locale.US, "Szczytowe RMS: %.4f%n", model.getPeakRms()));
+        tech.append(String.format(Locale.US, "Crest factor: %.2f", model.getCrestFactor()));
+        binding.tvTechDetails.setText(tech.toString());
+        binding.tvTechRecommendation.setText(recommendation);
 
         // Podgląd wygenerowanego spektrogramu Mel
         if (state.getSpectrogramBitmap() != null) {
@@ -515,6 +583,54 @@ public class MainActivity extends AppCompatActivity {
 
         binding.btnExportResultSpectrogram.setOnClickListener(exportSpecListener);
         binding.ivSpectrogramPreview.setOnClickListener(exportSpecListener);
+
+        if (animate) {
+            animateResultReveal(confidencePct);
+        }
+    }
+
+    private void bindProbRow(android.widget.ProgressBar bar, android.widget.TextView label, float prob) {
+        int pct = Math.round(Math.max(0f, Math.min(1f, prob)) * 100.0f);
+        bar.setProgress(pct);
+        label.setText(String.format(Locale.US, "%d%%", pct));
+    }
+
+    /** Animacja pojawienia się karty werdyktu + przewinięcie, by wynik był od razu widoczny. */
+    private void animateResultReveal(int confidencePct) {
+        View card = binding.cardResult;
+        card.setAlpha(0f);
+        card.setTranslationY(48f * getResources().getDisplayMetrics().density);
+        card.animate().alpha(1f).translationY(0f).setDuration(380)
+                .setInterpolator(new DecelerateInterpolator()).start();
+
+        binding.ivResultIcon.setScaleX(0.4f);
+        binding.ivResultIcon.setScaleY(0.4f);
+        binding.ivResultIcon.animate().scaleX(1f).scaleY(1f).setStartDelay(150).setDuration(420)
+                .setInterpolator(new OvershootInterpolator(2.2f)).start();
+
+        ObjectAnimator conf = ObjectAnimator.ofInt(binding.progressResultConfidence, "progress", 0, confidencePct);
+        conf.setStartDelay(250);
+        conf.setDuration(700);
+        conf.setInterpolator(new DecelerateInterpolator());
+        conf.start();
+
+        binding.nestedScrollView.post(() -> {
+            int targetY = binding.cardResult.getTop() - (int) (8 * getResources().getDisplayMetrics().density);
+            binding.nestedScrollView.smoothScrollTo(0, Math.max(0, targetY));
+        });
+    }
+
+    /** Rozwija / zwija sekcję i podmienia strzałkę w nagłówku. */
+    private void toggleSection(View section, android.widget.TextView header) {
+        boolean expand = section.getVisibility() != View.VISIBLE;
+        section.setVisibility(expand ? View.VISIBLE : View.GONE);
+        android.graphics.drawable.Drawable arrow = ContextCompat.getDrawable(this,
+                expand ? R.drawable.ic_expand_less : R.drawable.ic_expand_more);
+        if (arrow != null) {
+            arrow = arrow.mutate();
+            arrow.setTint(ContextCompat.getColor(this, R.color.text_secondary));
+        }
+        header.setCompoundDrawablesRelativeWithIntrinsicBounds(null, null, arrow, null);
     }
 
     private void runWithGalleryPermission(Runnable exportAction) {
@@ -539,6 +655,13 @@ public class MainActivity extends AppCompatActivity {
                 })
                 .setNegativeButton("Anuluj", null)
                 .show();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        // Ekran nie wygasa, gdy aplikacja jest na pierwszym planie (pokaz / demonstracja wyniku)
+        getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
     }
 
     @Override
@@ -577,13 +700,13 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-    private static String formatFaultClassName(String rawClass) {
-        if (rawClass == null) return "NIEZNANA AWARIA";
+    private String formatFaultClassName(String rawClass) {
+        if (rawClass == null) return getString(R.string.fault_unknown);
         switch (rawClass.toLowerCase(Locale.US)) {
-            case "clicking": return "STUKANIE GŁOWIC (CLICK OF DEATH)";
-            case "beeping": return "ZABLOKOWANE WRZECIONO (STICTION)";
-            case "scratching": return "TARCIE GŁOWIC O TALERZ (HEAD CRASH)";
-            default: return rawClass.toUpperCase(Locale.US);
+            case "clicking": return getString(R.string.fault_clicking);
+            case "beeping": return getString(R.string.fault_beeping);
+            case "scratching": return getString(R.string.fault_scratching);
+            default: return getString(R.string.fault_unknown);
         }
     }
 }

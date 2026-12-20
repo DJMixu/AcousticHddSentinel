@@ -48,4 +48,16 @@
     <!-- Radar i paski postępu -->
     <color name="radar_pulse">#3300E5FF</color>
     <color name="progress_track">#1E293B</color>
+    <!-- Karta werdyktu (pełne, nasycone wypełnienie czytelne z projektora) -->
+    <color name="verdict_fault">#C62828</color>
+    <color name="verdict_fault_dark">#8E1B1B</color>
+    <color name="verdict_normal">#2E7D32</color>
+    <color name="verdict_normal_dark">#1B5E20</color>
+    <color name="verdict_ambient">#455A73</color>
+    <color name="verdict_ambient_dark">#2F3E52</color>
+    <color name="verdict_on">#FFFFFF</color>
+    <color name="verdict_on_secondary">#E6FFFFFF</color>
+    <color name="verdict_overlay">#33000000</color>
+    <color name="verdict_track">#40FFFFFF</color>
+    <color name="hero_stop">#E53935</color>
 </resources>

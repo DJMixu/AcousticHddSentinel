@@ -98,6 +98,7 @@
             app:layout_behavior="@string/appbar_scrolling_view_behavior">
 
             <LinearLayout
+                android:id="@+id/layoutScrollContent"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:clipChildren="false"
@@ -105,32 +106,15 @@
                 android:orientation="vertical"
                 android:padding="16dp">
 
-                <!-- Nagłówek diagnostyczny -->
-                <TextView
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:text="@string/title_diagnostic"
-                    android:textColor="@color/text_primary"
-                    android:textSize="22sp"
-                    android:textStyle="bold" />
-
-                <TextView
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="4dp"
-                    android:text="@string/subtitle_diagnostic"
-                    android:textColor="@color/text_secondary"
-                    android:textSize="13sp" />
-
-                <!-- Karta panelu sterowania diagnozą -->
+                <!-- ===================== KARTA STEROWANIA / NASŁUCHU ===================== -->
                 <com.google.android.material.card.MaterialCardView
+                    android:id="@+id/cardControl"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="16dp"
                     android:clipChildren="false"
                     android:clipToPadding="false"
                     app:cardBackgroundColor="@color/surface"
-                    app:cardCornerRadius="16dp"
+                    app:cardCornerRadius="20dp"
                     app:cardElevation="2dp"
                     app:strokeColor="@color/card_stroke"
                     app:strokeWidth="1dp">
@@ -143,6 +127,23 @@
                         android:orientation="vertical"
                         android:padding="16dp">
 
+                        <TextView
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:text="@string/title_diagnostic"
+                            android:textColor="@color/text_primary"
+                            android:textSize="20sp"
+                            android:textStyle="bold" />
+
+                        <TextView
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="2dp"
+                            android:layout_marginBottom="12dp"
+                            android:text="@string/subtitle_diagnostic"
+                            android:textColor="@color/text_secondary"
+                            android:textSize="13sp" />
+
                         <!-- Nazwa badanego dysku -->
                         <com.google.android.material.textfield.TextInputLayout
                             android:layout_width="match_parent"
@@ -151,106 +152,54 @@
                             android:textColorHint="@color/text_secondary"
                             app:boxBackgroundColor="@color/background_secondary"
                             app:boxBackgroundMode="outline"
-                            app:boxCornerRadiusBottomEnd="10dp"
-                            app:boxCornerRadiusBottomStart="10dp"
-                            app:boxCornerRadiusTopEnd="10dp"
-                            app:boxCornerRadiusTopStart="10dp"
+                            app:boxCornerRadiusBottomEnd="12dp"
+                            app:boxCornerRadiusBottomStart="12dp"
+                            app:boxCornerRadiusTopEnd="12dp"
+                            app:boxCornerRadiusTopStart="12dp"
                             app:boxStrokeColor="@color/accent"
-                            app:hintTextColor="@color/accent">
+                            app:hintTextColor="@color/accent"
+                            app:startIconDrawable="@drawable/ic_hdd"
+                            app:startIconTint="@color/text_secondary">
 
                             <com.google.android.material.textfield.TextInputEditText
                                 android:id="@+id/etHddName"
                                 android:layout_width="match_parent"
                                 android:layout_height="wrap_content"
                                 android:inputType="textCapWords"
+                                android:maxLines="1"
                                 android:text="HDD WDC WD10EZEX"
-                                android:textColor="@color/text_primary" />
+                                android:textColor="@color/text_primary"
+                                android:textSize="16sp" />
                         </com.google.android.material.textfield.TextInputLayout>
 
-                        <!-- Ukryty kontener wyboru modelu (Aplikacja domyślnie korzysta z modelu produkcyjnego) -->
-                        <LinearLayout
-                            android:id="@+id/layoutModelSelectionHidden"
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:orientation="vertical"
-                            android:visibility="gone">
-
-                            <TextView
-                                android:id="@+id/tvModelSelectionLabel"
-                                android:layout_width="match_parent"
-                                android:layout_height="wrap_content"
-                                android:text="@string/label_model_selection" />
-
-                            <com.google.android.material.button.MaterialButtonToggleGroup
-                                android:id="@+id/toggleGroupModel"
-                                android:layout_width="match_parent"
-                                android:layout_height="wrap_content"
-                                app:checkedButton="@id/btnModelLegacy"
-                                app:selectionRequired="true"
-                                app:singleSelection="true">
-
-                                <com.google.android.material.button.MaterialButton
-                                    android:id="@+id/btnModelLegacy"
-                                    style="@style/Widget.Material3.Button.OutlinedButton"
-                                    android:layout_width="0dp"
-                                    android:layout_height="wrap_content"
-                                    android:layout_weight="1"
-                                    android:text="@string/model_option_legacy" />
-
-                                <com.google.android.material.button.MaterialButton
-                                    android:id="@+id/btnModelAlternative"
-                                    style="@style/Widget.Material3.Button.OutlinedButton"
-                                    android:layout_width="0dp"
-                                    android:layout_height="wrap_content"
-                                    android:layout_weight="1"
-                                    android:text="@string/model_option_alternative" />
-                            </com.google.android.material.button.MaterialButtonToggleGroup>
-                        </LinearLayout>
-
-                        <!-- Czysty tor audio RAW (Profesjonalny przełącznik) -->
-                        <com.google.android.material.materialswitch.MaterialSwitch
-                            android:id="@+id/switchRawAudio"
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:layout_marginTop="8dp"
-                            android:layout_marginBottom="4dp"
-                            android:checked="true"
-                            android:minHeight="48dp"
-                            android:paddingVertical="4dp"
-                            android:text="@string/label_raw_audio_mode"
-                            android:textColor="@color/text_primary"
-                            android:textSize="12sp"
-                            app:thumbTint="@color/accent"
-                            app:trackTint="@color/background_secondary"
-                            app:useMaterialThemeColors="true" />
-
-                        <!-- Sekcja Centralnego Przycisku Radaru (Hero Acoustic Listening) -->
+                        <!-- Centralny przycisk Start / Stop z pulsującym pierścieniem -->
                         <FrameLayout
                             android:id="@+id/layoutHeroRadar"
-                            android:layout_width="200dp"
-                            android:layout_height="200dp"
+                            android:layout_width="240dp"
+                            android:layout_height="220dp"
                             android:layout_gravity="center_horizontal"
-                            android:layout_marginTop="8dp"
-                            android:layout_marginBottom="6dp"
+                            android:layout_marginTop="4dp"
                             android:clipChildren="false"
                             android:clipToPadding="false">
 
                             <View
                                 android:id="@+id/viewPulseRing"
-                                android:layout_width="140dp"
-                                android:layout_height="140dp"
+                                android:layout_width="160dp"
+                                android:layout_height="160dp"
                                 android:layout_gravity="center"
                                 android:background="@drawable/bg_radar_pulse_ring"
                                 android:visibility="invisible" />
 
                             <ImageButton
                                 android:id="@+id/btnHeroRadar"
-                                android:layout_width="112dp"
-                                android:layout_height="112dp"
+                                android:layout_width="144dp"
+                                android:layout_height="144dp"
                                 android:layout_gravity="center"
                                 android:background="@drawable/bg_radar_button"
-                                android:contentDescription="Stuknij, aby zbadać HDD"
+                                android:contentDescription="@string/hero_hint_idle"
                                 android:elevation="8dp"
+                                android:padding="36dp"
+                                android:scaleType="fitCenter"
                                 android:src="@drawable/ic_mic_radar"
                                 app:tint="@color/text_primary" />
                         </FrameLayout>
@@ -260,81 +209,99 @@
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
                             android:layout_gravity="center_horizontal"
-                            android:layout_marginTop="4dp"
-                            android:layout_marginBottom="12dp"
-                            android:text="Stuknij, aby zbadać stan HDD"
+                            android:gravity="center"
+                            android:text="@string/hero_hint_idle"
                             android:textColor="@color/text_primary"
-                            android:textSize="14sp"
+                            android:textSize="20sp"
                             android:textStyle="bold" />
 
-                        <!-- Panel wskaźników badania i poziomu audio na żywo -->
+                        <!-- Komunikat błędu (zamiast samego Toastu) -->
+                        <TextView
+                            android:id="@+id/tvErrorBanner"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="12dp"
+                            android:background="@drawable/bg_badge_anomaly"
+                            android:drawablePadding="10dp"
+                            android:gravity="center_vertical"
+                            android:padding="12dp"
+                            android:textColor="@color/text_primary"
+                            android:textSize="14sp"
+                            android:visibility="gone"
+                            app:drawableStartCompat="@drawable/ic_warning"
+                            tools:text="Brak sygnału mikrofonu. Przyłóż telefon do obudowy HDD."
+                            tools:visibility="visible" />
+
+                        <!-- Panel nasłuchu na żywo -->
                         <LinearLayout
                             android:id="@+id/layoutProgressSection"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:layout_marginTop="6dp"
+                            android:layout_marginTop="14dp"
                             android:background="@drawable/bg_listening_panel"
                             android:orientation="vertical"
-                            android:padding="12dp"
+                            android:padding="14dp"
                             android:visibility="gone"
                             tools:visibility="visible">
 
-                            <!-- Wskaźnik Czasu Badania i Okien -->
                             <LinearLayout
                                 android:layout_width="match_parent"
                                 android:layout_height="wrap_content"
                                 android:gravity="center_vertical"
                                 android:orientation="horizontal">
-
-                                <TextView
-                                    android:id="@+id/tvProgressTime"
-                                    android:layout_width="wrap_content"
-                                    android:layout_height="wrap_content"
-                                    android:text="Czas: 0.0 s / 9.0 s"
-                                    android:textColor="@color/text_primary"
-                                    android:textSize="12sp"
-                                    android:textStyle="bold" />
 
                                 <TextView
                                     android:id="@+id/tvProgressWindow"
                                     android:layout_width="0dp"
                                     android:layout_height="wrap_content"
-                                    android:layout_marginStart="8dp"
                                     android:layout_weight="1"
                                     android:ellipsize="end"
-                                    android:gravity="end"
                                     android:singleLine="true"
-                                    android:text="Okno 1/5 (Wymagane min. 3.0s)"
                                     android:textColor="@color/accent"
-                                    android:textSize="12sp"
-                                    android:textStyle="bold" />
+                                    android:textSize="22sp"
+                                    android:textStyle="bold"
+                                    tools:text="Okno 2/5" />
+
+                                <TextView
+                                    android:id="@+id/tvProgressTime"
+                                    android:layout_width="wrap_content"
+                                    android:layout_height="wrap_content"
+                                    android:fontFamily="monospace"
+                                    android:textColor="@color/text_primary"
+                                    android:textSize="20sp"
+                                    android:textStyle="bold"
+                                    tools:text="4,2 s / 9 s" />
                             </LinearLayout>
 
-                            <!-- Pasek postępu czasu nagrania -->
                             <ProgressBar
                                 android:id="@+id/progressBarAudio"
                                 style="?android:attr/progressBarStyleHorizontal"
                                 android:layout_width="match_parent"
                                 android:layout_height="10dp"
-                                android:layout_marginTop="8dp"
-                                android:layout_marginBottom="12dp"
+                                android:layout_marginTop="10dp"
                                 android:max="100"
                                 android:progress="0"
                                 android:progressDrawable="@drawable/bg_progress_bar_rounded" />
 
-                            <!-- Wskaźnik Poziomu Mikrofonu na Żywo (VU Meter) -->
+                            <com.acoustichddsentinel.ui.LevelMeterView
+                                android:id="@+id/levelMeter"
+                                android:layout_width="match_parent"
+                                android:layout_height="64dp"
+                                android:layout_marginTop="14dp" />
+
                             <LinearLayout
                                 android:layout_width="match_parent"
                                 android:layout_height="wrap_content"
+                                android:layout_marginTop="6dp"
                                 android:gravity="center_vertical"
                                 android:orientation="horizontal">
 
                                 <TextView
                                     android:layout_width="wrap_content"
                                     android:layout_height="wrap_content"
-                                    android:text="Sygnał mikrofonu:"
+                                    android:text="@string/label_signal_level"
                                     android:textColor="@color/text_secondary"
-                                    android:textSize="11sp" />
+                                    android:textSize="13sp" />
 
                                 <TextView
                                     android:id="@+id/tvMicLevelLabel"
@@ -345,40 +312,101 @@
                                     android:ellipsize="end"
                                     android:gravity="end"
                                     android:singleLine="true"
-                                    android:text="Nasłuchiwanie..."
                                     android:textColor="@color/text_secondary"
-                                    android:textSize="11sp"
+                                    android:textSize="14sp"
                                     android:textStyle="bold"
-                                    tools:text="Optymalny (RMS: 0.024)" />
+                                    tools:text="Dobry poziom" />
                             </LinearLayout>
 
-                            <!-- Pasek poziomu dźwięku mikrofonu -->
-                            <ProgressBar
-                                android:id="@+id/progressBarMicLevel"
-                                style="?android:attr/progressBarStyleHorizontal"
+                            <TextView
+                                android:id="@+id/tvRecordingStatus"
                                 android:layout_width="match_parent"
-                                android:layout_height="6dp"
-                                android:layout_marginTop="6dp"
-                                android:max="100"
-                                android:progress="0"
-                                android:progressDrawable="@drawable/bg_progress_mic_rounded" />
-
+                                android:layout_height="wrap_content"
+                                android:layout_marginTop="8dp"
+                                android:gravity="center"
+                                android:text="@string/status_idle"
+                                android:textColor="@color/text_secondary"
+                                android:textSize="13sp" />
                         </LinearLayout>
 
+                        <!-- Ustawienia zaawansowane (zwinięte) -->
                         <TextView
-                            android:id="@+id/tvRecordingStatus"
+                            android:id="@+id/btnToggleAdvanced"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
                             android:layout_marginTop="10dp"
-                            android:layout_marginBottom="2dp"
-                            android:gravity="center"
-                            android:text="@string/status_idle"
+                            android:background="?attr/selectableItemBackground"
+                            android:drawablePadding="6dp"
+                            android:gravity="center_vertical"
+                            android:minHeight="44dp"
+                            android:text="@string/title_advanced_settings"
                             android:textColor="@color/text_secondary"
-                            android:textSize="13sp" />
+                            android:textSize="13sp"
+                            app:drawableEndCompat="@drawable/ic_expand_more"
+                            app:drawableTint="@color/text_secondary" />
+
+                        <LinearLayout
+                            android:id="@+id/layoutAdvancedSettings"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:orientation="vertical"
+                            android:visibility="gone">
+
+                            <!-- Ukryty kontener wyboru modelu (Aplikacja domyślnie korzysta z modelu produkcyjnego) -->
+                            <LinearLayout
+                                android:id="@+id/layoutModelSelectionHidden"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:orientation="vertical"
+                                android:visibility="gone">
+
+                                <TextView
+                                    android:id="@+id/tvModelSelectionLabel"
+                                    android:layout_width="match_parent"
+                                    android:layout_height="wrap_content"
+                                    android:text="@string/label_model_selection" />
+
+                                <com.google.android.material.button.MaterialButtonToggleGroup
+                                    android:id="@+id/toggleGroupModel"
+                                    android:layout_width="match_parent"
+                                    android:layout_height="wrap_content"
+                                    app:checkedButton="@id/btnModelLegacy"
+                                    app:selectionRequired="true"
+                                    app:singleSelection="true">
+
+                                    <com.google.android.material.button.MaterialButton
+                                        android:id="@+id/btnModelLegacy"
+                                        style="@style/Widget.Material3.Button.OutlinedButton"
+                                        android:layout_width="0dp"
+                                        android:layout_height="wrap_content"
+                                        android:layout_weight="1"
+                                        android:text="@string/model_option_legacy" />
+
+                                    <com.google.android.material.button.MaterialButton
+                                        android:id="@+id/btnModelAlternative"
+                                        style="@style/Widget.Material3.Button.OutlinedButton"
+                                        android:layout_width="0dp"
+                                        android:layout_height="wrap_content"
+                                        android:layout_weight="1"
+                                        android:text="@string/model_option_alternative" />
+                                </com.google.android.material.button.MaterialButtonToggleGroup>
+                            </LinearLayout>
+
+                            <!-- Czysty tor audio RAW -->
+                            <com.google.android.material.materialswitch.MaterialSwitch
+                                android:id="@+id/switchRawAudio"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:checked="true"
+                                android:minHeight="48dp"
+                                android:text="@string/label_raw_audio_mode"
+                                android:textColor="@color/text_primary"
+                                android:textSize="13sp" />
+                        </LinearLayout>
                     </LinearLayout>
                 </com.google.android.material.card.MaterialCardView>
 
-                <!-- Karta wyniku badania (ukryta domyślnie) -->
+                <!-- ===================== KARTA WERDYKTU (ukryta domyślnie) ===================== -->
                 <com.google.android.material.card.MaterialCardView
                     android:id="@+id/cardResult"
                     android:layout_width="match_parent"
@@ -386,311 +414,413 @@
                     android:layout_marginTop="16dp"
                     android:visibility="gone"
                     app:cardBackgroundColor="@color/surface"
-                    app:cardCornerRadius="16dp"
-                    app:cardElevation="3dp"
-                    app:strokeColor="@color/card_stroke"
-                    app:strokeWidth="1dp"
+                    app:cardCornerRadius="20dp"
+                    app:cardElevation="4dp"
+                    app:strokeColor="@color/verdict_normal"
+                    app:strokeWidth="2dp"
                     tools:visibility="visible">
 
                     <LinearLayout
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:orientation="vertical"
-                        android:padding="16dp">
+                        android:orientation="vertical">
 
+                        <!-- Kolorowy nagłówek werdyktu -->
                         <LinearLayout
+                            android:id="@+id/layoutVerdictHeader"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:gravity="center_vertical"
-                            android:orientation="horizontal">
+                            android:background="@color/verdict_normal"
+                            android:gravity="center_horizontal"
+                            android:orientation="vertical"
+                            android:paddingHorizontal="20dp"
+                            android:paddingTop="22dp"
+                            android:paddingBottom="20dp">
 
                             <ImageView
                                 android:id="@+id/ivResultIcon"
-                                android:layout_width="32dp"
-                                android:layout_height="32dp"
+                                android:layout_width="80dp"
+                                android:layout_height="80dp"
                                 android:contentDescription="Ikona wyniku diagnozy"
-                                android:src="@drawable/ic_check_circle" />
-
-                            <LinearLayout
-                                android:layout_width="0dp"
-                                android:layout_height="wrap_content"
-                                android:layout_marginStart="12dp"
-                                android:layout_marginEnd="8dp"
-                                android:layout_weight="1"
-                                android:orientation="vertical">
-
-                                <TextView
-                                    android:id="@+id/tvResultHddName"
-                                    android:layout_width="wrap_content"
-                                    android:layout_height="wrap_content"
-                                    android:ellipsize="end"
-                                    android:singleLine="true"
-                                    android:textColor="@color/text_secondary"
-                                    android:textSize="12sp"
-                                    tools:text="Seagate Barracuda 2TB" />
-
-                                <TextView
-                                    android:id="@+id/tvResultClass"
-                                    android:layout_width="wrap_content"
-                                    android:layout_height="wrap_content"
-                                    android:ellipsize="end"
-                                    android:singleLine="true"
-                                    android:textColor="@color/text_primary"
-                                    android:textSize="20sp"
-                                    android:textStyle="bold"
-                                    tools:text="NORMAL" />
-                            </LinearLayout>
+                                android:src="@drawable/ic_check_circle"
+                                app:tint="@color/verdict_on" />
 
                             <TextView
                                 android:id="@+id/tvResultBadge"
-                                android:layout_width="wrap_content"
+                                android:layout_width="match_parent"
                                 android:layout_height="wrap_content"
-                                android:background="@drawable/bg_badge_normal"
+                                android:layout_marginTop="8dp"
+                                android:gravity="center"
+                                android:letterSpacing="0.02"
+                                android:text="@string/verdict_normal"
+                                android:textColor="@color/verdict_on"
+                                android:maxLines="2"
+                                android:textSize="32sp"
+                                android:textStyle="bold" />
+
+                            <TextView
+                                android:id="@+id/tvResultClass"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:layout_marginTop="4dp"
+                                android:gravity="center"
+                                android:textColor="@color/verdict_on"
+                                android:textSize="21sp"
+                                android:textStyle="bold"
+                                tools:text="Typ usterki: Klikanie głowic" />
+
+                            <TextView
+                                android:id="@+id/tvResultHddName"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:layout_marginTop="4dp"
                                 android:ellipsize="end"
                                 android:gravity="center"
-                                android:maxLines="1"
-                                android:paddingHorizontal="10dp"
-                                android:paddingVertical="4dp"
-                                android:text="SPRAWNY"
-                                android:textColor="@color/status_normal_text"
-                                android:textSize="12sp"
-                                android:textStyle="bold" />
-                        </LinearLayout>
-
-                        <TextView
-                            android:id="@+id/tvResultConfidence"
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:layout_marginTop="10dp"
-                            android:textColor="@color/text_secondary"
-                            android:textSize="13sp"
-                            tools:text="99.8% pewności (czas: 14 ms)" />
-
-                        <TextView
-                            android:id="@+id/tvResultRecommendation"
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:layout_marginTop="8dp"
-                            android:background="@drawable/bg_listening_panel"
-                            android:padding="10dp"
-                            android:textColor="@color/text_primary"
-                            android:textSize="13sp"
-                            tools:text="Dysk sprawny. Parametry akustyczne łożyska i głowic w normie." />
-
-                        <!-- Rozkład prawdopodobieństw klas -->
-                        <TextView
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:layout_marginTop="14dp"
-                            android:text="Rozkład prawdopodobieństw (Softmax):"
-                            android:textColor="@color/text_primary"
-                            android:textSize="13sp"
-                            android:textStyle="bold" />
-
-                        <!-- Normal -->
-                        <LinearLayout
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:layout_marginTop="8dp"
-                            android:gravity="center_vertical"
-                            android:orientation="horizontal">
-
-                            <TextView
-                                android:layout_width="80dp"
-                                android:layout_height="wrap_content"
-                                android:text="Normal"
-                                android:textColor="@color/text_primary"
-                                android:textSize="12sp" />
-
-                            <ProgressBar
-                                android:id="@+id/progressNormal"
-                                style="?android:attr/progressBarStyleHorizontal"
-                                android:layout_width="0dp"
-                                android:layout_height="8dp"
-                                android:layout_marginStart="8dp"
-                                android:layout_marginEnd="8dp"
-                                android:layout_weight="1"
-                                android:max="100"
-                                android:progressBackgroundTint="@color/progress_track"
-                                android:progressTint="@color/color_normal" />
-
-                            <TextView
-                                android:id="@+id/tvProbNormal"
-                                android:layout_width="45dp"
-                                android:layout_height="wrap_content"
-                                android:gravity="end"
-                                android:textColor="@color/text_secondary"
-                                android:textSize="12sp"
-                                tools:text="95%" />
-                        </LinearLayout>
-
-                        <!-- Clicking -->
-                        <LinearLayout
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:layout_marginTop="4dp"
-                            android:gravity="center_vertical"
-                            android:orientation="horizontal">
-
-                            <TextView
-                                android:layout_width="80dp"
-                                android:layout_height="wrap_content"
-                                android:text="Clicking"
-                                android:textColor="@color/text_primary"
-                                android:textSize="12sp" />
-
-                            <ProgressBar
-                                android:id="@+id/progressClicking"
-                                style="?android:attr/progressBarStyleHorizontal"
-                                android:layout_width="0dp"
-                                android:layout_height="8dp"
-                                android:layout_marginStart="8dp"
-                                android:layout_marginEnd="8dp"
-                                android:layout_weight="1"
-                                android:max="100"
-                                android:progressBackgroundTint="@color/progress_track"
-                                android:progressTint="@color/color_clicking" />
-
-                            <TextView
-                                android:id="@+id/tvProbClicking"
-                                android:layout_width="45dp"
-                                android:layout_height="wrap_content"
-                                android:gravity="end"
-                                android:textColor="@color/text_secondary"
-                                android:textSize="12sp"
-                                tools:text="3%" />
-                        </LinearLayout>
-
-                        <!-- Beeping -->
-                        <LinearLayout
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:layout_marginTop="4dp"
-                            android:gravity="center_vertical"
-                            android:orientation="horizontal">
-
-                            <TextView
-                                android:layout_width="80dp"
-                                android:layout_height="wrap_content"
-                                android:text="Beeping"
-                                android:textColor="@color/text_primary"
-                                android:textSize="12sp" />
-
-                            <ProgressBar
-                                android:id="@+id/progressBeeping"
-                                style="?android:attr/progressBarStyleHorizontal"
-                                android:layout_width="0dp"
-                                android:layout_height="8dp"
-                                android:layout_marginStart="8dp"
-                                android:layout_marginEnd="8dp"
-                                android:layout_weight="1"
-                                android:max="100"
-                                android:progressBackgroundTint="@color/progress_track"
-                                android:progressTint="@color/color_beeping" />
-
-                            <TextView
-                                android:id="@+id/tvProbBeeping"
-                                android:layout_width="45dp"
-                                android:layout_height="wrap_content"
-                                android:gravity="end"
-                                android:textColor="@color/text_secondary"
-                                android:textSize="12sp"
-                                tools:text="1%" />
-                        </LinearLayout>
-
-                        <!-- Scratching -->
-                        <LinearLayout
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:layout_marginTop="4dp"
-                            android:gravity="center_vertical"
-                            android:orientation="horizontal">
-
-                            <TextView
-                                android:layout_width="80dp"
-                                android:layout_height="wrap_content"
-                                android:text="Scratching"
-                                android:textColor="@color/text_primary"
-                                android:textSize="12sp" />
-
-                            <ProgressBar
-                                android:id="@+id/progressScratching"
-                                style="?android:attr/progressBarStyleHorizontal"
-                                android:layout_width="0dp"
-                                android:layout_height="8dp"
-                                android:layout_marginStart="8dp"
-                                android:layout_marginEnd="8dp"
-                                android:layout_weight="1"
-                                android:max="100"
-                                android:progressBackgroundTint="@color/progress_track"
-                                android:progressTint="@color/color_scratching" />
-
-                            <TextView
-                                android:id="@+id/tvProbScratching"
-                                android:layout_width="45dp"
-                                android:layout_height="wrap_content"
-                                android:gravity="end"
-                                android:textColor="@color/text_secondary"
-                                android:textSize="12sp"
-                                tools:text="1%" />
-                        </LinearLayout>
-
-                        <!-- Podgląd spektrogramu Mel -->
-                        <TextView
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:layout_marginTop="14dp"
-                            android:text="Wygenerowany Spektrogram Mel (DSP):"
-                            android:textColor="@color/text_primary"
-                            android:textSize="13sp"
-                            android:textStyle="bold" />
-
-                        <ImageView
-                            android:id="@+id/ivSpectrogramPreview"
-                            android:layout_width="match_parent"
-                            android:layout_height="130dp"
-                            android:layout_marginTop="6dp"
-                            android:background="@color/background_secondary"
-                            android:contentDescription="Podgląd spektrogramu"
-                            android:scaleType="fitXY" />
-
-                        <LinearLayout
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:layout_marginTop="4dp"
-                            android:gravity="center_vertical"
-                            android:orientation="horizontal">
-
-                            <TextView
-                                android:id="@+id/tvSpectrogramPath"
-                                android:layout_width="0dp"
-                                android:layout_height="wrap_content"
-                                android:layout_weight="1"
-                                android:ellipsize="middle"
                                 android:singleLine="true"
-                                android:textColor="@color/text_secondary"
-                                android:textSize="11sp"
-                                tools:text="/data/user/0/.../spectrograms/spec_1.png" />
+                                android:textColor="@color/verdict_on_secondary"
+                                android:textSize="14sp"
+                                tools:text="HDD WDC WD10EZEX" />
+
+                            <!-- Pewność -->
+                            <LinearLayout
+                                android:id="@+id/layoutResultConfidence"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:layout_marginTop="16dp"
+                                android:orientation="vertical">
+
+                                <LinearLayout
+                                    android:layout_width="match_parent"
+                                    android:layout_height="wrap_content"
+                                    android:gravity="bottom"
+                                    android:orientation="horizontal">
+
+                                    <TextView
+                                        android:id="@+id/tvResultConfidenceLabel"
+                                        android:layout_width="0dp"
+                                        android:layout_height="wrap_content"
+                                        android:layout_weight="1"
+                                        android:text="@string/confidence_fault"
+                                        android:textColor="@color/verdict_on_secondary"
+                                        android:textSize="15sp" />
+
+                                    <TextView
+                                        android:id="@+id/tvResultConfidence"
+                                        android:layout_width="wrap_content"
+                                        android:layout_height="wrap_content"
+                                        android:textColor="@color/verdict_on"
+                                        android:textSize="28sp"
+                                        android:textStyle="bold"
+                                        tools:text="92%" />
+                                </LinearLayout>
+
+                                <ProgressBar
+                                    android:id="@+id/progressResultConfidence"
+                                    style="?android:attr/progressBarStyleHorizontal"
+                                    android:layout_width="match_parent"
+                                    android:layout_height="14dp"
+                                    android:layout_marginTop="6dp"
+                                    android:max="100"
+                                    android:progressDrawable="@drawable/bg_confidence_bar"
+                                    tools:progress="92" />
+                            </LinearLayout>
+
+                            <TextView
+                                android:id="@+id/tvResultRecommendation"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:layout_marginTop="16dp"
+                                android:background="@drawable/bg_verdict_panel"
+                                android:gravity="center"
+                                android:padding="12dp"
+                                android:textColor="@color/verdict_on"
+                                android:textSize="16sp"
+                                android:textStyle="bold"
+                                tools:text="Natychmiast zrób kopię zapasową danych i wymień dysk." />
 
                             <com.google.android.material.button.MaterialButton
-                                android:id="@+id/btnExportResultSpectrogram"
-                                style="@style/Widget.Material3.Button.TextButton"
+                                android:id="@+id/btnScanAgain"
+                                style="@style/Widget.Material3.Button.OutlinedButton"
                                 android:layout_width="wrap_content"
                                 android:layout_height="wrap_content"
-                                android:minWidth="48dp"
+                                android:layout_marginTop="14dp"
+                                android:minHeight="52dp"
+                                android:paddingHorizontal="24dp"
+                                android:text="@string/btn_scan_again"
+                                android:textColor="@color/verdict_on"
+                                android:textSize="16sp"
+                                app:icon="@drawable/ic_mic_radar"
+                                app:iconTint="@color/verdict_on"
+                                app:strokeColor="@color/verdict_on"
+                                app:strokeWidth="2dp" />
+                        </LinearLayout>
+
+                        <!-- Rozkład prawdopodobieństw klas -->
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:orientation="vertical"
+                            android:padding="16dp">
+
+                            <TextView
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:text="@string/title_prob_chart"
+                                android:textColor="@color/text_primary"
+                                android:textSize="15sp"
+                                android:textStyle="bold" />
+
+                            <!-- Sprawny -->
+                            <LinearLayout
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:layout_marginTop="10dp"
+                                android:gravity="center_vertical"
+                                android:orientation="horizontal">
+
+                                <TextView
+                                    android:layout_width="132dp"
+                                    android:layout_height="wrap_content"
+                                    android:text="@string/prob_label_normal"
+                                    android:textColor="@color/text_primary"
+                                    android:textSize="14sp" />
+
+                                <ProgressBar
+                                    android:id="@+id/progressNormal"
+                                    style="?android:attr/progressBarStyleHorizontal"
+                                    android:layout_width="0dp"
+                                    android:layout_height="12dp"
+                                    android:layout_marginHorizontal="8dp"
+                                    android:layout_weight="1"
+                                    android:max="100"
+                                    android:progressDrawable="@drawable/bg_prob_bar"
+                                    android:progressTint="@color/color_normal" />
+
+                                <TextView
+                                    android:id="@+id/tvProbNormal"
+                                    android:layout_width="52dp"
+                                    android:layout_height="wrap_content"
+                                    android:gravity="end"
+                                    android:textColor="@color/text_primary"
+                                    android:textSize="14sp"
+                                    tools:text="95%" />
+                            </LinearLayout>
+
+                            <!-- Klikanie -->
+                            <LinearLayout
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:layout_marginTop="8dp"
+                                android:gravity="center_vertical"
+                                android:orientation="horizontal">
+
+                                <TextView
+                                    android:layout_width="132dp"
+                                    android:layout_height="wrap_content"
+                                    android:text="@string/prob_label_clicking"
+                                    android:textColor="@color/text_primary"
+                                    android:textSize="14sp" />
+
+                                <ProgressBar
+                                    android:id="@+id/progressClicking"
+                                    style="?android:attr/progressBarStyleHorizontal"
+                                    android:layout_width="0dp"
+                                    android:layout_height="12dp"
+                                    android:layout_marginHorizontal="8dp"
+                                    android:layout_weight="1"
+                                    android:max="100"
+                                    android:progressDrawable="@drawable/bg_prob_bar"
+                                    android:progressTint="@color/color_clicking" />
+
+                                <TextView
+                                    android:id="@+id/tvProbClicking"
+                                    android:layout_width="52dp"
+                                    android:layout_height="wrap_content"
+                                    android:gravity="end"
+                                    android:textColor="@color/text_primary"
+                                    android:textSize="14sp"
+                                    tools:text="3%" />
+                            </LinearLayout>
+
+                            <!-- Piszczenie -->
+                            <LinearLayout
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:layout_marginTop="8dp"
+                                android:gravity="center_vertical"
+                                android:orientation="horizontal">
+
+                                <TextView
+                                    android:layout_width="132dp"
+                                    android:layout_height="wrap_content"
+                                    android:text="@string/prob_label_beeping"
+                                    android:textColor="@color/text_primary"
+                                    android:textSize="14sp" />
+
+                                <ProgressBar
+                                    android:id="@+id/progressBeeping"
+                                    style="?android:attr/progressBarStyleHorizontal"
+                                    android:layout_width="0dp"
+                                    android:layout_height="12dp"
+                                    android:layout_marginHorizontal="8dp"
+                                    android:layout_weight="1"
+                                    android:max="100"
+                                    android:progressDrawable="@drawable/bg_prob_bar"
+                                    android:progressTint="@color/color_beeping" />
+
+                                <TextView
+                                    android:id="@+id/tvProbBeeping"
+                                    android:layout_width="52dp"
+                                    android:layout_height="wrap_content"
+                                    android:gravity="end"
+                                    android:textColor="@color/text_primary"
+                                    android:textSize="14sp"
+                                    tools:text="1%" />
+                            </LinearLayout>
+
+                            <!-- Tarcie / drapanie -->
+                            <LinearLayout
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:layout_marginTop="8dp"
+                                android:gravity="center_vertical"
+                                android:orientation="horizontal">
+
+                                <TextView
+                                    android:layout_width="132dp"
+                                    android:layout_height="wrap_content"
+                                    android:text="@string/prob_label_scratching"
+                                    android:textColor="@color/text_primary"
+                                    android:textSize="14sp" />
+
+                                <ProgressBar
+                                    android:id="@+id/progressScratching"
+                                    style="?android:attr/progressBarStyleHorizontal"
+                                    android:layout_width="0dp"
+                                    android:layout_height="12dp"
+                                    android:layout_marginHorizontal="8dp"
+                                    android:layout_weight="1"
+                                    android:max="100"
+                                    android:progressDrawable="@drawable/bg_prob_bar"
+                                    android:progressTint="@color/color_scratching" />
+
+                                <TextView
+                                    android:id="@+id/tvProbScratching"
+                                    android:layout_width="52dp"
+                                    android:layout_height="wrap_content"
+                                    android:gravity="end"
+                                    android:textColor="@color/text_primary"
+                                    android:textSize="14sp"
+                                    tools:text="1%" />
+                            </LinearLayout>
+
+                            <View
+                                android:layout_width="match_parent"
+                                android:layout_height="1dp"
+                                android:layout_marginTop="14dp"
+                                android:background="@color/divider" />
+
+                            <!-- Szczegóły techniczne (zwinięte) -->
+                            <TextView
+                                android:id="@+id/btnToggleTechDetails"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:background="?attr/selectableItemBackground"
+                                android:gravity="center_vertical"
                                 android:minHeight="48dp"
-                                android:paddingHorizontal="8dp"
-                                android:text="Zapisz w Galerii"
-                                android:textColor="@color/accent"
-                                android:textSize="12sp"
-                                app:icon="@android:drawable/ic_menu_save"
-                                app:iconSize="16dp"
-                                app:iconTint="@color/accent" />
+                                android:text="@string/title_tech_details"
+                                android:textColor="@color/text_secondary"
+                                android:textSize="14sp"
+                                android:textStyle="bold"
+                                app:drawableEndCompat="@drawable/ic_expand_more"
+                                app:drawableTint="@color/text_secondary" />
+
+                            <LinearLayout
+                                android:id="@+id/layoutTechDetails"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:orientation="vertical"
+                                android:visibility="gone"
+                                tools:visibility="visible">
+
+                                <TextView
+                                    android:id="@+id/tvTechDetails"
+                                    android:layout_width="match_parent"
+                                    android:layout_height="wrap_content"
+                                    android:fontFamily="monospace"
+                                    android:lineSpacingExtra="3dp"
+                                    android:textColor="@color/text_secondary"
+                                    android:textSize="12sp"
+                                    tools:text="Model: Model Klasyczny (CNN)\nCzas inferencji: 14 ms" />
+
+                                <TextView
+                                    android:id="@+id/tvTechRecommendation"
+                                    android:layout_width="match_parent"
+                                    android:layout_height="wrap_content"
+                                    android:layout_marginTop="8dp"
+                                    android:background="@drawable/bg_listening_panel"
+                                    android:padding="10dp"
+                                    android:textColor="@color/text_primary"
+                                    android:textSize="12sp"
+                                    tools:text="Wykryto wyraźne uszkodzenie mechaniczne dysku twardego (pewność: 92%)." />
+
+                                <TextView
+                                    android:layout_width="match_parent"
+                                    android:layout_height="wrap_content"
+                                    android:layout_marginTop="12dp"
+                                    android:text="@string/label_spectrogram"
+                                    android:textColor="@color/text_primary"
+                                    android:textSize="13sp"
+                                    android:textStyle="bold" />
+
+                                <ImageView
+                                    android:id="@+id/ivSpectrogramPreview"
+                                    android:layout_width="match_parent"
+                                    android:layout_height="130dp"
+                                    android:layout_marginTop="6dp"
+                                    android:background="@color/background_secondary"
+                                    android:contentDescription="Podgląd spektrogramu"
+                                    android:scaleType="fitXY" />
+
+                                <LinearLayout
+                                    android:layout_width="match_parent"
+                                    android:layout_height="wrap_content"
+                                    android:layout_marginTop="4dp"
+                                    android:gravity="center_vertical"
+                                    android:orientation="horizontal">
+
+                                    <TextView
+                                        android:id="@+id/tvSpectrogramPath"
+                                        android:layout_width="0dp"
+                                        android:layout_height="wrap_content"
+                                        android:layout_weight="1"
+                                        android:ellipsize="middle"
+                                        android:singleLine="true"
+                                        android:textColor="@color/text_tertiary"
+                                        android:textSize="11sp"
+                                        tools:text="/data/user/0/.../spectrograms/spec_1.png" />
+
+                                    <com.google.android.material.button.MaterialButton
+                                        android:id="@+id/btnExportResultSpectrogram"
+                                        style="@style/Widget.Material3.Button.TextButton"
+                                        android:layout_width="wrap_content"
+                                        android:layout_height="wrap_content"
+                                        android:minWidth="48dp"
+                                        android:minHeight="48dp"
+                                        android:paddingHorizontal="8dp"
+                                        android:text="@string/btn_save_gallery"
+                                        android:textColor="@color/accent"
+                                        android:textSize="12sp"
+                                        app:icon="@android:drawable/ic_menu_save"
+                                        app:iconSize="16dp"
+                                        app:iconTint="@color/accent" />
+                                </LinearLayout>
+                            </LinearLayout>
                         </LinearLayout>
                     </LinearLayout>
                 </com.google.android.material.card.MaterialCardView>
 
-                <!-- Sekcja historii badań -->
+                <!-- ===================== HISTORIA ===================== -->
                 <LinearLayout
                     android:id="@+id/layoutHistoryHeader"
                     android:layout_width="match_parent"

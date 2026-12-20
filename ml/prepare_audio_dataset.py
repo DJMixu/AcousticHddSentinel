@@ -97,6 +97,28 @@ def is_envelope_near_duplicate(
     return None
 
 
+# Fragmenty z mową do wycięcia przed zapisem (s, oś czasu pliku źródłowego po wczytaniu w TARGET_SR).
+# Klucz: nazwa pliku źródłowego bez rozszerzenia. Źródło: audyt 2026-12-18 (Silero VAD ± 0,5 s), każdy
+# fragment odsłuchany przez użytkownika i potwierdzony jako mowa. Fałszywe alarmy Silero (dźwięk dysku)
+# nie są tu wpisane: fujitsu_60gb_sweeping, wd_500gb_bad_bearings, seagate_momentus_nasty_drilling.
+SPEECH_CUTS: Dict[str, List[Tuple[float, float]]] = {
+    "WD_bad_heads_click_of_death": [(1.45, 2.87), (41.04, 42.58)],
+    "Hard disk grinding scratching sound": [(0.0, 3.67)],
+    "The Screeching Hard Drive of Death": [(0.0, 4.98)],
+    "Unhealthiest laptop sound ever - hard disk crash caught on tape": [(26.41, 29.62)],
+}
+
+
+def apply_segment_cuts(y: np.ndarray, cuts: List[Tuple[float, float]], sr: int = TARGET_SR) -> np.ndarray:
+    """Usuwa przedziały [start, end) w sekundach i skleja resztę. Przedziały poza sygnałem są przycinane."""
+    keep = np.ones(len(y), dtype=bool)
+    for start, end in cuts:
+        a, b = max(0, int(round(start * sr))), min(len(y), int(round(end * sr)))
+        if b > a:
+            keep[a:b] = False
+    return y[keep]
+
+
 DUP_SR = 8000
 _DUP_SOS = signal.butter(4, [150.0, 3500.0], btype="bandpass", fs=DUP_SR, output="sos")
 
@@ -543,6 +565,10 @@ def categorize_real_files(
     }
 
     known_ood_non_acoustic = {
+        # Audyt 2026-12-18 (pliki przeniesione do data/rejected/2026-12-18/, uzasadnienie w README tam)
+        "archive_slowly_degenerating_hdd.wav": "Utwór muzyczny (archive.org Merzlabel, minimal/breakbeat), nie nagranie dysku - Out-of-Distribution",
+        "freesound_250214_hdd_external_folder-access_long_wav.wav": "Rejestracja cewką indukcyjną (pickup EM) - Out-of-Distribution",
+        "freesound_250217_hdd_laptop_spindown_wav.wav": "Rejestracja cewką indukcyjną (pickup EM) - Out-of-Distribution",
         "freesound_426060_interference_radio_TV_data_computer.wav": "Zakłócenia elektromagnetyczne (EMI/RF) - Out-of-Distribution",
         "freesound_543831_Hard_Drive_Electromagnetic_Sounds_w.wav": "Rejestracja cewką indukcyjną (pickup magnetyczny) - Out-of-Distribution",
         "freesound_663453_R4_00373_ElectromagneticHardDrive_w.wav": "Rejestracja przetwornikiem elektromagnetycznym - Out-of-Distribution",
@@ -624,6 +650,10 @@ def categorize_real_files(
             if raw_pcm_md5 in seen_pcm_md5 or boosted_pcm_md5 in seen_pcm_md5:
                 dedup_skipped_count += 1
                 continue
+            if p.stem in SPEECH_CUTS:
+                # MD5 liczone przed cięciem, żeby deduplikacja widziała ten sam plik co dotąd
+                y_boosted = apply_segment_cuts(y_boosted, SPEECH_CUTS[p.stem])
+                print(f"  [Wycięto mowę] {fname}: {SPEECH_CUTS[p.stem]}")
 
             env_sig = compute_envelope_signature(y_boosted, sr=TARGET_SR)
             near_dup = is_envelope_near_duplicate(env_sig, seen_envelopes)

@@ -511,6 +511,132 @@ def create_pytorch_dataloaders(
     return train_loader, val_loader, test_loader, classes, class_weights
 
 
+def spec_augment_batch(
+    x: torch.Tensor,
+    max_freq_mask: int,
+    max_time_mask: int,
+    num_freq_masks: int,
+    num_time_masks: int,
+    noise_std: float,
+    gain_range: Optional[Tuple[float, float]],
+    generator: Optional[torch.Generator] = None,
+) -> torch.Tensor:
+    """
+    Wektorowa wersja SpecAugmentPyTorch dla batcha (B, 3, H, W) na dowolnym urządzeniu.
+    Ten sam rozkład co wersja per próbka: długość maski ~ U{0..max}, maska tylko gdy 0 < len < wymiar,
+    początek ~ U{0..wymiar-len}; potem szum Gaussa, potem gain ~ U(gain_range) na próbkę.
+    Strumień losowy jest inny niż w wersji CPU, więc wyniki nie są identyczne bit w bit.
+    """
+    b, _, h, w = x.shape
+    dev = x.device
+    out = x.clone()
+
+    def _band_mask(n_masks: int, max_len: int, size: int) -> Optional[torch.Tensor]:
+        if max_len <= 0 or n_masks <= 0:
+            return None
+        pos = torch.arange(size, device=dev).unsqueeze(0)  # (1, size)
+        keep = torch.ones((b, size), dtype=torch.bool, device=dev)
+        for _ in range(n_masks):
+            length = torch.randint(0, max_len + 1, (b,), device=dev, generator=generator)
+            start = (torch.rand((b,), device=dev, generator=generator) * (size - length + 1).float()).floor().long()
+            active = (length > 0) & (length < size)
+            band = (pos >= start.unsqueeze(1)) & (pos < (start + length).unsqueeze(1)) & active.unsqueeze(1)
+            keep &= ~band
+        return keep
+
+    keep_f = _band_mask(num_freq_masks, max_freq_mask, h)
+    if keep_f is not None:
+        out = out * keep_f[:, None, :, None].to(out.dtype)
+    keep_t = _band_mask(num_time_masks, max_time_mask, w)
+    if keep_t is not None:
+        out = out * keep_t[:, None, None, :].to(out.dtype)
+    if noise_std > 0.0:
+        out = out + torch.randn(out.shape, device=dev, generator=generator, dtype=out.dtype) * noise_std
+    if gain_range is not None and gain_range[1] > gain_range[0]:
+        g = torch.rand((b,), device=dev, generator=generator, dtype=out.dtype)
+        g = gain_range[0] + g * (gain_range[1] - gain_range[0])
+        out = out * g[:, None, None, None]
+    return out
+
+
+class GpuResidentLoader:
+    """
+    Iterator batchy z całym zbiorem w pamięci urządzenia (VRAM). Zastępuje DataLoader w pętli treningowej:
+    - tensory kopiowane do urządzenia raz, w konstruktorze;
+    - indeksy z tego samego samplera co w DataLoaderze (WeightedRandomSampler / RandomSampler / Sequential),
+      więc kolejność próbek jest identyczna jak w ścieżce CPU przy tym samym seedzie;
+    - SpecAugment wektorowo na urządzeniu (spec_augment_batch), tylko gdy dataset.augment jest True.
+    Atrybuty .dataset, .sampler, .batch_size i .drop_last jak w DataLoaderze (kalibracja OOD używa .dataset).
+    """
+
+    def __init__(self, loader: DataLoader, device: Union[str, torch.device], seed: Optional[int] = None):
+        ds = loader.dataset
+        if not isinstance(ds, HddNpyDataset):
+            raise TypeError("GpuResidentLoader obsługuje tylko HddNpyDataset.")
+        self.dataset = ds
+        self.sampler = loader.sampler
+        self.batch_size = int(loader.batch_size)
+        self.drop_last = bool(loader.drop_last)
+        self.loader_generator = loader.generator
+        self.device = torch.device(device)
+        tensors = ds.tensors if ds.preload else [
+            torch.from_numpy(ds._load_channel_first(p)) for p in ds.file_paths
+        ]
+        self.x = torch.stack(tensors, dim=0).to(self.device)
+        self.y = torch.as_tensor(ds.labels, dtype=torch.long).to(self.device)
+        self.generator = torch.Generator(device=self.device)
+        self.generator.manual_seed(int(seed) if seed is not None else int(torch.initial_seed() % (2 ** 63)))
+
+    @staticmethod
+    def nbytes_for(loader: DataLoader) -> int:
+        n = len(loader.dataset)
+        return n * int(np.prod(INPUT_SHAPE_PT)) * 4
+
+    def __len__(self) -> int:
+        n = len(self.sampler)
+        return n // self.batch_size if self.drop_last else (n + self.batch_size - 1) // self.batch_size
+
+    def __iter__(self):
+        # DataLoader na starcie epoki pobiera ziarno bazowe z loader.generator (albo z globalnego RNG torch).
+        # Ten sam pobór tutaj daje tę samą permutację RandomSamplera i ten sam stan globalnego RNG.
+        torch.empty((), dtype=torch.int64).random_(generator=self.loader_generator)
+        idx = torch.as_tensor(list(iter(self.sampler)), dtype=torch.long).to(self.device)
+        n = idx.numel()
+        stop = n - (n % self.batch_size) if self.drop_last else n
+        sa = self.dataset.spec_augment if self.dataset.augment else None
+        for s in range(0, stop, self.batch_size):
+            bi = idx[s:s + self.batch_size]
+            xb = self.x.index_select(0, bi)
+            if sa is not None:
+                xb = spec_augment_batch(
+                    xb, sa.max_freq_mask, sa.max_time_mask, sa.num_freq_masks, sa.num_time_masks,
+                    sa.noise_std, sa.gain_range, generator=self.generator,
+                )
+            yield xb, self.y.index_select(0, bi)
+
+
+def make_gpu_resident(
+    loader: DataLoader,
+    device: Union[str, torch.device],
+    seed: Optional[int] = None,
+    max_vram_fraction: float = 0.5,
+) -> Union[DataLoader, "GpuResidentLoader"]:
+    """
+    Zwraca GpuResidentLoader, gdy urządzenie to GPU i zbiór zajmie <= max_vram_fraction wolnej VRAM;
+    w przeciwnym razie zwraca oryginalny DataLoader (z komunikatem).
+    """
+    dev = torch.device(device)
+    if dev.type != "cuda":
+        return loader
+    need = GpuResidentLoader.nbytes_for(loader)
+    free, _total = torch.cuda.mem_get_info(dev)
+    if need > max_vram_fraction * free:
+        print(f"[GPU-resident] Zbiór {need / 2**30:.2f} GB > {max_vram_fraction:.0%} wolnej VRAM "
+              f"({free / 2**30:.2f} GB): zostaje DataLoader na CPU.")
+        return loader
+    return GpuResidentLoader(loader, dev, seed=seed)
+
+
 def _extract_features_by_class(
     model: torch.nn.Module,
     loader: DataLoader,

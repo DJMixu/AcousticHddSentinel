@@ -23,12 +23,16 @@ public class DspEdgeCasesTest {
     private RpmHarmonicsAnalyzer rpmAnalyzer;
     private DspPhysicalGuard physicalGuard;
     private AudioPreprocessor preprocessor;
+    /** Deterministyczny szum (seed na test, @Before), bez flake'ów od Math.random(). */
+    private static final long NOISE_SEED = 42L;
+    private java.util.Random noise;
 
     private static final int SR = DspConstants.SAMPLE_RATE; // 22050 Hz
     private static final int CHUNK_SAMPLES = DspConstants.CHUNK_SAMPLES; // 66150 próbek (3.0s)
 
     @Before
     public void setUp() {
+        noise = new java.util.Random(NOISE_SEED);
         rpmAnalyzer = new RpmHarmonicsAnalyzer();
         physicalGuard = new DspPhysicalGuard();
         preprocessor = new AudioPreprocessor();
@@ -80,7 +84,7 @@ public class DspEdgeCasesTest {
                     0.25 * Math.sin(2.0 * Math.PI * 60.0 * t) +
                     0.20 * Math.sin(2.0 * Math.PI * 120.0 * t) +
                     0.08 * Math.sin(2.0 * Math.PI * 180.0 * t) +
-                    0.02 * (Math.random() - 0.5)
+                    0.02 * (noise.nextDouble() - 0.5)
             );
         }
 
@@ -103,7 +107,7 @@ public class DspEdgeCasesTest {
                     0.22 * Math.sin(2.0 * Math.PI * 100.0 * t) +
                     0.10 * Math.sin(2.0 * Math.PI * 150.0 * t) +
                     0.05 * Math.sin(2.0 * Math.PI * 250.0 * t) +
-                    0.02 * (Math.random() - 0.5)
+                    0.02 * (noise.nextDouble() - 0.5)
             );
         }
 

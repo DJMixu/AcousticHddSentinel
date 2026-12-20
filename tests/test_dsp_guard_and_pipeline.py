@@ -42,6 +42,8 @@ from ml.hdd_audio_encoder import (
 )
 from ml.model_cnn import FusedEnsemblePyTorch, build_hdd_cnn_model
 from ml.prepare_audio_dataset import (
+    SPEECH_CUTS,
+    apply_segment_cuts,
     categorize_real_files,
     compute_envelope_signature,
     generate_healthy_hdd_sound,
@@ -328,6 +330,23 @@ class TestDspAuditGuardFixes(unittest.TestCase):
         vibrato = self._windage(8.0, 0.5)
         self.assertTrue(self.guard.is_enterprise_spindle_windage(encode_audio_chunk(steady, sr=TARGET_SR), waveform=steady)[0])
         self.assertFalse(self.guard.is_enterprise_spindle_windage(encode_audio_chunk(vibrato, sr=TARGET_SR), waveform=vibrato)[0])
+
+
+class TestSpeechCuts(unittest.TestCase):
+    def test_apply_segment_cuts_removes_ranges_and_clamps(self):
+        sr = 100
+        y = np.arange(1000, dtype=np.float32)  # 10 s
+        out = apply_segment_cuts(y, [(0.0, 1.0), (5.0, 6.0), (9.5, 20.0)], sr=sr)
+        self.assertEqual(len(out), 1000 - 100 - 100 - 50)
+        self.assertEqual(out[0], 100.0)
+        self.assertNotIn(550.0, out)
+        self.assertEqual(out[-1], 949.0)
+
+    def test_speech_cut_ranges_are_valid(self):
+        for name, cuts in SPEECH_CUTS.items():
+            for start, end in cuts:
+                self.assertGreaterEqual(start, 0.0, name)
+                self.assertGreater(end, start, name)
 
 
 if __name__ == "__main__":

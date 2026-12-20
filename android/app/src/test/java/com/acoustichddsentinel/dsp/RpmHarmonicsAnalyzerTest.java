@@ -19,9 +19,13 @@ public class RpmHarmonicsAnalyzerTest {
     private RpmHarmonicsAnalyzer analyzer;
     private int sampleRate;
     private int numSamples;
+    /** Deterministyczny szum (seed na test, @Before), bez flake'ów od Math.random(). */
+    private static final long NOISE_SEED = 42L;
+    private java.util.Random noise;
 
     @Before
     public void setUp() {
+        noise = new java.util.Random(NOISE_SEED);
         analyzer = new RpmHarmonicsAnalyzer();
         sampleRate = DspConstants.SAMPLE_RATE; // 22050
         numSamples = DspConstants.CHUNK_SAMPLES; // 66150 (3.0s)
@@ -39,7 +43,7 @@ public class RpmHarmonicsAnalyzerTest {
                           + 0.15 * Math.sin(2.0 * Math.PI * 3.0 * f0 * t)
                           + 0.10 * Math.sin(2.0 * Math.PI * 4.0 * f0 * t)
                           + 0.05 * Math.sin(2.0 * Math.PI * 6.0 * f0 * t)
-                          + 0.02 * (Math.random() - 0.5);
+                          + 0.02 * (noise.nextDouble() - 0.5);
             samples[i] = (float) signal;
         }
 
@@ -63,7 +67,7 @@ public class RpmHarmonicsAnalyzerTest {
                           + 0.16 * Math.sin(2.0 * Math.PI * 3.0 * f0 * t)
                           + 0.10 * Math.sin(2.0 * Math.PI * 4.0 * f0 * t)
                           + 0.06 * Math.sin(2.0 * Math.PI * 6.0 * f0 * t)
-                          + 0.02 * (Math.random() - 0.5);
+                          + 0.02 * (noise.nextDouble() - 0.5);
             samples[i] = (float) signal;
         }
 
@@ -82,7 +86,7 @@ public class RpmHarmonicsAnalyzerTest {
         for (int i = 0; i < numSamples; i++) {
             double t = (double) i / sampleRate;
             double signal = 0.08 * Math.sin(2.0 * Math.PI * bpf * t)
-                          + 0.25 * (Math.random() - 0.5); // dominujący szum turbulentny
+                          + 0.25 * (noise.nextDouble() - 0.5); // dominujący szum turbulentny
             samples[i] = (float) signal;
         }
 
@@ -160,7 +164,7 @@ public class RpmHarmonicsAnalyzerTest {
             double t = (double) i / sampleRate;
             double signal = 0.30 * Math.sin(2.0 * Math.PI * f0 * t)
                           + 0.18 * Math.sin(2.0 * Math.PI * 2.0 * f0 * t)
-                          + 0.01 * (Math.random() - 0.5);
+                          + 0.01 * (noise.nextDouble() - 0.5);
             samples[i] = (float) signal;
         }
 
@@ -179,7 +183,7 @@ public class RpmHarmonicsAnalyzerTest {
             double t = (double) i / sampleRate;
             double signal = 0.30 * Math.sin(2.0 * Math.PI * beepFreq * t)
                           + 0.08 * Math.sin(2.0 * Math.PI * 3000.0 * t)
-                          + 0.01 * (Math.random() - 0.5);
+                          + 0.01 * (noise.nextDouble() - 0.5);
             samples[i] = (float) signal;
         }
 

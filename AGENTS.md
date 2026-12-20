@@ -41,8 +41,7 @@ AcousticHddSentinel/
 ├── AGENTS.md                          # Główny przewodnik i Single Source of Truth dla agentów AGY
 ├── README.md                          # Główna dokumentacja projektu dla ludzi i developerów
 ├── kontekst.md                        # Całościowe podsumowanie dotychczasowych etapów i audytów
-├── fineTuning.md                      # Dokumentacja prac optymalizacyjnych i wyników F1 >= 0.70
-├── NOTES.md                           # Notatki badawcze (koncepcja Seed Ensembling)
+├── TODO.md                            # Bieżące zadania, decyzje i wyniki CV (fineTuning.md i NOTES.md usunięto w 9987fb6)
 ├── requirements.txt                   # Zależności Python (PyTorch, Librosa, Scikit-learn, etc.)
 ├── .agents/                           # Customizacje agentów AGY (Antigravity CLI)
 │   ├── rules/
@@ -57,13 +56,14 @@ AcousticHddSentinel/
 │
 ├── ml/                                # 🧠 Pipeline uczenia maszynowego (PyTorch 2D CNN, DSP, eksport)
 │   ├── model_cnn.py                   # Architektura sieci 2D CNN w PyTorch (AcousticHddSentinelCNN, SMPC Option A & FusedEnsemblePyTorch)
-│   ├── dataset_pytorch.py             # PyTorch Dataset z preloadem RAM i SpecAugment (HddNpyDataset)
+│   ├── dataset_pytorch.py             # PyTorch Dataset z preloadem RAM i SpecAugment (HddNpyDataset); domyślnie zbiór treningowy w VRAM (GpuResidentLoader, train_cnn --no-gpu-resident wyłącza)
 │   ├── hdd_audio_encoder.py           # Enkoder audio do tensorów .npy zgodny z ADR-001
 │   ├── rpm_harmonics_analyzer.py      # Analizator pików częstotliwościowych, stacjonarności pitch w czasie (5 niespójnych przesunięć, interpolacja paraboliczna), ostrości piku (sharpness >= 6.0) oraz grzebienia harmonicznego RPM (5400/7200/10000)
 │   ├── hybrid_acoustic_sentinel.py    # Hybrydowa fuzja decyzyjna (DSP RPM Guard + OOD Ambient Rejection + SMPC Gałąź D + 2D CNN); badawcza, NIE używana przez aplikację
 │   ├── app_parity.py                  # diagnose_chunk_app_parity: decyzja okna 1:1 z MainViewModel.java (strażnik zawsze, P(fault) >= 0.70)
 │   ├── dsp_adversarial_guard.py       # Strażnik adwersarialny (detekcja wentylatorów PC slope<=-1.80, kurtoza, clipping, VAD)
 │   ├── prepare_audio_dataset.py       # Kategoryzator bazy audio i generator klasy 'normal'
+│   ├── calibrate_and_evaluate.py      # Rekalibracja biasu normal / progów OOD do <stem>.recalibrated.pt
 │   ├── train_cnn.py                   # Kompletny pipeline treningowy w PyTorch (AdamW, Label Smoothing, ROCm, SMPC)
 │   ├── train_ensemble.py              # Pipeline Seed Ensembling (komitet modeli o różnych ziarnach)
 │   ├── export_model.py                # Eksport do formatów ONNX (FP32/INT8), TorchScript z auto-sync do Androida
@@ -74,8 +74,13 @@ AcousticHddSentinel/
 │   ├── test_smpc_architecture.py      # Testy jednostkowe architektury Sub-Center Multi-Prototype Cosine (SMPC Option A, 17/17)
 │   ├── test_rpm_harmonics_analyzer.py # Testy jednostkowe analizatora harmonicznych obrotowych RPM i odrzucania głosu (14/14)
 │   ├── test_computer_sound_rejection.py # Decyzja okna jak w aplikacji (ml/app_parity.py, model INT8 z assetów): wentylatory, GPU, 45 dB, kolejność operacji (13 OK + 2 expectedFailure = znane różnice; nie jest dowodem odporności produktu)
-│   ├── test_dsp_guard_and_pipeline.py # Testy jednostkowe strażnika DSP, deduplikacji datasetu, enkodera oraz eksportu ONNX (14/14)
-│   ├── test_sampler_and_drive_split.py # Testy składu klasy 'normal' w samplerze i podziału po fizycznym dysku
+│   ├── test_dsp_guard_and_pipeline.py # Testy jednostkowe strażnika DSP, deduplikacji datasetu, enkodera oraz eksportu ONNX (13/13)
+│   ├── test_sampler_and_drive_split.py # Skład klasy 'normal' w samplerze, podział po fizycznym dysku, ukryte duplikaty (15/15)
+│   ├── test_training_provenance.py    # Proweniencja checkpointu i ochrona przed nadpisaniem (2/2)
+│   ├── test_export_and_calibration_safety.py # Eksport etapowy, parytet FP32/INT8, kalibracja biasu (12/12)
+│   ├── test_gpu_resident_loader.py    # GpuResidentLoader / spec_augment_batch: kolejność próbek i rozkład masek jak w ścieżce CPU (11/11)
+│   ├── test_low_priority_ml.py        # Ścieżki latentne ml/ z audytu 2026-12-16 (19/19)
+│   ├── test_low_priority_scripts.py   # Ścieżki latentne scripts/ z audytu 2026-12-16 (15/15)
 │   ├── verify_binary_verdict_and_real_drives.py # Test 320 okien rzeczywistych dysków laboratoryjnych + ambient + unseen test
 │   ├── verify_dsp_parity_python_java.py # Weryfikacja numerycznej parzystości DSP & RPM (Python vs Android Java 17)
 │   ├── verify_cnn_model.py            # 6-etapowy test weryfikacyjny sprawności modelu PyTorch
@@ -90,6 +95,12 @@ AcousticHddSentinel/
 │   ├── start_services.sh              # Skrypt uruchamiania usług Ollama i Open WebUI
 │   ├── stop_services.sh               # Skrypt zatrzymywania usług Ollama i Open WebUI
 │   ├── build_drive_map.py             # Szkic mapy nagranie -> fizyczny dysk (data/recording_drive_map.draft.csv)
+│   ├── check_near_duplicates.py       # Wykrywanie ukrytych duplikatów (korelacja z przesunięciem) w datasecie i holdoutach
+│   ├── cross_validate.py              # Walidacja krzyżowa po fizycznych dyskach (prepare / train --variant A|B|C)
+│   ├── cv_analyze.py                  # Analiza CV: bias cross-fit, metryki sesji, bootstrap po dyskach, ablacja DSP
+│   ├── run_cv_overnight.sh            # Pełny przebieg CV (warianty, powtórzenia, podsumowanie)
+│   ├── plot_cv_metrics.py             # Rysuje docx/diagrams/fig6_evaluation_metrics.png z cv_runs/cv_report_dsp_v2.json
+│   ├── evaluate_acceptance.py         # Kryteria akceptacji na poziomie nagrania (5 okien) z bootstrap CI
 │   ├── full_dataset_fault_detection_rate.py # Raport: wykrywalność awarii na całym datasecie audio (bez asercji)
 │   ├── evaluate_app_pipeline_on_dataset.py # Raport: ewaluacja potoku aplikacji z DSP vs bez DSP (bez asercji)
 │   ├── simulate_full_pipeline_dataset.py # Raport: symulacja pełnego potoku end-to-end na plikach WAV (bez asercji)
@@ -115,8 +126,8 @@ AcousticHddSentinel/
 ├── dataset_categorized/               # Nagrania źródłowe podzielone na 4 klasy
 ├── dataset_encoded/                   # 4 248 tensorów .npy z 313 nagrań (split_manifest.json: train 3 788, validate 170, test 290); synth_*, oe_* i github_hdds_* (oryginalne nagrania HDDSynth, nie syntetyki) tylko w train
 │
-├── training_output/                   # Produkcyjny model SMPC CNN v4, wagi i raporty ewaluacji (val_macro_f1 46.31%, test PyTorch Acc 59.34%)
-│   ├── best_hdd_cnn_model.pt          # Wagi produkcyjnego modelu SMPC CNN v4 PyTorch
+├── training_output/                   # Model w aplikacji smpc_v5_calibrated (zob. LAST_RUN_SUMMARY.md) i raporty; smpc_v6/ odrzucony (FPR 25.8%)
+│   ├── best_hdd_cnn_model.pt          # Wagi smpc_v5_calibrated (normal_logit_bias = 2.00)
 │   ├── fused_ensemble_model.pt        # Wagi zintegrowanego komitetu modeli
 │   ├── ensemble_model_1_seed_42.pt    # Model składowy komitetu (seed 42)
 │   ├── ensemble_model_2_seed_123.pt   # Model składowy komitetu (seed 123)
@@ -220,30 +231,31 @@ cd android && ./gradlew test
 
 ---
 
-## 5. Aktualne wyniki modelu produkcyjnego i ewaluacja całego datasetu (czysty dataset v4, 0 MD5 leakage)
+## 5. Aktualne wyniki: walidacja krzyżowa po fizycznych dyskach (2026-12-17)
 
 > [!WARNING]
-> **Liczby w tej sekcji są nieaktualne (audyt 2026-12-16).** Dotyczą modelu v4 i starego podziału (4 683 tensory). Obecny model produkcyjny to `smpc_v5_calibrated` (zob. `training_output/LAST_RUN_SUMMARY.md`), wytrenowany na podziale sprzed czyszczenia. `dataset_encoded/` liczy teraz 4 248 tensorów z 313 nagrań (train 3 788 / validate 170 / test 290, wg `split_manifest.json`) i nie jest niezależną ewaluacją tego modelu.
-> Zbiór `test` oraz holdouty (`4-min study` = 4 dyski z jednej sesji, `PC ambient` = 3 pliki) były używane przy wyborze wariantów. Wyniki raportuj z przedziałami ufności (bootstrap po nagraniach). Bramka „FPR <= 1% na 320 oknach” jest statystycznie nierozstrzygalna.
-- **Zbiór danych i ograniczenie pokrycia domenowego:**
-  - Po deduplikacji MD5 PCM oraz cross-formatowej deduplikacji obwiedniowej RMS (`corr >= 0.90`), usunięciu próbek syntetycznych/OE z `validate` i `test` oraz wydzieleniu `tests/recordings_4min_study/` i `data/raw/computer_ambient/` jako niezależnych zbiorów holdout, czysty zbiór `dataset_encoded/` liczy **4 683 tensory**: `train = 4 218`, `validate = 224` (100% real), `test = 241` (100% real, **0 wspólnych MD5** między splitami).
-  - Klasy mniejszościowe (`beeping`, `scratching`) nadal mają ograniczoną liczbę unikalnych nagrań źródłowych (fizyczny sufit generalizacji między nagraniami różnych modeli dysków).
-- **Model Produkcyjny (SMPC CNN v4, `val_macro_f1 = 46.31%`, `val_acc = 59.82%`, QDQ INT8 `1.18 MB` ze zgodnością argmax `99.11%` na `validate`):**
-  - **Zbiór testowy (`241` niewidzianych okien 3.0 s, 100% autentyczne nagrania):**
-    * **Raw PyTorch (`test_evaluation_summary.json`):** Accuracy **59.34%**, Macro F1 **43.02%** (`beeping` 27.91%, `clicking` 59.81% przy `91.43%` precision, `normal` 71.58% przy `92.73%` recall, `scratching` 12.77%).
-    * **BEZ DSP (ONNX FP32):** Accuracy **59.34%**, Macro F1 **43.02%**, Binary FPR **5.45%**.
-    * **PO DSP (App Pipeline FP32):** Accuracy **58.51%**, Macro F1 **41.19%** (`beeping` 23.81%, `clicking` 56.31%, `normal` 70.99%, `scratching` 13.64%), Binary FPR **5.45%**, Binary Recall **39.69%**, wykrywalność rotacji RPM na `normal` **37.3%**.
-- **Kompleksowa Ewaluacja na Całym Datasecie Audio (3 107 wycinków, 1 682 awarie):**
-  - **Czułość wykrywania awarii przy progu operacyjnym $P(\text{fault}) \ge 0.70$:** Raw **52.68%** → PO DSP **51.19%** (Test: **39.69%** przy FPR **5.45%**, Validate: **41.28%**, Train: **52.98%**).
-  - **Czułość wykrywania awarii przy standardowym progu $P(\text{fault}) \ge 0.50$ PO DSP:** **57.73%** (Test: **41.22%**, Validate: **48.62%**, Train: **59.92%**).
-  - **Wykrywalność per klasa uszkodzenia PO DSP (próg 0.70):**
-    * `beeping`: **30.13%** (116 / 385 wycinków)
-    * `clicking`: **52.53%** (394 / 750 wycinków)
-    * `scratching`: **64.17%** (351 / 547 wycinków)
-- **Niezależne zbiory Holdout oraz Macierz Testów:**
-  - **Holdout `4-min study` (320 okien rzeczywistych dysków HGST, Seagate, Toshiba, WD):** Raw FPR **0.00%** → DSP FPR **0.00%** (`0/320` fałszywych alarmów w FP32 i INT8!), detekcja RPM **40.9%**.
-  - **Holdout `PC ambient` (33 okna):** FP32 Raw FPR **3.03%** → DSP FPR **0.00%** (`0/33`); INT8 PO DSP FPR **3.03%** (`1/33`).
-  - **Macierz testów:** Android `./gradlew test` **133/133 PASS** (20 klas testowych, czysta Java 17); Python: `test_project_logic.py` **6/6**, `test_smpc_architecture.py` **17/17**, `test_rpm_harmonics_analyzer.py` **14/14**, `test_dsp_guard_and_pipeline.py` **14/14**, `test_computer_sound_rejection.py` **13 OK + 2 expectedFailure** (od H3 sprawdza decyzję aplikacji, nie fuzję hybrydową; dawne 8/8 dotyczyło `HybridAcousticSentinel`, którego aplikacja nie używa, więc nie dowodziło odporności produktu), `verify_dsp_parity_python_java.py` (`max_abs_diff = 6.01e-05 < 1e-4` + parytet RPM **7/7**).
+> **Model nie spełnia kryteriów akceptacji** (FPR ≤ 5% i czułość ≥ 85% na poziomie sesji 9 s, równa waga dysków). Wcześniejsze liczby (Macro F1 84.63%, Accuracy 70.74%, czułość 80.05%, wyniki v4 na 4 683 tensorach) są nieważne. Przyczyny: syntetyczna klasa `normal`, duplikaty między splitami, strojenie na `test` i ślepy test szczelności (szczegóły w README i TODO.md). Nie cytuj ich.
+
+- **Zbiór danych:** `313` nagrań → `4 248` tensorów (`train 3 788` / `validate 170` / `test 290`, `dataset_encoded/split_manifest.json`), podział po fizycznym dysku (`data/recording_drive_map.csv`). `synth_*`, `oe_*` i `github_hdds_*` (oryginalne nagrania HDDSynth) tylko w `train`. `validate` ma za mało dysków na wybór checkpointu lub biasu.
+- **Protokół główny** (`scripts/cross_validate.py`, `scripts/cv_analyze.py`; wyniki w `cv_runs/SUMMARY.md` i `cv_runs/SUMMARY_dsp_v2.md`):
+  - 5 foldów po `drive_id`, `179` dysków (`44` sprawne / `135` uszkodzone);
+  - sesja 9 s (5 okien): awaria, gdy co najmniej 2 okna mają P(fault) ≥ 0.70;
+  - bias `normal` dobierany cross-fit (cel FPR 5%);
+  - 95% CI z bootstrapu po dyskach.
+- **Wyniki** (CNN + DSP = strażnik po poprawkach M7/M8/M10/L1–L3):
+
+  | Wariant | Powt. | CNN: FPR / czułość | CNN + DSP: FPR / czułość |
+  | :--- | :---: | :---: | :---: |
+  | **A: przepis v5, seed 777** | 3 | `7.1%` (3.3–11.6) / `31.1%` (26.4–35.7) | `6.4%` (2.7–11.0) / `33.7%` (28.8–38.4) |
+  | B: komitet 777+42+123 | 1 | `5.1%` / `33.5%` | `5.0%` / `38.2%` (30.9–45.6) |
+  | C: `normal` 80/10/10 | 3 | `5.9%` / `23.5%` | `5.0%` / `23.2%` |
+
+  B ma 1 powtórzenie i dzieli seed 777 z A: obiecujący, niepotwierdzony. C ma istotnie niższą czułość niż A. Strażnik DSP nie zmienia istotnie FPR. Bias `normal` jest niestabilny między powtórzeniami (A: 2.2 / 3.8 / 3.45).
+- **Decyzja:** `smpc_v7` nie był trenowany, aplikacja zostaje na `smpc_v5_calibrated`. v5 nie był oceniony tym protokołem: na starym podziale po pliku miał FPR `7.27%` i czułość `48.09%` (potok aplikacji z DSP, wynik optymistyczny). `smpc_v6` (FPR 25.8%) nie został wyeksportowany. Kolejny krok to dane (więcej nagrań awarii z różnych dysków, holdout z telefonu), a nie strojenie przepisu na tej samej CV.
+- **Holdouty:** `4-min study` (4 dyski z jednej sesji, `320` okien) i `PC ambient` (`33` okna) są za małe, żeby rozstrzygać o FPR. Bramka „FPR ≤ 1% na 320 oknach” jest statystycznie nierozstrzygalna.
+- **Macierz testów (2026-12-17):**
+  - Python: `test_project_logic` 6/6, `test_smpc_architecture` 17/17, `test_rpm_harmonics_analyzer` 14/14, `test_dsp_guard_and_pipeline` 13/13, `test_computer_sound_rejection` 13 OK + 2 expectedFailure (prawdziwe błędy aplikacji: zatarte wrzeciono → `normal`, weto coil whine na syntetycznym 7200 RPM z drapaniem), `test_sampler_and_drive_split` 15/15, `test_training_provenance` 2/2, `test_export_and_calibration_safety` 12/12, `test_low_priority_ml` 19/19, `test_low_priority_scripts` 15/15, `test_gpu_resident_loader` 11/11;
+  - Android: `./gradlew test` 133/133.
 
 ---
 

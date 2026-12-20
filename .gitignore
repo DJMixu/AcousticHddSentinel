@@ -190,3 +190,8 @@ kod_v5_android_dsp.txt
 cv_cache/
 cv_runs/
 training_output/smpc_v6/*.pt
+
+# Odrzucone nagrania źródłowe (kwarantanna, tylko README w repo)
+data/rejected/**/*
+!data/rejected/**/
+!data/rejected/**/README.md

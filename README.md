@@ -98,10 +98,10 @@ Moduł [android/](android/) został zaimplementowany w **100% w czystej Javie 17
   | :--- | :---: | :---: |
   | A: przepis v5, CNN (3 powtórzenia) | `7.1%` (3.3–11.6) | `31.1%` (26.4–35.7) |
   | A: CNN + strażnik DSP | `6.4%` | `33.7%` |
-  | B: komitet 3 seedów, CNN + DSP (1 powtórzenie) | `5.0%` | `38.8%` (31.6–46.2) |
+  | B: komitet 3 seedów, CNN + DSP (1 powtórzenie) | `5.0%` | `38.2%` (30.9–45.6) |
   | C: inny skład klasy `normal`, CNN | `5.9%` | `23.5%` |
 
-  Strażnik DSP nie zmienia istotnie FPR. Bias klasy `normal` jest niestabilny między powtórzeniami (2.2 / 3.8 / 3.45), więc pojedynczy próg produkcyjny byłby arbitralny.
+  Wiersze „+ DSP” dotyczą strażnika po poprawkach M7/M8/M10/L1–L3 ([cv_runs/SUMMARY_dsp_v2.md](cv_runs/SUMMARY_dsp_v2.md)). Strażnik DSP nie zmienia istotnie FPR. Bias klasy `normal` jest niestabilny między powtórzeniami (2.2 / 3.8 / 3.45), więc pojedynczy próg produkcyjny byłby arbitralny.
 - **Model w aplikacji (`smpc_v5_calibrated`, [training_output/LAST_RUN_SUMMARY.md](training_output/LAST_RUN_SUMMARY.md)):** na starym podziale (`241` okien `test`): Accuracy `62.66%`, Macro F1 `53.32%` (`beeping` 47.62%, `clicking` 55.36%, `normal` 75.00%, `scratching` 35.29%); potok aplikacji z DSP: czułość `48.09%` przy FPR `7.27%` (próg $P(\text{fault}) \ge 0.70$). Wynik jest optymistyczny: ten `test` służył do wyboru wariantu, a podział był po pliku i zawierał duplikaty MP3/WAV. Holdout `4-min study`: FPR `0.31%` (1/320), `PC ambient`: `0/33`; przy 4 dyskach z jednej sesji to nie jest statystycznie rozstrzygające.
 - **`smpc_v6`** (podział po dyskach, `247` okien `test`): FPR `25.8%` (CI 10–45%), czułość `66.7%` (51–82%). Nie eksportowany.
 

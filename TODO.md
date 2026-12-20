@@ -1,5 +1,96 @@
 # Zadania do wykonania — Acoustic HDD Sentinel
 
+## [P0] Nowe nagrania i audyt obecnych (2026-12-18/19)
+
+Kandydaci i skrypty audytu: `~/hdd_harvest_2026-12-19/` (`harvest/<agent>/`, `audit/`; kopia scratchpadu sesji z 2026-12-19, 6.8 GB, 16 402 pliki).
+
+### Zrobione (niezatwierdzone w git)
+- [x] `ml/prepare_audio_dataset.py`: `SPEECH_CUTS` + `apply_segment_cuts` wycinają mowę z 4 nagrań (odsłuch użytkownika; 3 fałszywe alarmy Silero to dźwięk dysku i zostają). Test `TestSpeechCuts` w `tests/test_dsp_guard_and_pipeline.py`.
+- [x] Usunięte do `data/rejected/2026-12-18/` (README z powodami) i dopisane do `known_ood_non_acoustic`: `archive_slowly_degenerating_hdd` (muzyka, 597 z 1293 tensorów train/scratching), `freesound_250214`, `freesound_250217` (cewka indukcyjna). `dataset_categorized/` i `dataset_encoded/` jeszcze je zawierają: regeneracja dopiero przy integracji.
+- [x] Zebrano 1276 fragmentów (5 subagentów): YouTube 932 (~771 dysków), datasety 124 (49), Freesound 114 (~102), tropy Gemini 58 (53, w tym rlab.ru z etykietami laboratoryjnymi), archiwa 48 (~38).
+- [x] Deduplikacja 4 warstwy (MD5, korelacja przebiegu, obwiednia, log-mel odporny na zmianę prędkości 0.90–1.10). Reguła: duplikat = warstwa 2 ≥ 0.5 LUB warstwa 4 ≥ 0.7; 0.55–0.7 = do sprawdzenia.
+
+### Tabela kandydatów i sprawdzenie danych (2026-12-19)
+Ścieżki względem `~/hdd_harvest_2026-12-19/`.
+- Skrypty: `audit/build_candidate_table.py`, `audit/verify_l2_edges.py`, `audit/verify_lag_consistency.py`.
+- Wyniki w `audit/table/`:
+  - `candidates.csv`: 1285 wierszy = 1276 + 9 z `manifest_known_drive_extra`; kolumny `group_strict`, `group_conservative`, flagi, `action`, `binary_hint`, `binary_source`, `ast_flag`;
+  - `edges.tsv`, `rejected_copies.tsv`, `components.tsv`, `l2_verify.tsv`, `l2_lagcons.tsv`, `unknown_binary.tsv`, `ast_screen.tsv`, `REPORT.md`.
+
+- **L2 (korelacja przebiegu ≥ 0.5) nie dowodzi kopii.**
+  - Wrzeciono 7200 RPM ma kwarcowo stabilizowane 120 Hz. Harmoniczne 240/360/480/960 Hz i brum sieci dają r = 0.5–0.93 między różnymi dyskami (np. 13 filmów TheDragonFire123 z różnymi modelami).
+  - Test rozstrzygający to spójność przesunięcia: krótszy plik w oknach 2.5 s, dla każdego okna `lag − offset`, odsetek okien w ±20 ms od mediany.
+    - 4 jednoznaczne kopie: 1.00 (samsung mp3/wav, `wd_loud_clicking`, `seagate_laptop_clicking`↔`utj`, Tri-State).
+    - 70 par różnych dysków: ≤ 0.20.
+  - Z 51 krawędzi L2 potwierdzone są tylko 4 (86box ×2, `seagate_laptop`↔`utj`, deervo teac 0.5). 47 ma status „niepotwierdzone”: łączy tylko `group_conservative`.
+  - Wspólnego intra kanału nie ma: okna 0–2 s ze 150 par filmów mają medianę r = 0.10.
+- **Para M6 z projektu** `acs_seagate_seized_spindle_motor_m4a` ↔ `seagate_barracuda_seized_stiction`:
+  - test jej nie potwierdza: okna z r 0.84–0.90 mają rozrzucone przesunięcia;
+  - to sygnał stacjonarny, więc test nie rozstrzyga, czy to kopia, czy ten sam ton;
+  - wspólny `drive_id` zostaje (bezpieczne).
+- **Kopie do odrzucenia: 4** (wcześniej podawałem 11; 5 z tamtych to inne nagrania tych samych dysków, a nie kopie):
+  - odrzucamy: `freesound_116033` i `466711` (identyczne z `data/raw`), `tristate_beep_0` (L4 0.79), `yt_utj_qIJBAJA_0` (L4 0.74, przesunięcie spójne);
+  - druga próbka Tri-State była odrzucona już przy zbieraniu;
+  - `325704/5/6`, `637061`, `829469` dziedziczą `drive_id` z projektu.
+- **Nierozstrzygnięte:** `yt_yOe3dqp_JwM_0` (vs `oe_pc_fan_turbulent_09`), `yt_zNIp2ME5TZU_1` i `yt_29R3bcb6y1I_0` (vs `freesound_718351`).
+  - Przesunięcie jest niespójne (0.00), więc to nie kopia próbka w próbkę.
+  - Nie da się jednak wykluczyć kopii sygnału stacjonarnego.
+  - Do czasu odsłuchu: wspólna grupa z nagraniem projektu (`group_conservative`), nie odrzucać i nie rozdzielać.
+- **Integracja: grupować po `group_conservative`** (977 grup; bezpieczne dla przecieku, kosztuje tylko balans foldów).
+  - Zawiera huby, które po odsłuchu można rozbić:
+    - 13 dysków TheDragonFire123 + `cjpQURxNsSI` + `freesound_704852` (15 plików);
+    - `mMFEn9ydykg_2` (4 s) z 7 nagraniami różnych dysków (13);
+    - toshiba/„Beeping Sound” przez L4 0.55–0.7 (21).
+  - `group_strict` (1018 grup) uwzględnia tylko potwierdzone kopie.
+- **Odsłuch (przygotowane):**
+  - `audit/listen/zone055/`: 17 par L4 0.55–0.6, środek plików; dla prędkości ≠ 1 dodatkowo warianty `_Bx<f>` i `_Bdiv<f>` z przeskalowanym B;
+  - `audit/listen/l2_aligned/`: 12 par wyrównanych według przesunięcia, w tym `x10`–`x12` dla nierozstrzygniętych;
+  - `audit/listen/ast_flags/`: 21 okien z mową lub muzyką według AST spoza YouTube (Silero nie wykrył tam mowy): rlab ×7, `elektroda_54`, `freesound_411735`, `commons_danielw_8gb_amigaone_copy`, `ia_nintariman_death_of_a_hard_drive` (muzyka 0.59; konto muzyka, możliwy sound design). YouTube przeszedł AST (Music ≥ 0.2, Speech ≥ 0.25) już przy zbieraniu.
+- **Muzyka w opisach (do odsłuchu):**
+  - `yt_1nzUMAbAudw_0/1`: „Muzyka: własna i bank muzyki Front Music”;
+  - `yt_OBt2s0zVwV4_0`: TheDragonFire123, „the music in this video”;
+  - `yt_b-LBsvN1jCs_0`: soundtrack Lotus III;
+  - nieznany „わかる人にはわかる、HDDの恐怖の音” (PCテクニカ): „BGM”.
+- **`unknown` → `binary_hint`** (Qwen 3.8 extract z tytułu, opisu i dowodu etykiety, kontrola regułą słów kluczowych; `class_hint` bez zmian):
+  - 387 plików: FAULTY 251 (185 zgodne z regułą), HEALTHY 31, UNCLEAR 105;
+  - wyrywkowo 8 sporów: LLM miał rację w 7.
+  - Podział FAULTY z opisu: objaw słyszalny 146 plików / 117 grup; bez opisu objawu 88 / 73; bez objawu dźwiękowego (dead from the box, failing bez szczegółów) 17 / 11.
+  - Uwaga: awaria bez słyszalnego objawu w ewaluacji CV liczy się jako pominięcie i zaniża czułość.
+- **Przyrost** (bez 4 kopii; grupy strict ≈ dyski, górna granica):
+
+  | | Projekt | Kandydaci |
+  |---|---:|---:|
+  | Zdrowe | 44 dyski | ~471 grup, 6.2 h (TheDragonFire123 ~150; 124 pętle emulatorów z `datasets/` = 49 grup) |
+  | Awarie z typem (clicking/scratching/beeping) | 135 dysków | 262 grupy (305 plików) |
+  | Awarie tylko z opisu, objaw słyszalny | — | 117 grup |
+  | Awarie tylko z opisu, objaw nieopisany / bez objawu | — | 73 / 11 grup |
+  | Niejasne | — | 94 grupy, 0.6 h |
+
+- **Pasmo a klasa** (po scaleniu, bez `unknown`): pasmo < 8 kHz ma 9% zdrowych (60/634) i 15% awarii (68/455); bez TheDragonFire123: 12% vs 15%. Wśród awarii: beeping 24%, scratching 20%.
+- **TheDragonFire123:**
+  - 177 segmentów (175 normal), 168 filmów, około 1/3 zdrowych dysków po scaleniu;
+  - `hf_share` niższy niż u innych zdrowych (mediana 0.0008 vs 0.0032);
+  - opcje: (a) limit wagi kanału w samplerze; (b) kanał jako jedna grupa, co psuje stratyfikację foldów.
+
+### Do zrobienia
+- [ ] Odsłuch: `audit/listen/zone055/` (17), `l2_aligned/` (12), `ast_flags/` (21), 4 filmy z muzyką w opisie; decyzja o hubach (TheDragonFire123/`cjpQ`, `mMFEn9ydykg_2`, toshiba/„Beeping Sound”) oraz `yOe3dqp_JwM_0`/`zNIp2ME5TZU_1`/`29R3bcb6y1I_0`.
+- [ ] Decyzja: czy awarie tylko z opisu z objawem słyszalnym (117 grup) wchodzą do ewaluacji binarnej CV; do treningu 4-klasowego potrzebny typ.
+- [ ] Decyzja: 124 pętle emulatorów z `datasets/` (86box, deervo, hddsynth); obecnie HDDSynth tylko w train.
+- [ ] Decyzja: bias kanału TheDragonFire123 (opcja a lub b wyżej).
+- [ ] Decyzja: pasmo (filtr 8 kHz dla wszystkich nagrań albo ablacja w CV).
+- [ ] Odsłuch: `unknown` z `binary_hint` UNCLEAR (105) i sporne LLM/reguła (`binary_source` `*_kw_disagree`, 145), qT5PxfwpOTE, t_aFzI0kwKQ, WAR8kMPrZJs, AB89cJ0jHI4.
+- [ ] Integracja (za zgodą użytkownika): jedna regeneracja datasetu (cięcia + usunięcia + nowe dane), aktualizacja `data/recording_drive_map.csv`, `scripts/check_near_duplicates.py`, testy, nowa CV po dyskach.
+- [ ] Przed treningiem z nagraniami kontaktowymi: balans `mic_type` między klasami i ablacja z/bez kontaktowych w CV.
+
+### Decyzje użytkownika
+- [ ] 9 plików z emulatorów SSD ma fałszywe etykiety awarii (to zdrowe dyski: `github_clicker_loop_1..3` = Toshiba MG04A, deervo `fujitsu_mpg3204at`, `ibm_deskstar_75gxp`, `quantum_bigfoot` ×2 każdy; 7 z 9 w validate/test): przenieść do `normal` czy usunąć?
+- [ ] `freesound_137209` (prawdopodobnie zakłócenia EM, Akai MPC): usunąć?
+- [ ] `freesound_825619` („seamless loop”): zostawić?
+- [ ] `freesound_272341` (Ghostcodex, pakiet może zawierać kopie Northwind): sprawdzić z Northwind. *(2026-12-19: brak dopasowania do żadnego nagrania projektu, w tym Northwind: nie ma go wśród par L2 > 0.5 (M6) ani wśród 80 najlepszych par L4 (próg listy 0.34, `audit/speed_calib.tsv`). Zostaje pytanie o obróbkę artystyczną.)*
+- [ ] Commit bieżących zmian na `audit/v6-prep`.
+
+---
+
 ## [Ustalenie 2026-12-17] Skąd wzięły się zawyżone wyniki historyczne
 
 Źródło: historia git oraz sesje AGY (`~/.gemini/antigravity-cli/brain/b155a9ec-…/app_audit_report.md` C1, `brain/161d1486-…/python_pipeline_audit_report.md` K1).
@@ -13,9 +104,9 @@
 
 ### Zadania
 - [x] README: sekcja wyników przepisana na CV po dyskach i v5, stare liczby wycofane z wyjaśnieniem (2026-12-17).
-- [ ] `docx/diagrams/fig6_evaluation_metrics.png` i `docx/TECHNICAL_DOCUMENTATION.md` (+ PDF): nadal pokazują stare, zawyżone liczby. Wygenerować z `cv_runs/cv_report.json`. Odnośnik do fig6 usunięto z README.
-- [ ] `AGENTS.md` §5: zastąpić nieaktualne liczby v4 wynikami CV po dyskach.
-- [ ] `fineTuning.md`: dopisać na górze, że 84.63% jest nieważne (syntetyczny `normal`, wyciek, strojenie na `test`).
+- [x] (2026-12-17) `docx/diagrams/fig6_evaluation_metrics.png`: nowy wykres generuje `scripts/plot_cv_metrics.py` z `cv_runs/cv_report_dsp_v2.json`. `docx/TECHNICAL_DOCUMENTATION.md` i PDF: przepisano rozdziały o zbiorze danych i ewaluacji (CV po dyskach, stare liczby wycofane), NFR-01/NFR-05 i baner stanu. Reszta dokumentu (architektura, trening) pochodzi z 25.11. PDF zbudowany pandoc + xelatex; brakujący szablon kolorów `PrimaryNavy`/`AccentBlue` zastąpiono nagłówkiem `-H` z własnymi definicjami, więc odcienie mogą się różnić od oryginału. Przebudowa: `cd docx && pandoc TECHNICAL_DOCUMENTATION.md -H pandoc_colors.tex -o TECHNICAL_DOCUMENTATION.pdf --pdf-engine=xelatex`. Nadal nieaktualne: `fig1_system_architecture.png` (388 plików, 6 840 tensorów; poza tym rysunek jest o ~24 pt za wysoki na stronę, tak jak w starym PDF) i FR-01 (6-etapowa kaskada fuzji, której aplikacja nie używa).
+- [x] (2026-12-17) `AGENTS.md` §5: wyniki CV po dyskach, macierz testów z bieżącego uruchomienia; mapa plików §3 poprawiona (usunięte `fineTuning.md`/`NOTES.md`, dodane nowe testy i skrypty CV).
+- [x] `fineTuning.md`: nieaktualne. Plik usunięto w `9987fb6` (2026-11-25); wycofanie 84.63% jest w README, AGENTS.md §5 i TECHNICAL_DOCUMENTATION.
 - [ ] Rozważyć usunięcie `synth_*` z klasy `normal` także w `train` (dziś 17% masy klasy przez `--normal-composition`), bo to sygnał „syntetyk = zdrowy”, którego nie ma w terenie. Decyzja użytkownika; sprawdzić w CV, nie na `test`.
 
 ---
@@ -28,7 +119,7 @@ Po audycie i czyszczeniu nagrań (`ml/prepare_audio_dataset.py` + `ml/hdd_audio_
 - poprawiono klasyfikację **4** plików (`wd_5000gb_slowclicking_spindown` -> `clicking`; `freesound_71929`, `freesound_637063`, `freesound_825619` -> `normal`),
 - odizolowano pliki `github_hdds_*` (oryginalne nagrania `HDDSynth`, liczone jako `real`) wyłącznie do `train`.
 
-Nowy `dataset_encoded/` liczy **4 300 tensorów `.npy`** (`train = 3 908` / 248 plików, `validate = 167` / 25 plików, `test = 225` / 40 plików: 142 awarie, 83 sprawne). Obecny model produkcyjny `smpc_v5_calibrated` był trenowany przed czyszczeniem (inne przetasowanie grup), więc na nowym `dataset_encoded/test` osiąga `Recall = 61.27%`, `Precision = 89.69%`, ale `FPR = 12.05%` (`> 10.0%`). Konieczne jest czyste przetrenowanie `smpc_v6` od zera.
+*(Historyczne, sprzed regeneracji 2026-12-16; obecnie 4 248 = 3 788 / 170 / 290.)* Nowy `dataset_encoded/` liczy **4 300 tensorów `.npy`** (`train = 3 908` / 248 plików, `validate = 167` / 25 plików, `test = 225` / 40 plików: 142 awarie, 83 sprawne). Obecny model produkcyjny `smpc_v5_calibrated` był trenowany przed czyszczeniem (inne przetasowanie grup), więc na nowym `dataset_encoded/test` osiąga `Recall = 61.27%`, `Precision = 89.69%`, ale `FPR = 12.05%` (`> 10.0%`). Konieczne jest czyste przetrenowanie `smpc_v6` od zera.
 
 ---
 
@@ -60,7 +151,7 @@ Nowy `dataset_encoded/` liczy **4 300 tensorów `.npy`** (`train = 3 908` / 248 
     - **Bias niestabilny:** bias całej puli OOF dla A: 2.2 / 3.8 / 3.45 w kolejnych powtórzeniach, per fold 0.3–4.0; C 3.6–5.35. Pojedynczy bias produkcyjny byłby arbitralny na poziomie ±1 logitu. To problem większy niż wybór wariantu.
     - **Wniosek:** wąskim gardłem jest czułość (~30%) przy FPR ≈ 5%, a nie wybór wariantu. Kolejne kroki to dane i sygnał (więcej nagrań klas awarii z różnych dysków, holdout z telefonu), a nie strojenie przepisu na tej samej CV (ryzyko przeuczenia się do CV).
   - Trening produkcyjny `smpc_v7` wstrzymany: nie da się go wdrożyć, a `export_model.py` nie obsługuje komitetu (klasy sprawdzane z jednego checkpointu).
-- [ ] **Ablacja na v6:** CNN-only vs pełna fuzja `hybrid_acoustic_sentinel.py`. Fuzję przenosimy do Javy tylko przy realnym zysku FPR/czułości; inaczej Python upraszczamy do progu z aplikacji.
+- [ ] **Ablacja na v6:** CNN-only vs pełna fuzja `hybrid_acoustic_sentinel.py`. *(2026-12-17: v6 odrzucony; do decyzji, czy robić ablację na logitach CV, `cv_runs/*/session_logits.csv`.)* Fuzję przenosimy do Javy tylko przy realnym zysku FPR/czułości; inaczej Python upraszczamy do progu z aplikacji.
 - [ ] **Niezależny holdout** nagrany docelowym telefonem (liczba dysków: do ustalenia z użytkownikiem). Nieużywany przy żadnej decyzji.
 - [ ] **Kalibracja progu RMS** (`0.0015–0.002`) na nagraniach z telefonu.
 - [ ] **Android na telefonie:** potwierdzić 5 okien na sesję. Osobny wątek inferencji tylko jeśli `AudioRecord` nadal gubi próbki. Zero GC Churn i decymator po v6.
@@ -128,7 +219,7 @@ Pełny opis (root cause, scenariusz, diff, testy): [docx/audit-ml-2026-12-16.md]
 - [x] **H2 – etykiety po podciągu nazwy** (2026-12-16): odsłuch użytkownika — `toshiba_degrading_bearings-1` = scratching, `Head Crash HDD` = clicking (jawnie w `specific_overrides`). `classify_by_filename()`: „ring” tylko jako osobny token (pozostałe słowa jako podciąg, bo nazwy bywają sklejone: `acs_badhead`). Porównanie starej i nowej reguły na 358 plikach `data/raw`: różnice tylko dla plików z jawnym nadpisaniem. Test w `tests/test_sampler_and_drive_split.py`.
 - [x] **M2 – zabezpieczenie v5 i proweniencja** (2026-12-16): odmowa nadpisania bez `--overwrite` (przed epoką 1), zapis `best_hdd_cnn_model.tmp.pt` → `os.replace` po kalibracji, `checkpoint["hparams"] = vars(args)` i `split_manifest_sha256`. Test: `tests/test_training_provenance.py`.
 - [x] **M1 – `calibrate_and_evaluate.py`** (2026-12-16): `--ood-threshold-min` domyślnie z checkpointu; zapis do `<stem>.recalibrated.pt` (nadpisanie tylko z `--in-place`); `test_evaluation_summary.json` scalany (klucz `recalibration`); bramka `--min-bias-recordings 15`. Test: `tests/test_export_and_calibration_safety.py` (12/12).
-- [ ] **M4 – mapa dysków:** kod gotowy (2026-12-16): `load_drive_map` rzuca przy braku pliku/kolumn `plik`, `drive_id`; RNG per klasa (`random.Random(f"{seed}:{cls}")`); testy z `drive_map={}`. **Zostaje: commit `data/recording_drive_map.csv`.**
+- [x] **M4 – mapa dysków:** kod gotowy (2026-12-16): `load_drive_map` rzuca przy braku pliku/kolumn `plik`, `drive_id`; RNG per klasa (`random.Random(f"{seed}:{cls}")`); testy z `drive_map={}`. Mapa zacommitowana w `5fcec0f`.
 - [x] **M5 – manifest splitu** (2026-12-16): enkoder zapisuje `split_manifest.json` (plik, klasa, split, group_key, n_tensors, sha256 mapy, seed), `train_cnn` i `model_card.json` zapisują jego hash. `evaluate_acceptance`, `full_dataset_*`, `evaluate_app_pipeline_*`, `simulate_*` czytają manifest i odmawiają przy niezgodnym/brakującym hashu (v5/v6 nie mają hasha → tylko z `--allow-legacy-split` i ostrzeżeniem).
 - [x] **M6 – ukryty duplikat** (2026-12-16): `max_shifted_correlation()` (przebieg 8 kHz, pasmo 150–3500 Hz, krótszy plik przesuwany wzdłuż dłuższego, bez bramki długości) + `scripts/check_near_duplicates.py` (dataset + OE + holdouty ambient/4-min study; ~1 min). Wynik: 2 pary > 0.5 (99.9 percentyl par: 0.25): `wd_loud_clicking` ↔ `WD_bad_heads_click_of_death` (0.94) i `acs_seagate_seized_spindle_motor_m4a` ↔ `seagate_barracuda_seized_stiction` (0.67, okna z tonem 0.80–0.89 przy stałym przesunięciu) — obie pary mają teraz wspólny `drive_id`; 0 błędów. Test w `tests/test_sampler_and_drive_split.py`.
 - [x] **M3 – `rmtree` przed walidacją** (2026-12-16): `assert_safe_output_dir()` (/, $HOME, korzeń projektu, `data/`, `data/raw`, wyjście = wejście lub zagnieżdżone, puste wejście) w enkoderze i `prepare_audio_dataset.py`; enkoder liczy split przed kasowaniem. Testy w `tests/test_sampler_and_drive_split.py`.
@@ -166,46 +257,57 @@ Pełny opis (root cause, scenariusz, diff, testy): [docx/audit-ml-2026-12-16.md]
   - L16: jeden klucz grupy się zmienił (`acs_seagate_500gb_7200_10_m4a` → `acs_seagate_500gb_7200`); split bez zmian, bo nadpisuje go mapa dysków.
   - `train_ensemble.py` trenuje członków przez `train_cnn.run_training`, domyślnie do `training_output/ensemble`; ranking na validate. Raporty aplikacji używają `diagnose_chunk_app_parity`. Na obecnych danych liczby się nie zmieniły (okna z RMS < 0.002 i tak są odrzucane wcześniej).
   - Usunięto `check_and_boost_audio` razem z jego testami.
-- [ ] **`model_cnn.py`:**
+- [x] **`model_cnn.py`** (`ba3dca6`; L5 do decyzji, zob. wyżej):
   - `_load_from_state_dict` obchodzi `strict=True` i tworzy `zeros_like` na urządzeniu checkpointu (L5);
   - walidacja H/W = (128, 259) (L10);
   - ostrzeżenie, gdy `normal_logit_bias` jest kalibrowany przy wyłączonym `use_open_set` (L6).
-- [ ] **`train_cnn` / `dataset_pytorch`:**
+- [x] **`train_cnn` / `dataset_pytorch`** (`ba3dca6`):
   - `drop_last`, gdy `len % batch_size == 1` (L11);
   - `try/finally` od `train_ds.augment = False` (L13);
   - `worker_init_fn` oparty na `torch.initial_seed()`;
   - `normal_weight_cap` tylko dla klasy normal;
   - walidacja kształtu i NaN w `HddNpyDataset`;
   - błąd, gdy val/test ma klasę spoza train (L15).
-- [ ] **`hdd_audio_encoder.py`:**
+- [ ] **`hdd_audio_encoder.py`** (`ba3dca6`: wszystko poza L14):
   - kwoty grup przez `round` lub największą resztę; klasa z mniej niż 3 grupami → train z ostrzeżeniem (L14);
   - `sr != TARGET_SR` → `ValueError`;
   - `normalize_tensor_zscore`: `moveaxis` i `nan_to_num` jak w Javie;
   - wykrywanie kolizji nazw `{stem}_chunkNNN`;
   - regexy kluczy grup (L16).
-- [ ] **`prepare_audio_dataset.py`:**
+- [x] **`prepare_audio_dataset.py`** (`ba3dca6`):
   - licznik błędów i `sys.exit(1)` zamiast cichych `except` (L17); błąd parsowania `speech_vad_results.json` ma być fatalny;
   - walidacja `category_hint`;
   - blokada odrzuconych ID Freesound we wszystkich katalogach;
   - usunąć `check_and_boost_audio` (martwy kod, łamie zasadę „gate before gain”).
-- [ ] **Ensemble:**
+- [x] **Ensemble** (`ba3dca6`):
   - `train_ensemble` i `compare_ensembles` ujednolicić z `train_cnn`;
   - ranking na validate, nie na test;
   - sprawdzanie, czy `fused_ensemble_model.pt` pasuje do członków;
   - `seeds=[]` → `ValueError`;
   - przekazywać `use_smpc`.
-- [ ] **`dsp_adversarial_guard.py`:**
+- [x] **`dsp_adversarial_guard.py`** (`ba3dca6`):
   - `np.asarray` zamiast `np.array(copy=False)`;
   - opcjonalny parametr `classes=`;
   - `nan_to_num` na wejściu `probs`.
-- [ ] **Dokumentacja:**
-  - liczby tensorów w AGENTS.md/TODO (faktycznie 4 318: 3 938 / 133 / 247);
+- [x] **Dokumentacja** (2026-12-17):
+  - liczby tensorów: według `dataset_encoded/split_manifest.json` i plików na dysku jest 4 248 (3 788 / 170 / 290, 313 nagrań). AGENTS.md i README były poprawne. Wcześniejsza notka „4 318: 3 938 / 133 / 247” opisywała split, z którego trenowano v6, a nie obecny `dataset_encoded/`;
   - `github_hdds_*` to oryginalne nagrania HDDSynth, nie syntetyki. Poprawić opis w enkoderze i w kontekście wyżej; sampler i test liczą je poprawnie jako `real`.
+
+---
+
+## [Ustalenie 2026-12-17] Trening GPU-resident jako domyślny
+
+- **Kary SMPC `sum` vs `mean`:** sprawdzono na jednym foldzie (fold 0, powt. 0, seed 777; `cv_runs/exp_weak_smpc/`). Kary 12× i 54× słabsze (= `mean` z lambdami v5) podnoszą `inter_cos` z 0.101 do 0.221. Pole pod krzywą FPR–czułość bez zmian (0.794 vs 0.790). Czułość przy FPR ≤ 10%: −3.3 pp (CI −21.5…+14.8). Bez pełnej CV; zostaje `sum`.
+- **Wąskie gardło treningu było na CPU:** SpecAugment per próbka i składanie batchy w głównym wątku (`num_workers=0`), ok. 8.5 rdzenia, karta słabo obciążona.
+- **Rozwiązanie:** `GpuResidentLoader` + `spec_augment_batch` w `ml/dataset_pytorch.py`. Cały train/validate foldu trafia do VRAM raz, SpecAugment działa wektorowo na GPU. Kolejność próbek jest z tego samego samplera, więc identyczna jak w DataLoaderze. **Domyślnie włączone** w `train_cnn.py`; `--no-gpu-resident` wraca do starej ścieżki. Fallback na CPU, gdy zbiór > 50% wolnej VRAM albo urządzenie to CPU.
+- **Pomiar** (fold 0, przepis CV): 8.5 s zamiast 20.8 s na epokę (2.4×). Test: `tests/test_gpu_resident_loader.py` (11/11): kolejność próbek, `drop_last`, geometria i rozkład masek vs `SpecAugmentPyTorch`, szum/gain, determinizm.
+- **Uwaga o porównywalności:** strumień losowy augmentacji jest inny niż w ścieżce CPU, więc wyniki nie są bit w bit takie same jak w CV z 2026-12-17 (A/B/C, v5, v6). Przy porównaniu nowego wariantu z A trzeba albo przeliczyć A domyślną ścieżką, albo trenować oba z `--no-gpu-resident`.
+- [ ] Teraz CPU przestało być wąskim gardłem, więc warto sprawdzić 2–3 foldy równolegle w `scripts/cross_validate.py`.
 
 ---
 
 ## [P1 / Backlog] Dalsze usprawnienia po wdrożeniu `smpc_v6`
 - [ ] **Selektywna kuracja `data/raw/harvested_freesound/` (32 pliki):** przegląd ręczny i włączenie wartościowych nagrań realnych dysków (np. `7200_RPM_20TB_server_disk_under_heavy_load`, `4-Disk_Storage_Server_Running`, `NAS_drive_running`, `Harddrive_2tb_failure`, `Old_crashed_hard_drive`) z jednoczesnym odfiltrowaniem SFX (`typewriter_sfx`, `CD_Sounds_2`, `long_chain_falling_on_hard_drive_and_fork`).
-- [ ] **Determinizm testu Android `RpmHarmonicsAnalyzerTest.java`:** zastąpić niezasiane `Math.random()` w `test5400RpmDetection` / `test7200RpmDetection` deterministycznym `new java.util.Random(42)` w celu eliminacji sporadycznego flake'a w `testReleaseUnitTest`.
+- [x] (2026-12-17) **Determinizm testów Android** (`RpmHarmonicsAnalyzerTest`, `DspEdgeCasesTest`): `Math.random()` → `java.util.Random(NOISE_SEED = 42)` tworzony w `@Before`. 133/133; obie klasy przechodzą też dla seedów 1, 7, 1234 i 99991. Pierwotnie: zastąpić niezasiane `Math.random()` w `test5400RpmDetection` / `test7200RpmDetection` deterministycznym `new java.util.Random(42)` w celu eliminacji sporadycznego flake'a w `testReleaseUnitTest`.
 - [ ] **Odświeżenie komitetu 3 modeli (`ml/train_ensemble.py`):** przetrenować `ensemble_model_{1..3}` na oczyszczonym datasecie (obecne checkpointy zespołu pochodzą sprzed zmian SMPC/czyszczenia).
 - [ ] **Porządek w Git:** po pozytywnej weryfikacji `smpc_v6` usunąć zbędne tymczasowe artefakty (jeśli występują, np. `docx.zip`) i utworzyć czysty commit zmian kodu oraz modeli produkcyjnych.

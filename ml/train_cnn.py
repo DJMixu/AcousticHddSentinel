@@ -40,7 +40,7 @@ if str(current_dir) not in sys.path:
     sys.path.insert(0, str(current_dir))
 
 from model_cnn import build_hdd_cnn_model, AcousticHddSentinelCNN, INPUT_SHAPE
-from dataset_pytorch import resolve_dataset_dir, create_pytorch_dataloaders, calibrate_open_set_prototypes
+from dataset_pytorch import resolve_dataset_dir, create_pytorch_dataloaders, calibrate_open_set_prototypes, make_gpu_resident
 from hdd_audio_encoder import SPLIT_MANIFEST_NAME, split_manifest_sha256
 from torch.utils.data import DataLoader
 
@@ -471,6 +471,7 @@ def run_training(
     overwrite: bool = False,
     min_bias_recordings: int = 0,
     save_test_logits: bool = False,
+    gpu_resident: bool = True,
 ):
     # Audyt M2: odmowa nadpisania istniejącego modelu (np. produkcyjnego v5) jeszcze przed epoką 1.
     best_model_path = Path(output_dir) / "best_hdd_cnn_model.pt"
@@ -524,6 +525,11 @@ def run_training(
             "Wykryto próbę podwójnego ważenia klas: przy WeightedRandomSampler wagi straty muszą być jednostkowe."
         )
         class_weights = torch.ones_like(class_weights)
+    if gpu_resident and device.type == "cuda":
+        # Cały train/validate w VRAM, SpecAugment wektorowo na GPU; kolejność próbek z tego samego samplera.
+        train_loader = make_gpu_resident(train_loader, device, seed=seed)
+        val_loader = make_gpu_resident(val_loader, device, seed=seed)
+        print(f"      GPU-resident: train={type(train_loader).__name__}, validate={type(val_loader).__name__}")
     print(f"      Wykryto {num_classes} klas: {classes}")
     print(f"      Zbalansowane wagi klas: {class_weights.tolist()}")
 
@@ -830,6 +836,9 @@ def main():
                         help="Pozwól nadpisać istniejący best_hdd_cnn_model.pt w --output-dir")
     parser.add_argument("--min-bias-recordings", type=int, default=15,
                         help="Minimalna liczba nagrań 'normal' w validate do kalibracji biasu (audyt H1)")
+    parser.add_argument("--no-gpu-resident", action="store_true", default=False,
+                        help="Batche z DataLoadera na CPU (SpecAugment per próbka) zamiast zbioru w VRAM. "
+                             "Tak trenowano v5, v6 i CV z 2026-12-17.")
     parser.add_argument("--save-test-logits", action="store_true", default=False,
                         help="Zapisz logity okien testowych bez biasu (test_window_logits.csv) do kalibracji out-of-fold")
     args = parser.parse_args()
@@ -872,6 +881,7 @@ def main():
         overwrite=args.overwrite,
         min_bias_recordings=args.min_bias_recordings,
         save_test_logits=args.save_test_logits,
+        gpu_resident=not args.no_gpu_resident,
     )
 
 

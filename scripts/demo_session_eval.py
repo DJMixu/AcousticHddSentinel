@@ -126,6 +126,9 @@ def eval_file(args):
         "win_guard": [bool(w["guard_triggered"] and not w["silence_gate"]) for w in wins],
         "win_silence": [bool(w["silence_gate"]) for w in wins],
         "avg_probs": [round(float(v), 4) for v in avg],
+        "win_rotation": [bool(w["has_rotation"]) for w in wins],
+        "win_normal": [round(float(w["sanitized_probabilities"]["normal"]), 4) for w in wins],
+        "win_is_fault": [bool(w["is_fault_window"]) for w in wins],
     }
 
 

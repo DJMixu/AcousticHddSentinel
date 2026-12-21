@@ -92,6 +92,31 @@ public final class WavAudioSaver {
     }
 
     /**
+     * Zapisuje surowe audio sesji i metadane JSON obok reprezentatywnego WAV (te same nazwy z sufiksami
+     * {@link RawSessionAudio#WAV_SUFFIX} / {@link RawSessionAudio#JSON_SUFFIX}), aby usunięcie wpisu historii
+     * usuwało też je. Zwraca ścieżkę WAV albo null.
+     */
+    public static String saveRawSessionSibling(String representativeWavPath, RawSessionAudio audio, String metadataJson) {
+        if (representativeWavPath == null || audio == null || audio.getSamples() == null || audio.getSamples().length == 0) {
+            return null;
+        }
+        File wav = new File(RawSessionAudio.siblingPath(representativeWavPath, RawSessionAudio.WAV_SUFFIX));
+        File json = new File(RawSessionAudio.siblingPath(representativeWavPath, RawSessionAudio.JSON_SUFFIX));
+        try {
+            writeWavFile(wav, audio.getSamples(), audio.getSampleRate());
+            if (metadataJson != null) {
+                try (FileOutputStream out = new FileOutputStream(json)) {
+                    out.write(metadataJson.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                }
+            }
+            return wav.getAbsolutePath();
+        } catch (IOException e) {
+            Log.e(TAG, "Błąd zapisu surowego audio sesji: " + wav.getAbsolutePath(), e);
+            return null;
+        }
+    }
+
+    /**
      * Zwraca katalog do przechowywania nagrań dźwiękowych w prywatnej pamięci wewnętrznej aplikacji.
      */
     public static File getRecordingsDirectory(Context context) {
@@ -197,6 +222,12 @@ public final class WavAudioSaver {
         }
         try {
             File f = new File(filePath);
+            for (String suffix : new String[]{RawSessionAudio.WAV_SUFFIX, RawSessionAudio.JSON_SUFFIX}) {
+                File sibling = new File(RawSessionAudio.siblingPath(filePath, suffix));
+                if (sibling.isFile() && !sibling.delete()) {
+                    Log.w(TAG, "Nie udało się usunąć pliku sesji: " + sibling.getAbsolutePath());
+                }
+            }
             if (f.exists() && f.isFile()) {
                 return f.delete();
             }
@@ -226,7 +257,8 @@ public final class WavAudioSaver {
                 File[] files = dir.listFiles();
                 if (files != null) {
                     for (File f : files) {
-                        if (f.isFile() && f.getName().toLowerCase(Locale.US).endsWith(".wav")) {
+                        String lower = f.getName().toLowerCase(Locale.US);
+                        if (f.isFile() && (lower.endsWith(".wav") || lower.endsWith(RawSessionAudio.JSON_SUFFIX))) {
                             if (!f.delete()) {
                                 allSuccess = false;
                                 Log.w(TAG, "Nie udało się usunąć nagrania: " + f.getAbsolutePath());

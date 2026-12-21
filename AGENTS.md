@@ -106,6 +106,7 @@ AcousticHddSentinel/
 │   ├── cv_analyze.py                  # Analiza CV: bias cross-fit, metryki sesji, bootstrap po dyskach, ablacja DSP
 │   ├── run_cv_overnight.sh            # Pełny przebieg CV (warianty, powtórzenia, podsumowanie)
 │   ├── plot_cv_metrics.py             # Rysuje docx/diagrams/fig6_evaluation_metrics.png z cv_runs/cv_report_dsp_v2.json
+│   ├── import_phone_sessions.py       # Import ZIP-a sesji z telefonu: podział po dysku na data/holdout_phone i data/raw/phone_sessions (+ mapa dysków)
 │   ├── evaluate_acceptance.py         # Kryteria akceptacji na poziomie nagrania (5 okien) z bootstrap CI
 │   ├── full_dataset_fault_detection_rate.py # Raport: wykrywalność awarii na całym datasecie audio (bez asercji)
 │   ├── evaluate_app_pipeline_on_dataset.py # Raport: ewaluacja potoku aplikacji z DSP vs bez DSP (bez asercji)

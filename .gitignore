@@ -160,6 +160,8 @@ tests/tmp_parity/
 
 # Lokalne surowce audio i nagrania studyjne (trzymane lokalnie na dysku, poza GitHubem)
 data/raw/*
+# Holdout nagrań z telefonu (audio poza gitem; przydział dysków w data/phone_drive_assignment.csv jest śledzony)
+data/holdout_phone/
 !data/raw/PROCESSED_SOURCES_REGISTRY.json
 tests/recordings_4min_study/**/*.wav
 tests/noise_experiment/*.wav

@@ -411,6 +411,9 @@ def categorize_real_files(
     raw_harvested_archive_dir = raw_dir / "harvested_archive"
     raw_ambient_dir = raw_dir / "computer_ambient"
     raw_outliers_dir = raw_dir / "outliers_oe"
+    # Nagrania z telefonu z etykietą użytkownika (scripts/import_phone_sessions.py); klasa = katalog.
+    # Holdout z telefonu leży poza raw_dir (data/holdout_phone) i nigdy tu nie trafia.
+    raw_phone_dir = raw_dir / "phone_sessions"
 
     errors: List[str] = []
 
@@ -469,6 +472,16 @@ def categorize_real_files(
     # 8. Nowe autentyczne nagrania archiwalne i laboratoryjne uszkodzeń
     if raw_harvested_archive_dir.exists():
         candidate_files.extend(sorted(raw_harvested_archive_dir.glob("*.wav")))
+    # 9. Nagrania z telefonu (etykieta użytkownika w nazwie katalogu)
+    phone_classes: Dict[str, str] = {}
+    if raw_phone_dir.exists():
+        for cls_dir in sorted(d for d in raw_phone_dir.iterdir() if d.is_dir()):
+            if cls_dir.name not in ("clicking", "beeping", "scratching", "normal"):
+                errors.append(f"{cls_dir}: nieznana klasa katalogu nagrań z telefonu")
+                continue
+            for pf in sorted(cls_dir.glob("*.wav")):
+                phone_classes[pf.name] = cls_dir.name
+                candidate_files.append(pf)
 
     print(f"Znaleziono {len(candidate_files)} plików źródłowych do kategoryzacji.")
     counts = {"scratching": 0, "beeping": 0, "clicking": 0, "normal": 0}
@@ -653,7 +666,9 @@ def categorize_real_files(
             continue
 
         cls = None
-        if fname in specific_overrides:
+        if p.parent.parent == raw_phone_dir and fname in phone_classes:
+            cls = phone_classes[fname]
+        elif fname in specific_overrides:
             cls = specific_overrides[fname]
         elif fname in indep_metadata and indep_metadata[fname]:
             cls = indep_metadata[fname]

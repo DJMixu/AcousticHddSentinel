@@ -387,6 +387,77 @@ class TestManifestProvenance(unittest.TestCase):
         self.assertEqual(info["eval_dir"]["sha256"], self.sha)
 
 
+class TestExportOpenSet(unittest.TestCase):
+    """TODO (testy mutacyjne, eksport): fixture z aktywną bramką Open-Set i niezerowym biasem normal.
+
+    Bias normal działa wyłącznie w gałęzi Open-Set, więc różnica wyjścia ONNX względem tego samego
+    modelu bez Open-Set dowodzi, że bramka i bias są w wyeksportowanym grafie.
+    """
+
+    BIAS = 1.5
+    THRESHOLD = 0.35
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory()
+        cls.tmp = Path(cls._tmp.name)
+        cls.ds = _make_encoded_dataset(cls.tmp / "enc", per_class=1)
+        sha = split_manifest_sha256(cls.ds)
+        torch.manual_seed(0)
+        model = AcousticHddSentinelCNN(num_classes=4, use_smpc_head=True, smpc_subcenters=3)
+        model.eval()
+        fault_idx = [0, 1, 3]
+        protos = model.smpc_prototypes.detach()[fault_idx]
+        model.set_fault_prototypes(protos, torch.full((3,), cls.THRESHOLD), gamma=12.0,
+                                   fault_class_indices=fault_idx, normal_class_index=2,
+                                   normal_logit_bias=cls.BIAS)
+        cls.model = model
+        cls.weights = cls.tmp / "model_openset.pt"
+        torch.save({"state_dict": model.state_dict(), "classes": CLASSES, "use_smpc": True,
+                    "open_set_calibrated": True, "split_manifest_sha256": sha}, cls.weights)
+        classes_json = cls.tmp / "classes.json"
+        classes_json.write_text(json.dumps({str(i): c for i, c in enumerate(CLASSES)}), encoding="utf-8")
+        cls.out = cls.tmp / "out_openset"
+        cls.meta = export_model.export_pipeline(
+            weights_path=str(cls.weights), output_dir=str(cls.out), classes_path=str(classes_json),
+            calibration_dir=str(cls.ds / "train"), eval_dir=str(cls.ds / "validate"), max_calib_samples=4)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._tmp.cleanup()
+
+    def test_model_card_records_open_set(self):
+        card = json.loads((self.out / "model_card.json").read_text(encoding="utf-8"))
+        ood = card["open_set_ood"]
+        self.assertTrue(ood["enabled"])
+        self.assertAlmostEqual(ood["normal_logit_bias"], self.BIAS, places=4)
+        self.assertEqual(ood["thresholds"], [self.THRESHOLD] * 3)
+        self.assertIn("Open-Set", card["architecture"])
+
+    def test_onnx_graph_contains_gate_and_bias(self):
+        import onnxruntime as ort
+        x = np.stack([np.load(p) for p in sorted((self.ds / "validate").rglob("*.npy"))])
+        x_nchw = np.ascontiguousarray(np.transpose(x, (0, 3, 1, 2)))
+        sess = ort.InferenceSession(str(self.out / "best_hdd_cnn_model.onnx"), providers=["CPUExecutionProvider"])
+        onnx_out = sess.run(None, {sess.get_inputs()[0].name: x_nchw})[0]
+        with torch.no_grad():
+            with_gate = self.model(torch.from_numpy(x_nchw)).numpy()
+            self.model.use_open_set.fill_(False)
+            self.model.normal_logit_bias.fill_(0.0)
+            try:
+                without_gate = self.model(torch.from_numpy(x_nchw)).numpy()
+            finally:
+                self.model.use_open_set.fill_(True)
+                self.model.normal_logit_bias.fill_(self.BIAS)
+        self.assertLess(np.abs(onnx_out - with_gate).max(), 1e-4)
+        self.assertGreater(np.abs(onnx_out - without_gate).max(), 1e-2, "Bramka Open-Set/bias nie trafiły do ONNX")
+
+    def test_int8_keeps_ood_matmuls_in_fp32(self):
+        excluded = export_model._collect_ood_matmul_exclusions(str(self.out / "best_hdd_cnn_model.onnx"))
+        self.assertGreater(len(excluded), 0)
+        self.assertEqual(self.meta["quantization"]["verdict_flips_vs_fp32"], 0)
+
+
 if __name__ == "__main__":
     result = unittest.main(exit=False, verbosity=1).result
     sys.exit(0 if result.wasSuccessful() else 1)

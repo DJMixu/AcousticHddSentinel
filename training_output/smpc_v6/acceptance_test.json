@@ -1,0 +1,292 @@
+{
+  "weights": "training_output/smpc_v6/best_hdd_cnn_model.pt",
+  "split": "test",
+  "threshold": 0.7,
+  "evaluation": "CNN-only, sesje 9 s / 5 okien, >=2 okna awaryjne, bramka RMS 0.002, równa waga dysków",
+  "normal": {
+    "drives": 9,
+    "sessions": 43,
+    "fpr": 0.2575396825396825,
+    "fpr_ci95": [
+      0.0992063492063492,
+      0.44722222222222224
+    ]
+  },
+  "fault": {
+    "drives": 28,
+    "sessions": 56,
+    "sensitivity": 0.6666666666666666,
+    "sensitivity_ci95": [
+      0.5059523809523809,
+      0.8154761904761905
+    ]
+  },
+  "criteria": {
+    "fpr_max": 0.05,
+    "sensitivity_min": 0.85,
+    "fpr_point_ok": false,
+    "fpr_ci_upper_ok": false,
+    "sensitivity_point_ok": false,
+    "sensitivity_ci_lower_ok": false
+  },
+  "recordings": [
+    {
+      "file": "beeping/Aesonlabs Data Recovery_750GB Western Digital Beeping.wav",
+      "drive": "drive:aesonlabs data recovery_750gb western digital beeping",
+      "sessions": 2,
+      "flagged": 2
+    },
+    {
+      "file": "beeping/Seized Spindle.wav",
+      "drive": "drive:seized spindle",
+      "sessions": 3,
+      "flagged": 1
+    },
+    {
+      "file": "beeping/Stiction-WD-2.5-A77102.wav",
+      "drive": "drive:stiction-wd-2.5-a77102",
+      "sessions": 2,
+      "flagged": 2
+    },
+    {
+      "file": "beeping/acs_headstucktoplatter_phaser_noise_mp3.wav",
+      "drive": "drive:acs_headstucktoplatter_phaser_noise",
+      "sessions": 1,
+      "flagged": 1
+    },
+    {
+      "file": "beeping/freesound_378913_Failing_Hard_Drive.wav",
+      "drive": "drive:freesound_378913",
+      "sessions": 2,
+      "flagged": 1
+    },
+    {
+      "file": "beeping/freesound_443025_Hard_Drive_Beep.wav",
+      "drive": "drive:freesound_443025",
+      "sessions": 6,
+      "flagged": 1
+    },
+    {
+      "file": "clicking/Aesonlabs Data Recovery_DiamondMax 200GB Maxtor Clicking.wav",
+      "drive": "drive:aesonlabs data recovery_diamondmax 200gb maxtor clicking",
+      "sessions": 1,
+      "flagged": 1
+    },
+    {
+      "file": "clicking/Aesonlabs Data Recovery_Seagate 8TB Clicking Due To Scratches ST8000DM004.wav",
+      "drive": "drive:aesonlabs data recovery_seagate 8tb clicking due to scratches st8000dm004",
+      "sessions": 1,
+      "flagged": 1
+    },
+    {
+      "file": "clicking/Aesonlabs Data Recovery_Western Digital 1TB WD10JMVW Clicking.wav",
+      "drive": "drive:aesonlabs data recovery_western digital 1tb wd10jmvw clicking",
+      "sessions": 2,
+      "flagged": 2
+    },
+    {
+      "file": "clicking/HEADS-SEAGATE-3TB-3.5-ΜΕ-SPIN-DOWN.wav",
+      "drive": "drive:heads-seagate-3tb-3.5-με-spin-down",
+      "sessions": 2,
+      "flagged": 2
+    },
+    {
+      "file": "clicking/HEADS-WD-2.5-1TB-FIREBIRD.wav",
+      "drive": "drive:heads-wd-2.5-1tb-firebird",
+      "sessions": 1,
+      "flagged": 1
+    },
+    {
+      "file": "clicking/Heads-A84201-SEAGATE-DM001.wav",
+      "drive": "drive:heads-a84201-seagate-dm001",
+      "sessions": 3,
+      "flagged": 3
+    },
+    {
+      "file": "clicking/Heads-seagate-97303.wav",
+      "drive": "drive:heads-seagate-97303",
+      "sessions": 1,
+      "flagged": 1
+    },
+    {
+      "file": "clicking/Heads-seagate-barracuda-7200.12.wav",
+      "drive": "drive:heads-seagate-barracuda-7200.12",
+      "sessions": 1,
+      "flagged": 0
+    },
+    {
+      "file": "clicking/Heads-toshiba-2.5-2-TB.wav",
+      "drive": "drive:heads-toshiba-2.5-2-tb",
+      "sessions": 2,
+      "flagged": 2
+    },
+    {
+      "file": "clicking/WD800_Motor_Heads.wav",
+      "drive": "drive:wd800_motor_heads",
+      "sessions": 1,
+      "flagged": 0
+    },
+    {
+      "file": "clicking/acs_badhead1_mp3.wav",
+      "drive": "drive:acs_badhead",
+      "sessions": 1,
+      "flagged": 1
+    },
+    {
+      "file": "clicking/acs_badhead2_mp3.wav",
+      "drive": "drive:acs_badhead",
+      "sessions": 1,
+      "flagged": 0
+    },
+    {
+      "file": "clicking/acs_badhead_mp3.wav",
+      "drive": "drive:acs_badhead",
+      "sessions": 1,
+      "flagged": 1
+    },
+    {
+      "file": "clicking/freesound_840282_Broken_Hard_Drive_turning_off.wav",
+      "drive": "drive:freesound_840282",
+      "sessions": 1,
+      "flagged": 0
+    },
+    {
+      "file": "clicking/github_deervo_fujitsu_mpg3204at_failure_load1.wav",
+      "drive": "drive:deervo_fujitsu_mpg3204at",
+      "sessions": 1,
+      "flagged": 0
+    },
+    {
+      "file": "clicking/github_deervo_fujitsu_mpg3204at_failure_load2.wav",
+      "drive": "drive:deervo_fujitsu_mpg3204at",
+      "sessions": 1,
+      "flagged": 0
+    },
+    {
+      "file": "clicking/github_deervo_ibm_deskstar_75gxp_deathstar_load1.wav",
+      "drive": "drive:deervo_ibm_deskstar_75gxp",
+      "sessions": 1,
+      "flagged": 0
+    },
+    {
+      "file": "clicking/github_deervo_ibm_deskstar_75gxp_deathstar_load2.wav",
+      "drive": "drive:deervo_ibm_deskstar_75gxp",
+      "sessions": 1,
+      "flagged": 0
+    },
+    {
+      "file": "clicking/wd_2500js_slow_click_spin_down.wav",
+      "drive": "drive:wd_2500js_slow_click_spin_down",
+      "sessions": 2,
+      "flagged": 2
+    },
+    {
+      "file": "clicking/wd_unstable_clicking_spin_down.wav",
+      "drive": "drive:wd_unstable_clicking_spin_down",
+      "sessions": 2,
+      "flagged": 0
+    },
+    {
+      "file": "normal/freesound_199676_R05_0372-1_mp3.wav",
+      "drive": "drive:freesound_waveadventurer_r05",
+      "sessions": 3,
+      "flagged": 0
+    },
+    {
+      "file": "normal/freesound_251549_R05_0037_mp3.wav",
+      "drive": "drive:freesound_waveadventurer_r05",
+      "sessions": 10,
+      "flagged": 0
+    },
+    {
+      "file": "normal/freesound_353240_Dell_Dimension_L600r.wav",
+      "drive": "drive:freesound_353240",
+      "sessions": 8,
+      "flagged": 1
+    },
+    {
+      "file": "normal/freesound_401271_Toshiba_HDD_wav.wav",
+      "drive": "drive:freesound_401271",
+      "sessions": 7,
+      "flagged": 1
+    },
+    {
+      "file": "normal/freesound_553328_External_Hard_Drive_1_wav.wav",
+      "drive": "drive:freesound_553328",
+      "sessions": 1,
+      "flagged": 0
+    },
+    {
+      "file": "normal/freesound_570733_computer_hard_drive_access_fan_click_wav.wav",
+      "drive": "drive:freesound_570733",
+      "sessions": 5,
+      "flagged": 4
+    },
+    {
+      "file": "normal/freesound_637063_Hard_drive_spin_up_and_head_alignme.wav",
+      "drive": "drive:freesound_637063",
+      "sessions": 2,
+      "flagged": 1
+    },
+    {
+      "file": "normal/freesound_829472_1TB_Seagate_HDD_Idle_Sound.wav",
+      "drive": "drive:freesound_seagate_1tb_829472",
+      "sessions": 1,
+      "flagged": 0
+    },
+    {
+      "file": "normal/freesound_829473_1TB_Seagate_HDD_Writing_or_Reading_.wav",
+      "drive": "drive:freesound_seagate_1tb_829472",
+      "sessions": 1,
+      "flagged": 1
+    },
+    {
+      "file": "normal/freesound_865667_Computer_starting_up_down__amp__Har.wav",
+      "drive": "drive:freesound_865667",
+      "sessions": 4,
+      "flagged": 1
+    },
+    {
+      "file": "normal/github_winchester_spindle-1996-ball.wav",
+      "drive": "drive:github_winchester_spindle-1996-ball",
+      "sessions": 1,
+      "flagged": 0
+    },
+    {
+      "file": "scratching/freesound_804471_disk_drive_failing.wav",
+      "drive": "drive:freesound_804471",
+      "sessions": 3,
+      "flagged": 3
+    },
+    {
+      "file": "scratching/github_deervo_seagate_st225_bad_condition.wav",
+      "drive": "drive:github_deervo_seagate_st225_bad_condition",
+      "sessions": 1,
+      "flagged": 1
+    },
+    {
+      "file": "scratching/ibm_40gb_bad_heads_rattles_squeals.wav",
+      "drive": "drive:ibm_40gb_bad_heads_rattles_squeals",
+      "sessions": 2,
+      "flagged": 1
+    },
+    {
+      "file": "scratching/toshiba_60gb_loud_grinding.wav",
+      "drive": "drive:toshiba_60gb_loud_grinding",
+      "sessions": 1,
+      "flagged": 1
+    },
+    {
+      "file": "scratching/toshiba_degrading_bearings-1.wav",
+      "drive": "drive:toshiba_degrading_bearings-1",
+      "sessions": 4,
+      "flagged": 4
+    },
+    {
+      "file": "scratching/Α78301-IBM-SCSI-SURFACE-ΜΗ-ΑΝΑΚΤ.wav",
+      "drive": "drive:α78301-ibm-scsi-surface-μη-ανακτ",
+      "sessions": 2,
+      "flagged": 1
+    }
+  ]
+}

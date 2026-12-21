@@ -1,0 +1,59 @@
+{
+  "test_metrics": {
+    "loss": 2.661966823855875,
+    "accuracy": 0.5546558704453441
+  },
+  "validation_metrics": {
+    "val_macro_f1": 0.6327931898712297,
+    "val_acc": 0.7142857142857143,
+    "val_macro_f1_post_ood": 0.5893806499311087,
+    "val_acc_post_ood": 0.7142857142857143
+  },
+  "normal_logit_bias": 2.299999952316284,
+  "detailed_metrics": {
+    "beeping": {
+      "precision": 0.2,
+      "recall": 0.07142857142857142,
+      "f1-score": 0.10526315789473684,
+      "support": 42.0
+    },
+    "clicking": {
+      "precision": 0.4868421052631579,
+      "recall": 0.6271186440677966,
+      "f1-score": 0.5481481481481482,
+      "support": 59.0
+    },
+    "normal": {
+      "precision": 0.6333333333333333,
+      "recall": 0.8189655172413793,
+      "f1-score": 0.7142857142857143,
+      "support": 116.0
+    },
+    "scratching": {
+      "precision": 0.3333333333333333,
+      "recall": 0.06666666666666667,
+      "f1-score": 0.1111111111111111,
+      "support": 30.0
+    },
+    "accuracy": 0.5546558704453441,
+    "macro avg": {
+      "precision": 0.4133771929824561,
+      "recall": 0.3960448498511035,
+      "f1-score": 0.36970203285992764,
+      "support": 247.0
+    },
+    "weighted avg": {
+      "precision": 0.4882200440372185,
+      "recall": 0.5546558704453441,
+      "f1-score": 0.49778246786557034,
+      "support": 247.0
+    }
+  },
+  "classes": [
+    "beeping",
+    "clicking",
+    "normal",
+    "scratching"
+  ],
+  "total_test_samples": 247
+}

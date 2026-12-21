@@ -6,6 +6,7 @@ import android.media.AudioDeviceInfo;
 import android.media.AudioFormat;
 import android.media.AudioManager;
 import android.media.AudioRecord;
+import android.media.AudioTimestamp;
 import android.media.MediaRecorder;
 import android.media.audiofx.AcousticEchoCanceler;
 import android.media.audiofx.AutomaticGainControl;
@@ -189,6 +190,13 @@ public class AudioRecorder {
         boolean onWindowReady(int windowIndex, AudioChunk chunk);
         void onStreamComplete(List<AudioChunk> evaluatedChunks, float overallRms, boolean stoppedEarly);
         void onError(String message);
+
+        /**
+         * Szacowana utrata audio przez przepełnienie bufora AudioRecord (ms), wołana przed onStreamComplete,
+         * gdy szacunek > 0. Domyślnie ignorowana.
+         */
+        default void onAudioGap(int lostMs) {
+        }
     }
 
     interface RecordInitializer {
@@ -256,6 +264,9 @@ public class AudioRecorder {
             }
         }
     }
+
+    /** Limit oczekiwania na ocenę zaległych okien po zakończeniu nagrywania. */
+    static final long INFERENCE_DRAIN_TIMEOUT_MS = 30_000L;
 
     private final AtomicBoolean isRecording = new AtomicBoolean(false);
     // Serializuje kolejne sesje sprzętowe wyłącznie w wątkach tła (nigdy nie blokuje wątku UI)
@@ -605,6 +616,15 @@ public class AudioRecorder {
                 long hardTimeoutMs = maxDurationMs + 4000L;
 
                 int nextWindowIndex = 0;
+                // Inferencja na osobnym wątku: odczyt AudioRecord nie czeka na model (modelLock, ładowanie),
+                // więc bufor HAL (2 s) nie przepełnia się w trakcie oceny okna.
+                final WindowInferencePipeline pipeline = new WindowInferencePipeline(
+                        callback::onWindowReady, "WindowInference-" + mySessionId);
+                // Luki w nagraniu: framePosition z getTimestamp() vs ramki odczytane (tolerancja 100 ms jittera HAL)
+                final AudioGapEstimator gapEstimator = new AudioGapEstimator(finalHardwareSr / 10L);
+                final AudioTimestamp audioTimestamp = new AudioTimestamp();
+                long framesRead = 0L;
+                try {
                 final ButterworthDecimator decimator = new ButterworthDecimator();
                 // Pozostała liczba próbek (22050 Hz) rozbiegu HAL do odrzucenia przed oknem 0
                 int warmupRemaining = HAL_WARMUP_DISCARD_SAMPLES;
@@ -633,6 +653,11 @@ public class AudioRecorder {
                             break;
                         }
                         continue;
+                    }
+
+                    framesRead += readShorts;
+                    if (localRecord.getTimestamp(audioTimestamp, AudioTimestamp.TIMEBASE_MONOTONIC) == AudioRecord.SUCCESS) {
+                        gapEstimator.update(audioTimestamp.framePosition, framesRead);
                     }
 
                     if (finalHardwareSr == 22050) {
@@ -686,23 +711,37 @@ public class AudioRecorder {
                         AudioChunk chunk = prepareAudioChunk(
                                 nextWindowIndex, rawWindowSamples, targetSr, sourcePreGain, System.currentTimeMillis()
                         );
-                        evaluatedChunks.add(chunk);
-
-                        boolean shouldStop = callback.onWindowReady(nextWindowIndex, chunk);
-                        nextWindowIndex++;
-
-                        if (shouldStop) {
-                            stoppedEarly = true;
-                            if (mySessionId == activeSessionId) {
-                                isRecording.set(false);
-                            }
+                        if (!pipeline.submit(nextWindowIndex, chunk)) {
                             break;
                         }
+                        nextWindowIndex++;
                     }
 
-                    if (stoppedEarly || nextWindowIndex >= maxWindows) {
+                    if (pipeline.isStopRequested()) {
+                        stoppedEarly = true;
+                        if (mySessionId == activeSessionId) {
+                            isRecording.set(false);
+                        }
                         break;
                     }
+                    if (nextWindowIndex >= maxWindows) {
+                        break;
+                    }
+                }
+                } finally {
+                    // Anulowana sesja: okna jeszcze nieocenione są pomijane; w każdym razie czekamy na bieżące okno.
+                    if (isSessionCancelled(mySessionId)) {
+                        pipeline.cancel();
+                    }
+                    evaluatedChunks = pipeline.finish(INFERENCE_DRAIN_TIMEOUT_MS);
+                }
+                if (pipeline.isStopRequested()) {
+                    stoppedEarly = true;
+                }
+                int lostMs = gapEstimator.getLostMs(finalHardwareSr);
+                if (lostMs > 0) {
+                    Log.w(TAG, "Wykryto lukę w nagraniu: ~" + lostMs + " ms utraconego audio (przepełnienie bufora AudioRecord).");
+                    callback.onAudioGap(lostMs);
                 }
 
                 double totalSum = 0.0;

@@ -55,6 +55,24 @@ public class MainViewModelVerdictTest {
     }
 
     @Test
+    public void testAudioGapDisablesSingleWindowRuleAndAnnotates() {
+        ClassificationResult faultWindow = createResult("clicking", 0.03f, 0.90f, 0.05f, 0.02f, true, 40L);
+        List<ClassificationResult> windows = Collections.singletonList(faultWindow);
+
+        MainViewModel.FinalVerdict v = MainViewModel.computeFinalVerdict(
+                windows, faultWindow, null, 0, 0, 0.01f, true, 0, 250);
+
+        assertFalse("Luka w nagraniu (sklejka) nie może dać awarii z 1 okna", v.isFinalFault);
+        assertTrue(v.customRecommendation.contains(
+                String.format(java.util.Locale.US, MainViewModel.AUDIO_GAP_ANNOTATION_FORMAT, 250)));
+
+        MainViewModel.FinalVerdict noGap = MainViewModel.computeFinalVerdict(
+                windows, faultWindow, null, 0, 0, 0.01f, true, 0, 0);
+        assertTrue(noGap.isFinalFault);
+        assertFalse(noGap.customRecommendation.contains("utracono"));
+    }
+
+    @Test
     public void testSingleFaultWindowLeftByErrorsIsNotFaultAndNotShortScan() {
         // Pozostałe okna utracone przez wyjątek: 1 okno awarii nie wystarcza, brak adnotacji „pomiar skrócony”.
         ClassificationResult faultWindow = createResult("clicking", 0.03f, 0.90f, 0.05f, 0.02f, true, 40L);

@@ -43,6 +43,8 @@ public class MainViewModel extends AndroidViewModel {
     static final String SHORT_SCAN_ANNOTATION =
             " (Pomiar skrócony przez użytkownika — dla pełnej pewności zalecany pełny skan 9 s).";
     /** Adnotacja o oknach utraconych przez błąd analizy (wyjątek, HAL, timeout). */
+    static final String AUDIO_GAP_ANNOTATION_FORMAT =
+            " (Uwaga: utracono ok. %d ms nagrania (przepełnienie bufora mikrofonu); sklejka może udawać klik — zalecany ponowny pomiar).";
     static final String ERROR_WINDOWS_ANNOTATION_FORMAT =
             " (Uwaga: %d okn. pominięto z powodu błędu analizy — zalecany ponowny pomiar).";
 
@@ -303,11 +305,13 @@ public class MainViewModel extends AndroidViewModel {
 
         final long sessionId = sessionGate.begin();
         userStoppedEarly.set(false);
-        // Bufor tensora na sesję: okna jednej sesji przetwarzane są sekwencyjnie na wątku nagrywania,
+        // Bufor tensora na sesję: okna jednej sesji przetwarzane są sekwencyjnie na jednym wątku inferencji
+        // (WindowInferencePipeline),
         // a tensor nie jest przechowywany po classifyChunk/sanitizeProbabilities. Osobny bufor na sesję
         // chroni przed nakładaniem się spóźnionego callbacku anulowanej sesji z nową.
         final float[] sessionFlatTensor = new float[DspConstants.TENSOR_FLAT_SIZE];
         final int[] errorWindowCountContainer = new int[1];
+        final int[] lostAudioMsContainer = new int[1];
         // postValue (jak IDLE w cancelRecording): niedostarczony IDLE poprzedniej sesji zostaje zastąpiony, a nie odwrotnie.
         postIfCurrent(sessionId, DiagnosticUiState.recording(0, maxSeconds * 1000, 0.0f, "Słucham dźwięków dysku... Zbliż telefon do HDD"));
 
@@ -473,6 +477,11 @@ public class MainViewModel extends AndroidViewModel {
             }
 
             @Override
+            public void onAudioGap(int lostMs) {
+                lostAudioMsContainer[0] = lostMs;
+            }
+
+            @Override
             public void onStreamComplete(List<AudioChunk> evaluatedChunks, float overallRms, boolean stoppedEarly) {
                 if (isCleared.get() || !sessionGate.isCurrent(sessionId)) {
                     return;
@@ -504,7 +513,7 @@ public class MainViewModel extends AndroidViewModel {
                 finalizeDiagnostic(sessionId, effectiveHddName, windowResults, windowChunks, repChunkContainer[0],
                         hasAnomalyContainer[0], bestAnomalyContainer[0], detectedRpmContainer[0],
                         ambientOodWindowCountContainer[0], silenceWindowCountContainer[0], maxRawRmsContainer[0],
-                        manualStop, errorWindowCountContainer[0]);
+                        manualStop, errorWindowCountContainer[0], lostAudioMsContainer[0]);
             }
 
             @Override
@@ -532,7 +541,8 @@ public class MainViewModel extends AndroidViewModel {
                                     int silenceWindowsCount,
                                     float maxRawRms,
                                     boolean userStoppedEarlyFlag,
-                                    int errorWindowCount) {
+                                    int errorWindowCount,
+                                    int lostAudioMs) {
         submitBackgroundTask(() -> {
             if (isCleared.get() || !sessionGate.isCurrent(sessionId)) {
                 return;
@@ -547,7 +557,7 @@ public class MainViewModel extends AndroidViewModel {
                 FinalVerdict verdict = computeFinalVerdict(
                         windowResults, bestAnomalyResult, detectedRpmOverall,
                         ambientOodWindowsCount, silenceWindowsCount, maxRawRms,
-                        userStoppedEarlyFlag, errorWindowCount
+                        userStoppedEarlyFlag, errorWindowCount, lostAudioMs
                 );
 
                 if (isCleared.get() || !sessionGate.isCurrent(sessionId)) {
@@ -758,6 +768,23 @@ public class MainViewModel extends AndroidViewModel {
                                             float maxRawRms,
                                             boolean userStoppedEarly,
                                             int errorWindowCount) {
+        return computeFinalVerdict(windowResults, bestAnomalyResult, detectedRpmOverall, ambientOodWindowsCount,
+                silenceWindowsCount, maxRawRms, userStoppedEarly, errorWindowCount, 0);
+    }
+
+    /**
+     * Jak wyżej; {@code lostAudioMs} > 0 (luka w nagraniu z {@code AudioGapEstimator}) dodaje adnotację
+     * {@link #AUDIO_GAP_ANNOTATION_FORMAT} i wyłącza regułę 1 okna przy ręcznym zatrzymaniu (sklejka może udawać klik).
+     */
+    static FinalVerdict computeFinalVerdict(List<ClassificationResult> windowResults,
+                                            ClassificationResult bestAnomalyResult,
+                                            String detectedRpmOverall,
+                                            int ambientOodWindowsCount,
+                                            int silenceWindowsCount,
+                                            float maxRawRms,
+                                            boolean userStoppedEarly,
+                                            int errorWindowCount,
+                                            int lostAudioMs) {
         int numWindows = windowResults.size();
         Map<String, Float> avgProbs = new HashMap<>();
         long totalInfTime = 0L;
@@ -776,7 +803,8 @@ public class MainViewModel extends AndroidViewModel {
             }
         }
 
-        boolean isSingleWindowShortScan = userStoppedEarly && numWindows == 1 && errorWindowCount == 0;
+        boolean isSingleWindowShortScan = userStoppedEarly && numWindows == 1 && errorWindowCount == 0
+                && lostAudioMs <= 0;
         boolean isFinalFault = (bestAnomalyResult != null)
                 && (faultWindowsCount >= 2 || (isSingleWindowShortScan && faultWindowsCount >= 1));
 
@@ -824,6 +852,10 @@ public class MainViewModel extends AndroidViewModel {
         if (errorWindowCount > 0) {
             customRecommendation = customRecommendation + String.format(java.util.Locale.US,
                     ERROR_WINDOWS_ANNOTATION_FORMAT, errorWindowCount);
+        }
+        if (lostAudioMs > 0) {
+            customRecommendation = customRecommendation + String.format(java.util.Locale.US,
+                    AUDIO_GAP_ANNOTATION_FORMAT, lostAudioMs);
         }
 
         long avgInfTimeMs = numWindows > 0 ? (totalInfTime / numWindows) : 0L;

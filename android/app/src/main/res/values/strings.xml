@@ -31,6 +31,8 @@
     <string name="nav_archive">Archiwum Nagrań i Badań</string>
     <string name="nav_faq">Baza Wiedzy &amp; FAQ</string>
     <string name="nav_specs">Specyfikacja Systemu</string>
+    <string name="nav_export_sessions">Eksport nagrań sesji</string>
+    <string name="btn_session_label">Etykieta</string>
     <string name="nav_item_diagnosis">Diagnoza HDD</string>
     <string name="nav_item_archive">Archiwum Nagrań i Badań</string>
     <string name="nav_section_support">Wsparcie i Wiedza</string>

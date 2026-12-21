@@ -24,6 +24,7 @@ import androidx.recyclerview.widget.RecyclerView;
 
 import com.acoustichddsentinel.R;
 import com.acoustichddsentinel.audio.AudioPlaybackHelper;
+import com.acoustichddsentinel.audio.SessionLabelStore;
 import com.acoustichddsentinel.data.DiagnosticModel;
 
 import java.io.File;
@@ -50,6 +51,8 @@ public class DiagnosticAdapter extends RecyclerView.Adapter<DiagnosticAdapter.Vi
         void onItemClick(DiagnosticModel item);
         default void onPlayAudioClick(DiagnosticModel item) {}
         default void onExportSpectrogramClick(DiagnosticModel item) {}
+        /** Etykieta użytkownika surowej sesji (holdout z telefonu). */
+        default void onSessionLabelClick(DiagnosticModel item) {}
     }
 
     private final List<DiagnosticModel> items = new ArrayList<>();
@@ -287,6 +290,15 @@ public class DiagnosticAdapter extends RecyclerView.Adapter<DiagnosticAdapter.Vi
             holder.tvRecommendation.setVisibility(View.GONE);
         }
 
+        // Etykieta sesji: tylko gdy istnieje plik metadanych surowej sesji (sprawdzane dla rozwiniętych kart)
+        boolean hasSession = isExpanded && SessionLabelStore.metadataFile(item.getAudioPath()) != null;
+        holder.btnSessionLabel.setVisibility(hasSession ? View.VISIBLE : View.GONE);
+        holder.btnSessionLabel.setOnClickListener(hasSession ? v -> {
+            if (listener != null) {
+                listener.onSessionLabelClick(item);
+            }
+        } : null);
+
         // Konfiguracja podglądu spektrogramu Mel (asynchronicznie z LruCache WYŁĄCZNIE dla rozwiniętych kart - H11)
         bindSpectrogramPreview(holder, item, isExpanded);
 
@@ -487,6 +499,7 @@ public class DiagnosticAdapter extends RecyclerView.Adapter<DiagnosticAdapter.Vi
         final ImageView ivSpectrogram;
         final TextView tvNoSpectrogram;
         final View btnSaveSpectrogram;
+        final View btnSessionLabel;
 
         ViewHolder(@NonNull View itemView) {
             super(itemView);
@@ -512,6 +525,7 @@ public class DiagnosticAdapter extends RecyclerView.Adapter<DiagnosticAdapter.Vi
             ivSpectrogram = itemView.findViewById(R.id.ivHistorySpectrogram);
             tvNoSpectrogram = itemView.findViewById(R.id.tvHistoryNoSpectrogram);
             btnSaveSpectrogram = itemView.findViewById(R.id.btnHistorySaveSpectrogram);
+            btnSessionLabel = itemView.findViewById(R.id.btnHistorySessionLabel);
         }
     }
 }

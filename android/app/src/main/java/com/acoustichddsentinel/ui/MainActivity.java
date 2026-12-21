@@ -50,6 +50,7 @@ public class MainActivity extends AppCompatActivity {
     private MainViewModel viewModel;
     private DiagnosticAdapter adapter;
     private AudioPlaybackHelper playbackHelper;
+    private SessionUiHelper sessionUi;
     private DiagnosticUiState.Status lastRenderedStatus;
     private boolean heroShowsStop = false;
 
@@ -81,6 +82,7 @@ public class MainActivity extends AppCompatActivity {
         setContentView(binding.getRoot());
 
         playbackHelper = new AudioPlaybackHelper();
+        sessionUi = new SessionUiHelper(this);
         viewModel = new ViewModelProvider(this).get(MainViewModel.class);
 
         setupViews();
@@ -116,6 +118,13 @@ public class MainActivity extends AppCompatActivity {
             @Override
             public void onItemClick(DiagnosticModel item) {
                 // Kliknięcie elementu rozwija sekcję szczegółów wewnątrz ViewHolder
+            }
+
+            @Override
+            public void onSessionLabelClick(DiagnosticModel item) {
+                if (item != null) {
+                    sessionUi.showLabelDialog(item.getAudioPath());
+                }
             }
 
             @Override
@@ -170,6 +179,9 @@ public class MainActivity extends AppCompatActivity {
             } else if (itemId == R.id.nav_faq) {
                 FaqBottomSheetDialog faqDialog = FaqBottomSheetDialog.newInstance();
                 faqDialog.show(getSupportFragmentManager(), FaqBottomSheetDialog.TAG);
+                return true;
+            } else if (itemId == R.id.nav_export_sessions) {
+                sessionUi.exportSessions();
                 return true;
             } else if (itemId == R.id.nav_specs) {
                 SystemSpecsBottomSheetDialog specsDialog = SystemSpecsBottomSheetDialog.newInstance();
@@ -710,6 +722,9 @@ public class MainActivity extends AppCompatActivity {
     protected void onDestroy() {
         super.onDestroy();
         pendingGalleryExport = null;
+        if (sessionUi != null) {
+            sessionUi.shutdown();
+        }
         stopPulseAnimation();
         if (pulseAnimatorSet != null) {
             pulseAnimatorSet.cancel();

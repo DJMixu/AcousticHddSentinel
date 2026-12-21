@@ -18,5 +18,9 @@
             android:id="@+id/nav_specs"
             android:icon="@drawable/ic_info"
             android:title="@string/nav_specs" />
+        <item
+            android:id="@+id/nav_export_sessions"
+            android:icon="@android:drawable/ic_menu_share"
+            android:title="@string/nav_export_sessions" />
     </group>
 </menu>

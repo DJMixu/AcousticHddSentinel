@@ -87,7 +87,8 @@ def _entropy(p):
 def eval_file(args):
     path, label, chain, seed, start_frac, pre_gain = args
     import librosa
-    from ml.app_parity import EARLY_STOP_NONE, diagnose_chunk_app_parity, early_stop_reason
+    from ml.app_parity import (CLASSES, EARLY_STOP_NONE, ambient_ood_window,
+                               diagnose_chunk_app_parity, early_stop_reason)
     try:
         y, _ = librosa.load(path, sr=SR, mono=True)
     except Exception as e:  # noqa
@@ -115,8 +116,11 @@ def eval_file(args):
         _GUARD.flags = {"fan": False, "city": False, "coil": False, "metronome": False}
         w = diagnose_chunk_app_parity(seg[a:a + WIN], _PRED, source_pre_gain=pre_gain, guard=_GUARD)
         w["ood_flags"] = dict(_GUARD.flags)
-        # MainViewModel.java:299-305: fan/purifier, city traffic, coil whine, metronome or silence gate
-        w["is_ood"] = bool(w["silence_gate"] or any(w["ood_flags"].values()))
+        # MainViewModel.isAmbientOodWindow: silence gate, or a guard flag whose veto moved mass to normal
+        w["is_ood"] = ambient_ood_window(
+            any(w["ood_flags"].values()), bool(w["silence_gate"]),
+            [w["raw_probabilities"][k] for k in CLASSES],
+            [w["sanitized_probabilities"][k] for k in CLASSES])
         wins.append(w)
         # MainViewModel.onWindowReady early stopping (:351-372), audit H1
         f = bool(w["is_fault_window"])

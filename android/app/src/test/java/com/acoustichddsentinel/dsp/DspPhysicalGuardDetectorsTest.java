@@ -182,7 +182,7 @@ public class DspPhysicalGuardDetectorsTest {
         assertFalse("Real impulsive clicks must not be vetoed", r.vetoClicking);
     }
 
-    // ---------- clipping + smart bypass ----------
+    // ---------- clipping + smart bypass (od 2026-12-21 tylko flagi diagnostyczne, bez weta) ----------
 
     @Test
     public void smartBypassPositiveCrashStopKeepsScratching() {
@@ -199,6 +199,7 @@ public class DspPhysicalGuardDetectorsTest {
                 new float[]{0.05f, 0.05f, 0.10f, 0.80f}, clippedBass(), null, null);
         assertTrue(r.isMicrophoneClipped);
         assertFalse(r.smartClippingBypass);
+        // Weto z innej reguły (wąskopasmowy ton), nie z clippingu.
         assertTrue(r.vetoScratching);
     }
 

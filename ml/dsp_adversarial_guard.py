@@ -46,8 +46,11 @@ class DSPAdversarialGuard:
     2. Aerodynamiczny szum wentylatorów PC / turbin serwerowych / odkurzaczy (niska kurtoza, spadek 1/f -> fałszywy clicking/scratching)
     """
 
-    def __init__(self, eps: float = 1e-8):
+    def __init__(self, eps: float = 1e-8, veto_clicking_without_impulse: bool = True):
         self.eps = eps
+        # Weto clicking „brak impulsu” (domyślnie wł., parytet z Javą). Wyłączenie tylko do ablacji CV:
+        # +czułość na dyskach, ale traci odrzucanie stacjonarnego szumu (wentylator GPU, ton, szum Gaussa).
+        self.veto_clicking_without_impulse = veto_clicking_without_impulse
 
     def _prepare_mel_matrix(self, tensor: Union[np.ndarray, torch.Tensor]) -> np.ndarray:
         """
@@ -457,11 +460,10 @@ class DSPAdversarialGuard:
     ) -> Tuple[np.ndarray, bool, str]:
         """
         Weryfikuje predykcję modelu (parytet z DspPhysicalGuard.java):
-        stosuje bramkę ciszy oraz 3 kumulatywne weta per klasa (clicking, scratching, beeping).
+        stosuje bramkę ciszy oraz 3 kumulatywne weta per klasa (clicking, scratching, beeping); clipping nie weta.
 
-        pre_boost_waveform: opcjonalne próbki sprzed sourcePreGain/Auto-Gain (AudioChunk.getRawSamples()).
-        Gdy podane, detekcja clippingu liczy się na nich, jak w DspPhysicalGuard.java:337-351.
-        Domyślnie (None) clipping liczony na `waveform` (dotychczasowe zachowanie).
+        pre_boost_waveform: próbki sprzed sourcePreGain/Auto-Gain; obecnie nieużywane (clipping nie weta od 2026-12-21),
+        zostawione dla zgodności wywołań.
 
         classes: kolejność klas w `probs` (domyślnie CLASSES). Musi zawierać dokładnie te same 4 klasy.
         Niefinityczne wartości `probs` (NaN, ±inf) są zerowane, jak w LegacyCnnDetector.java:143.
@@ -510,22 +512,12 @@ class DSPAdversarialGuard:
 
         has_normal_rotation = bool(rpm_result.get("has_rotation", False)) if rpm_result else False
         has_stall_tone = bool(rpm_result.get("has_stall_beep", False) and rpm_result.get("stall_beep_freq_hz", 0.0) >= 1050.0) if rpm_result else False
-        is_strong_stall_tone = has_stall_tone and not has_normal_rotation
 
         feats = self.compute_features(tensor)
         is_cw, reason_cw = self.is_coil_whine(tensor, _feats=feats)
         is_fan, reason_fan = self.is_aerodynamic_fan(
             tensor, waveform=chunk_zm, sr=sr, _feats=feats, _bands=bands, _transient_count=transient_count
         )
-        if pre_boost_waveform is not None and len(pre_boost_waveform) > 0:
-            # DspPhysicalGuard.java:339-351: clipping na surowym sygnale sprzed boosta (rawCleanRms < 0.002 -> brak)
-            is_clip, reason_clip = self.is_microphone_clipped_or_distorted(
-                tensor, waveform=np.asarray(pre_boost_waveform, dtype=np.float32), sr=sr
-            )
-        else:
-            is_clip, reason_clip = self.is_microphone_clipped_or_distorted(
-                tensor, waveform=chunk_zm, sr=sr, _bands=bands
-            )
         is_city, reason_city = self.is_city_traffic_noise(
             tensor, waveform=chunk_zm, sr=sr, _bands=bands
         )
@@ -537,8 +529,8 @@ class DSPAdversarialGuard:
             )
 
         high_freq_frac = bands["high_freq_fraction"] if bands is not None else 0.0
-        smart_clipping_bypass = has_waveform and (crest_factor >= 4.5 and high_freq_frac > 0.18)
-        effective_clipping_veto = is_clip and not smart_clipping_bypass
+        # Clipping liczony tylko diagnostycznie, bez weta (TODO 2026-12-21: 0% okien na danych, 0/15 przesterowanych
+        # klików po filtrze i decymacji; parytet z DspPhysicalGuard.java).
 
         new_p = np.copy(p)
         reasons = []
@@ -551,15 +543,11 @@ class DSPAdversarialGuard:
             has_clicking_transients = transient_count >= 1 and (
                 crest_factor >= impulsive_crest_threshold(chunk_zm.size) or kurt >= IMPULSIVE_KURTOSIS
             )
+            no_impulse_veto = self.veto_clicking_without_impulse and not has_clicking_transients
             city_click_false_alarm = is_city and (
                 crest_factor < 4.0 or (crest_factor < 5.0 and kurt < 4.5 and high_freq_frac < 0.005)
             )
-            veto_clicking_cond = (
-                (not has_clicking_transients)
-                or is_fan
-                or effective_clipping_veto
-                or city_click_false_alarm
-            )
+            veto_clicking_cond = no_impulse_veto or is_fan or city_click_false_alarm
         else:
             veto_clicking_cond = is_fan
 
@@ -568,13 +556,12 @@ class DSPAdversarialGuard:
             stolen = new_p[clicking_idx] - 0.01
             new_p[clicking_idx] = 0.01
             new_p[normal_idx] += stolen
-            detail = reason_fan if is_fan else (reason_clip if effective_clipping_veto else (reason_city if is_city else f"CF={crest_factor:.2f}, transients={transient_count}"))
+            detail = reason_fan if is_fan else (reason_city if city_click_false_alarm else f"CF={crest_factor:.2f}, transients={transient_count}")
             reasons.append(f"Odrzucono klikanie ({detail})")
 
         # WETO 2: SCRATCHING (parytet z DspPhysicalGuard.java)
         veto_scratching_cond = (
-            effective_clipping_veto
-            or is_cw
+            is_cw
             or is_ent
             or (is_city and new_p[scratching_idx] < 0.40)
             or (is_fan and (not has_waveform or high_freq_frac < 0.15))
@@ -584,14 +571,13 @@ class DSPAdversarialGuard:
             stolen = new_p[scratching_idx] - 0.01
             new_p[scratching_idx] = 0.01
             new_p[normal_idx] += stolen
-            detail = reason_cw if is_cw else (reason_ent if is_ent else (reason_fan if is_fan else (reason_clip if effective_clipping_veto else reason_city)))
+            detail = reason_cw if is_cw else (reason_ent if is_ent else (reason_fan if is_fan else reason_city))
             reasons.append(f"Odrzucono drapanie ({detail})")
 
         # WETO 3: BEEPING (parytet z DspPhysicalGuard.java:401-417)
         veto_beeping_cond = (
             has_normal_rotation
             or ((not has_stall_tone) and is_fan)
-            or ((not is_strong_stall_tone) and effective_clipping_veto)
             or ((not has_stall_tone) and is_city)
         )
         if veto_beeping_cond and new_p[beeping_idx] > 0.05:
@@ -599,7 +585,7 @@ class DSPAdversarialGuard:
             stolen = new_p[beeping_idx] - 0.01
             new_p[beeping_idx] = 0.01
             new_p[normal_idx] += stolen
-            detail = "Potwierdzona rotacja RPM" if has_normal_rotation else (reason_fan if is_fan else (reason_clip if effective_clipping_veto else reason_city))
+            detail = "Potwierdzona rotacja RPM" if has_normal_rotation else (reason_fan if is_fan else reason_city)
             reasons.append(f"Odrzucono pisk stojana ({detail})")
 
         if not triggered:

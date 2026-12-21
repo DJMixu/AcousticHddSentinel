@@ -353,9 +353,9 @@ public class DspPhysicalGuard {
             isEnterpriseWindage = detectEnterpriseSpindleWindage(samples, melFeats, transientCount, highFreqFraction);
         }
 
-        // Smart Clipping Bypass dla ekstremalnych kolizji głowic (Crash Stop)
+        // Clipping i Smart Clipping Bypass: tylko flagi diagnostyczne, bez weta (TODO 2026-12-21: 0% okien na danych,
+        // 0/15 przesterowanych klików po filtrze i decymacji; weto clippingu usunięte w Pythonie i Javie).
         boolean smartClippingBypass = (crestFactor >= 4.5f && highFreqFraction > 0.18f);
-        boolean effectiveClippingVeto = isClipped && !smartClippingBypass;
 
         float[] probs = Arrays.copyOf(rawProbs, rawProbs.length);
         // NaN/Inf z modelu (np. w klasie normal) niszczyłby masę przenoszoną przez weta: zerujemy przed wetami.
@@ -378,7 +378,6 @@ public class DspPhysicalGuard {
                 && (crestFactor >= impulsiveCrestThreshold(samples.length) || kurtosis >= IMPULSIVE_KURTOSIS);
         boolean vetoClickingCondition = (!hasClickingTransients)
                 || isFanOrPurifier
-                || effectiveClippingVeto
                 || (isCityTrafficNoise && (crestFactor < 4.0f || (crestFactor < 5.0f && kurtosis < 4.5f && highFreqFraction < 0.005f)));
 
         if (vetoClickingCondition) {
@@ -388,18 +387,13 @@ public class DspPhysicalGuard {
                 probs[1] = 0.01f;
                 probs[2] += confiscated;
                 audit.append(String.format(java.util.Locale.US,
-                        "[Weto CLICKING: CF=%.2f, transients=%d, fan=%b, clipped=%b (bypass=%b), cityNoise=%b] ",
-                        crestFactor, transientCount, isFanOrPurifier, isClipped, smartClippingBypass, isCityTrafficNoise));
+                        "[Weto CLICKING: CF=%.2f, transients=%d, fan=%b, cityNoise=%b] ",
+                        crestFactor, transientCount, isFanOrPurifier, isCityTrafficNoise));
             }
-        } else if (isClipped && smartClippingBypass) {
-            audit.append(String.format(java.util.Locale.US,
-                    "[Smart Clipping Bypass dla CLICKING: CF=%.2f, highFreq=%.1f%% - potwierdzono uderzenie Crash Stop] ",
-                    crestFactor, highFreqFraction * 100.0f));
         }
 
         // WETO 2: SCRATCHING (indeks 3)
-        boolean vetoScratchingCondition = effectiveClippingVeto
-                || isCoilWhine
+        boolean vetoScratchingCondition = isCoilWhine
                 || isEnterpriseWindage
                 || (isCityTrafficNoise && probs[3] < 0.40f)
                 || (isFanOrPurifier && highFreqFraction < 0.15f);
@@ -411,13 +405,9 @@ public class DspPhysicalGuard {
                 probs[3] = 0.01f;
                 probs[2] += confiscated;
                 audit.append(String.format(java.util.Locale.US,
-                        "[Weto SCRATCHING: clipped=%b (bypass=%b), cw=%b, windage=%b, cityNoise=%b, highFreq=%.1f%%] ",
-                        isClipped, smartClippingBypass, isCoilWhine, isEnterpriseWindage, isCityTrafficNoise, highFreqFraction * 100.0f));
+                        "[Weto SCRATCHING: cw=%b, windage=%b, cityNoise=%b, highFreq=%.1f%%] ",
+                        isCoilWhine, isEnterpriseWindage, isCityTrafficNoise, highFreqFraction * 100.0f));
             }
-        } else if (isClipped && smartClippingBypass) {
-            audit.append(String.format(java.util.Locale.US,
-                    "[Smart Clipping Bypass dla SCRATCHING: CF=%.2f, highFreq=%.1f%% - potwierdzono ostre tarcie głowic] ",
-                    crestFactor, highFreqFraction * 100.0f));
         }
 
         // WETO 3: BEEPING (indeks 0) — C4: brak bezwarunkowego !hasStallTone!
@@ -427,7 +417,6 @@ public class DspPhysicalGuard {
 
         boolean vetoBeepingCondition = hasNormalRotation
                 || (!hasStallTone && isFanOrPurifier)
-                || (!isStrongStallTone && effectiveClippingVeto)
                 || (!hasStallTone && isCityTrafficNoise);
 
         if (vetoBeepingCondition) {
@@ -437,8 +426,8 @@ public class DspPhysicalGuard {
                 probs[0] = 0.01f;
                 probs[2] += confiscated;
                 audit.append(String.format(java.util.Locale.US,
-                        "[Weto BEEPING: rot=%b, stallTone=%b (strong=%b), fan=%b, clipped=%b, cityNoise=%b] ",
-                        hasNormalRotation, hasStallTone, isStrongStallTone, isFanOrPurifier, isClipped, isCityTrafficNoise));
+                        "[Weto BEEPING: rot=%b, stallTone=%b (strong=%b), fan=%b, cityNoise=%b] ",
+                        hasNormalRotation, hasStallTone, isStrongStallTone, isFanOrPurifier, isCityTrafficNoise));
             }
         }
 

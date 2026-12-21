@@ -1,7 +1,7 @@
 """Killing tests for guard detectors (TODO: one positive + one negative case per detector).
 
 Covers ml/dsp_adversarial_guard.py and ml/rpm_harmonics_analyzer.py: coil whine, city traffic,
-clipping + smart bypass, pre-gain (pre_boost_waveform) clipping path, beeping veto under rotation,
+clipping detector (diagnostic only, no veto since 2026-12-21), beeping veto under rotation,
 mains hum 50/60 Hz, 10k/15k RPM combs (+ enterprise windage veto), sharpness path,
 renormalization. Guard-level tests neutralize the other detectors and include an in-test
 mutation check: disabling the tested detector must change the outcome.
@@ -144,67 +144,17 @@ class TestClippingAndSmartBypass(_Base):
     def test_negative_white_noise(self):
         self.assertFalse(self.g.is_microphone_clipped_or_distorted(None, waveform=white(0.2, 6))[0])
 
-    def test_clip_veto_scratching_and_mutation(self):
+    def test_clipping_does_not_veto(self):
+        """Od 2026-12-21 clipping jest tylko diagnostyką (0% okien na danych): brak weta w Pythonie i Javie,
+        także dla przesterowanego okna i przesterowanego sygnału sprzed boosta."""
         y = clipped_sine()
-        out, trig, why = self.run_guard(self.only("is_microphone_clipped_or_distorted"), probs(), y, rpm_result=ROT_NONE)
-        self.assertTrue(trig)
-        self.assertLess(float(out[S]), 0.02)
-        self.assertIn("clipping", why)
-        out2, _, _ = self.run_guard(self.only(None), probs(), y, rpm_result=ROT_NONE)
-        self.assertGreater(float(out2[S]), 0.5)
-
-    def _impulsive_hf(self, seed=7):
-        r = rng(seed)
-        y = 0.02 * r.standard_normal(N)
-        sos = signal.butter(4, 4000.0, btype="high", fs=SR, output="sos")
-        y = signal.sosfilt(sos, y)
-        for k in range(0, N - 200, 7000):
-            y[k:k + 40] += 0.6 * r.standard_normal(40)
-        return y.astype(np.float32)
-
-    def test_smart_bypass_positive(self):
-        """pre-boost clipped, boosted window impulsive + HF (crest>=4.5, HF>0.18) -> clip veto bypassed."""
-        y = self._impulsive_hf()
-        chunk = y - y.mean()
-        crest = np.max(np.abs(chunk)) / np.sqrt(np.mean(chunk ** 2))
-        hf = self.g._compute_spectral_bands(chunk)["high_freq_fraction"]
-        self.assertGreaterEqual(crest, 4.5)
-        self.assertGreater(hf, 0.18)
-        out, _, _ = self.run_guard(self.only("is_microphone_clipped_or_distorted"), probs(), y,
-                                   rpm_result=ROT_NONE, pre_boost_waveform=clipped_sine())
-        self.assertGreater(float(out[S]), 0.5, "smart bypass must keep scratching")
-
-    def test_smart_bypass_negative(self):
-        """Same clipped pre-boost but low-crest boosted window -> clip veto applies."""
-        y = white(0.05, 8)
-        out, trig, why = self.run_guard(self.only("is_microphone_clipped_or_distorted"), probs(), y,
-                                        rpm_result=ROT_NONE, pre_boost_waveform=clipped_sine())
-        self.assertTrue(trig)
-        self.assertLess(float(out[S]), 0.02)
-        self.assertIn("clipping", why)
-
-
-class TestPreGainPath(_Base):
-    """pre_boost_waveform (raw samples before sourcePreGain/Auto-Gain) decides clipping."""
-
-    def test_positive_clipped_raw_before_boost(self):
-        y = white(0.05, 9)  # boosted window itself not clipped
-        out, trig, why = self.run_guard(self.only("is_microphone_clipped_or_distorted"), probs(), y,
-                                        rpm_result=ROT_NONE, pre_boost_waveform=clipped_sine())
-        self.assertTrue(trig)
-        self.assertIn("clipping", why)
-
-    def test_negative_quiet_raw_while_boosted_is_clipped(self):
-        boosted = clipped_sine()
-        raw_quiet = (np.sin(2 * np.pi * 440 * T) * 0.001).astype(np.float32)  # rms < 0.002
-        out, _, _ = self.run_guard(self.only("is_microphone_clipped_or_distorted"), probs(), boosted,
-                                   rpm_result=ROT_NONE, pre_boost_waveform=raw_quiet)
-        self.assertGreater(float(out[S]), 0.5)
-        # without pre-boost, the boosted clipped window is vetoed (proves pre-boost path is what saved it)
-        out2, trig2, _ = self.run_guard(self.only("is_microphone_clipped_or_distorted"), probs(), boosted,
-                                        rpm_result=ROT_NONE)
-        self.assertTrue(trig2)
-        self.assertLess(float(out2[S]), 0.02)
+        self.assertTrue(self.g.is_microphone_clipped_or_distorted(None, waveform=y)[0])
+        for kw in ({}, {"pre_boost_waveform": clipped_sine()}):
+            out, trig, why = self.run_guard(self.only("is_microphone_clipped_or_distorted"), probs(), y,
+                                            rpm_result=ROT_NONE, **kw)
+            self.assertFalse(trig, why)
+            self.assertNotIn("clipping", why)
+            self.assertGreater(float(out[S]), 0.5)
 
 
 class TestBeepingVetoUnderRotation(_Base):

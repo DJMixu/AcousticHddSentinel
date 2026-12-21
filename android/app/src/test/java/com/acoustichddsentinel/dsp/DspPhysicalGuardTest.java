@@ -100,7 +100,8 @@ public class DspPhysicalGuardTest {
         assertNotNull(res);
         assertTrue("Przesterowanie mikrofonu musi zostać wykryte", res.isMicrophoneClipped);
         assertFalse("Smart Clipping Bypass NIE może być aktywny przy braku energii >4 kHz", res.smartClippingBypass);
-        assertTrue("Weto SCRATCHING musi zostać nałożone na przesterowanie toru audio", res.vetoScratching);
+        // Od 2026-12-21 clipping nie weta; weto pochodzi z innej reguły (wąskopasmowy przesterowany ton).
+        assertTrue("Weto SCRATCHING (inna reguła niż clipping) musi zostać nałożone", res.vetoScratching);
         assertTrue("Prawdopodobieństwo scratching musi spaść <= 0.02", res.sanitizedProbs[3] <= 0.02f);
         assertTrue("Prawdopodobieństwo normal musi zostać zrekompensowane", res.sanitizedProbs[2] >= 0.80f);
     }

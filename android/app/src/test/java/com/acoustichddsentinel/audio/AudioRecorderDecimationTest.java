@@ -9,12 +9,12 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
 /**
- * Zestaw testów jednostkowych antyaliasingowego filtru Butterwortha 4. rzędu
- * i decymacji 2:1 (z 44100 Hz do 22050 Hz) w klasie AudioRecorder (czysta Java 17, JUnit 4).
+ * Zestaw testów jednostkowych antyaliasingowego filtru FIR (79 tapów, faza liniowa;
+ * klasa nosi historyczną nazwę ButterworthDecimator) i decymacji 2:1 (z 44100 Hz do 22050 Hz) w klasie AudioRecorder (czysta Java 17, JUnit 4).
  * Weryfikuje:
  * 1. Dokładny współczynnik decymacji 2:1 (długość wyjścia = długość wejścia / 2).
- * 2. Przepuszczanie sygnałów w paśmie przepustowym (np. 1000 Hz, fc = 9500 Hz).
- * 3. Tłumienie składowych powyżej częstotliwości odcięcia w paśmie zaporowym (np. 16000 Hz).
+ * 2. Przepuszczanie sygnałów w paśmie przepustowym (np. 1000 Hz; pasmo 0-10 kHz).
+ * 3. Tłumienie składowych w paśmie zaporowym (od 12.05 kHz) (np. 16000 Hz).
  * 4. Odporność na sygnał zerowy, impuls Diraca oraz brak wartości NaN / nieskończoności.
  * 5. Zgodność przetwarzania próbek 16-bit PCM (short[]) z float[].
  */
@@ -46,8 +46,8 @@ public class AudioRecorderDecimationTest {
 
     @Test
     public void testPassbandFidelity1000Hz() {
-        // Sygnał 1000 Hz leży głęboko w paśmie przepustowym filtru (fc = 9500 Hz)
-        int numSamples = FS_IN * 2; // 2 sekundy dla ustabilizowania stanu ustalonego IIR
+        // Sygnał 1000 Hz leży głęboko w paśmie przepustowym filtru (0-10 kHz)
+        int numSamples = FS_IN * 2; // 2 sekundy sygnału (FIR ustala się po 79 próbkach)
         float[] input = new float[numSamples];
         for (int i = 0; i < numSamples; i++) {
             input[i] = (float) Math.sin(2.0 * Math.PI * 1000.0 * i / FS_IN);
@@ -55,7 +55,7 @@ public class AudioRecorderDecimationTest {
 
         float[] output = decimator.process(input);
 
-        // Pomijamy pierwsze 500 próbek stanu nieustalonego filtru IIR
+        // Pomijamy pierwsze 500 próbek stanu nieustalonego filtru
         int testStart = 500;
         int testEnd = output.length - 500;
         float maxOutputAmp = 0f;
@@ -73,7 +73,7 @@ public class AudioRecorderDecimationTest {
 
     @Test
     public void testStopbandAttenuation16000Hz() {
-        // Sygnał 16000 Hz leży w paśmie zaporowym filtru Butterwortha (powyżej Nyquista 11025 Hz i fc = 9500 Hz)
+        // Sygnał 16000 Hz leży w paśmie zaporowym filtru FIR (od 12.05 kHz, powyżej Nyquista 11025 Hz)
         int numSamples = FS_IN * 2; // 2 sekundy
         float[] input = new float[numSamples];
         for (int i = 0; i < numSamples; i++) {
@@ -82,7 +82,7 @@ public class AudioRecorderDecimationTest {
 
         float[] output = decimator.process(input);
 
-        // Pomijamy stan nieustalony filtru IIR
+        // Pomijamy stan nieustalony filtru
         int testStart = 500;
         int testEnd = output.length - 500;
         float maxStopbandAmp = 0f;
@@ -93,7 +93,7 @@ public class AudioRecorderDecimationTest {
             }
         }
 
-        // Tłumienie filtru 4. rzędu dla 16 kHz musi być znaczące (amplituda < 0.08, tłumienie > 22 dB)
+        // Tłumienie dla 16 kHz musi być znaczące (amplituda < 0.08, > 22 dB; zmierzone ~66 dB)
         assertTrue("Sygnał 16000 Hz musi zostać stłumiony w paśmie zaporowym (amplituda < 0.08, zmierzono: " + maxStopbandAmp + ")",
                 maxStopbandAmp < 0.08f);
     }
@@ -116,7 +116,7 @@ public class AudioRecorderDecimationTest {
         impulseInput[0] = 1.0f;
         float[] impulseOutput = decimator.process(impulseInput);
 
-        // Odpowiedź impulsowa filtru IIR musi wygasnąć i nie może rozbiegać
+        // Odpowiedź impulsowa FIR jest skończona (79 tapów); ogon ma być zerowy i bez NaN/Inf
         float tailEnergy = 0f;
         for (int i = 200; i < impulseOutput.length; i++) {
             tailEnergy += impulseOutput[i] * impulseOutput[i];

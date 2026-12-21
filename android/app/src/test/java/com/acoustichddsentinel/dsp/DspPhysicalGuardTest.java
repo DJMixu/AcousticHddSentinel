@@ -55,6 +55,33 @@ public class DspPhysicalGuardTest {
     }
 
     @Test
+    public void testNanNormalProbabilityKeepsVetoMassFinite() {
+        // NaN w klasie normal nie może zniszczyć masy przeniesionej przez weto CLICKING
+        float[] samples = new float[N_SAMPLES];
+        Random rnd = new Random(123);
+        for (int i = 0; i < N_SAMPLES; i++) {
+            float t = (float) i / SR;
+            samples[i] = (float) (0.15 * Math.sin(2.0 * Math.PI * 180.0 * t)
+                    + 0.08 * Math.sin(2.0 * Math.PI * 360.0 * t)
+                    + 0.03 * (rnd.nextFloat() - 0.5f));
+        }
+
+        float[] rawProbs = new float[]{0.05f, 0.85f, Float.NaN, 0.05f};
+        DspPhysicalGuard.SanitizationResult res = guard.sanitizeProbabilities(rawProbs, samples, null, null);
+
+        assertNotNull(res);
+        assertTrue("Weto CLICKING musi być nałożone na szum wentylatora", res.vetoClicking);
+        float sum = 0f;
+        for (float p : res.sanitizedProbs) {
+            assertTrue("Wynik sanityzacji musi być skończony: " + p, Float.isFinite(p));
+            sum += p;
+        }
+        assertEquals("Prawdopodobieństwa muszą sumować się do 1", 1.0f, sum, 1e-4f);
+        assertTrue("Masa weta musi trafić do klasy normal (" + res.sanitizedProbs[2] + ")",
+                res.sanitizedProbs[2] >= 0.80f);
+    }
+
+    @Test
     public void testMicrophoneClippingVetoesScratching() {
         // Przesterowany sygnał basowy (np. dmuchnięcie w mikrofon lub uderzenie w obudowę telefonu)
         // Cechy: peak >= 0.35, > 2% próbek obciętych na granicy nasycenia, ale brak wysokich częstotliwości (>4 kHz)
@@ -245,7 +272,7 @@ public class DspPhysicalGuardTest {
     }
 
     @Test
-    public void testCoilWhineAndMetronomeViaFlatTensor() {
+    public void testCoilWhineViaFlatTensorAndMetronomeRuleRemoved() {
         // M2: Wąskopasmowy Coil Whine w tensorze Mel -> weto scratching
         float[] samples = new float[N_SAMPLES];
         for (int i = 0; i < N_SAMPLES; i++) {
@@ -265,7 +292,7 @@ public class DspPhysicalGuardTest {
         assertTrue("Coil Whine musi nałożyć weto na scratching", cwRes.vetoScratching);
         assertTrue(cwRes.sanitizedProbs[3] <= 0.02f);
 
-        // M2: Idealnie periodyczny metronom w tensorze Mel (co 30 ramek) -> weto clicking
+        // Reguła metronomu usunięta (2026-12-21): regularne impulsy w Mel (co 30 ramek) nie ustawiają już flagi
         float[] metroTensor = new float[DspConstants.TENSOR_FLAT_SIZE];
         for (int t = 0; t < DspConstants.TIME_STEPS; t++) {
             boolean isBeat = (t >= 20 && (t - 20) % 30 == 0);
@@ -277,9 +304,8 @@ public class DspPhysicalGuardTest {
         DspPhysicalGuard.SanitizationResult metroRes = guard.sanitizeProbabilities(
                 clickProbs, samples, metroTensor, null, 0.10f, null
         );
-        assertTrue("Regularne impulsy o zerowej zmienności interwałów muszą być wykryte jako metronom",
-                metroRes.isPeriodicMetronome);
-        assertTrue("Metronom musi nałożyć weto na clicking", metroRes.vetoClicking);
+        assertFalse("Reguła metronomu usunięta: flaga musi być zawsze false", metroRes.isPeriodicMetronome);
+        assertFalse("Audyt weta nie może wspominać metronomu", metroRes.auditLog.contains("metro"));
     }
 
     @Test

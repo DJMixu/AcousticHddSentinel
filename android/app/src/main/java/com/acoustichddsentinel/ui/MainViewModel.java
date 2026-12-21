@@ -32,7 +32,6 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Główny ViewModel aplikacji w architekturze MVVM.
@@ -42,7 +41,10 @@ public class MainViewModel extends AndroidViewModel {
 
     private static final String TAG = "MainViewModel";
     static final String SHORT_SCAN_ANNOTATION =
-            " (Pomiar skrócony: ocena na podstawie 1 okna 3.0s — dla pełnej pewności zalecany pełny skan).";
+            " (Pomiar skrócony przez użytkownika — dla pełnej pewności zalecany pełny skan 9 s).";
+    /** Adnotacja o oknach utraconych przez błąd analizy (wyjątek, HAL, timeout). */
+    static final String ERROR_WINDOWS_ANNOTATION_FORMAT =
+            " (Uwaga: %d okn. pominięto z powodu błędu analizy — zalecany ponowny pomiar).";
 
     private final MutableLiveData<DiagnosticUiState> uiState = new MutableLiveData<>(DiagnosticUiState.idle());
     private final MutableLiveData<List<DiagnosticModel>> historyList = new MutableLiveData<>(new ArrayList<>());
@@ -59,7 +61,10 @@ public class MainViewModel extends AndroidViewModel {
     private final MutableLiveData<Boolean> rawAudioMode;
 
     private final AtomicBoolean isCleared = new AtomicBoolean(false);
-    private final AtomicLong activeSessionId = new AtomicLong(0);
+    /** Bramka sesji: stare callbacki nie nadpisują stanu UI po anulowaniu (TODO: UI zawiesza się po anulowaniu). */
+    private final SessionGate sessionGate = new SessionGate();
+    /** Użytkownik ręcznie zatrzymał bieżącą sesję (stopRecording); jedyne źródło adnotacji „pomiar skrócony”. */
+    private final AtomicBoolean userStoppedEarly = new AtomicBoolean(false);
     private final Object modelLock = new Object();
 
     public MainViewModel(@NonNull Application application) {
@@ -117,6 +122,14 @@ public class MainViewModel extends AndroidViewModel {
         }
     }
 
+    /** Publikuje stan UI tylko dla aktualnej sesji (sprawdzenie i postValue atomowo względem cancelRecording). */
+    private void postIfCurrent(long sessionId, DiagnosticUiState state) {
+        if (isCleared.get()) {
+            return;
+        }
+        sessionGate.runIfCurrent(sessionId, () -> uiState.postValue(state));
+    }
+
     public LiveData<ModelType> getSelectedModelType() {
         return selectedModelType;
     }
@@ -129,6 +142,12 @@ public class MainViewModel extends AndroidViewModel {
 
     public void setModelType(ModelType modelType) {
         if (modelType == null || isCleared.get()) {
+            return;
+        }
+        DiagnosticUiState currentState = uiState.getValue();
+        if (currentState != null && (currentState.getStatus() == DiagnosticUiState.Status.RECORDING
+                || currentState.getStatus() == DiagnosticUiState.Status.PROCESSING)) {
+            Log.w(TAG, "Zignorowano przełączenie modelu na " + modelType + " w trakcie skanu (" + currentState.getStatus() + ")");
             return;
         }
         submitBackgroundTask(() -> {
@@ -226,8 +245,15 @@ public class MainViewModel extends AndroidViewModel {
             return;
         }
 
-        final long sessionId = activeSessionId.incrementAndGet();
-        updateUiState(DiagnosticUiState.recording(0, maxSeconds * 1000, 0.0f, "Słucham dźwięków dysku... Zbliż telefon do HDD"));
+        final long sessionId = sessionGate.begin();
+        userStoppedEarly.set(false);
+        // Bufor tensora na sesję: okna jednej sesji przetwarzane są sekwencyjnie na wątku nagrywania,
+        // a tensor nie jest przechowywany po classifyChunk/sanitizeProbabilities. Osobny bufor na sesję
+        // chroni przed nakładaniem się spóźnionego callbacku anulowanej sesji z nową.
+        final float[] sessionFlatTensor = new float[DspConstants.TENSOR_FLAT_SIZE];
+        final int[] errorWindowCountContainer = new int[1];
+        // postValue (jak IDLE w cancelRecording): niedostarczony IDLE poprzedniej sesji zostaje zastąpiony, a nie odwrotnie.
+        postIfCurrent(sessionId, DiagnosticUiState.recording(0, maxSeconds * 1000, 0.0f, "Słucham dźwięków dysku... Zbliż telefon do HDD"));
 
         List<ClassificationResult> windowResults = new ArrayList<>();
         List<AudioChunk> windowChunks = new ArrayList<>();
@@ -244,18 +270,18 @@ public class MainViewModel extends AndroidViewModel {
         audioRecorder.startAdaptiveListening(maxSeconds, new AudioRecorder.AdaptiveStreamCallback() {
             @Override
             public void onProgress(int elapsedMs, int maxMs, float currentRms) {
-                if (isCleared.get() || activeSessionId.get() != sessionId) {
+                if (isCleared.get() || !sessionGate.isCurrent(sessionId)) {
                     return;
                 }
                 if (elapsedMs < 3000) {
                     activeStatusMessage[0] = "Rejestracja wycinka bazowego (min. 3.0s)...";
                 }
-                uiState.postValue(DiagnosticUiState.recording(elapsedMs, maxMs, currentRms, activeStatusMessage[0]));
+                postIfCurrent(sessionId, DiagnosticUiState.recording(elapsedMs, maxMs, currentRms, activeStatusMessage[0]));
             }
 
             @Override
             public boolean onWindowReady(int windowIndex, AudioChunk chunk) {
-                if (isCleared.get() || activeSessionId.get() != sessionId) {
+                if (isCleared.get() || !sessionGate.isCurrent(sessionId)) {
                     return true;
                 }
                 try {
@@ -266,10 +292,11 @@ public class MainViewModel extends AndroidViewModel {
                     }
 
                     // M1: usunięto zbędne extractLogMelForVisualization(samples) - parametr zNormLogMel jest nieużywany
-                    float[] flatTensor = audioPreprocessor.processAudioChunkToFlatTensor(samples);
+                    float[] flatTensor = sessionFlatTensor;
+                    audioPreprocessor.processAudioChunkToFlatTensor(samples, flatTensor);
                     ClassificationResult res;
                     synchronized (modelLock) {
-                        if (isCleared.get() || activeSessionId.get() != sessionId) {
+                        if (isCleared.get() || !sessionGate.isCurrent(sessionId)) {
                             return true;
                         }
                         res = modelStrategyManager.classifyChunk(flatTensor);
@@ -293,11 +320,12 @@ public class MainViewModel extends AndroidViewModel {
                     if (guardResult.isSilenceGate) {
                         silenceWindowCountContainer[0]++;
                     }
-                    if (guardResult.isAerodynamicFanOrPurifier
-                            || guardResult.isCityTrafficNoise
-                            || guardResult.isCoilWhine
-                            || guardResult.isPeriodicMetronome
-                            || guardResult.isSilenceGate) {
+                    if (isAmbientOodWindow(
+                            guardResult.isAerodynamicFanOrPurifier
+                                    || guardResult.isCityTrafficNoise
+                                    || guardResult.isCoilWhine
+                                    || guardResult.isPeriodicMetronome,
+                            guardResult.isSilenceGate, rawProbs, guardResult.sanitizedProbs)) {
                         ambientOodWindowCountContainer[0]++;
                     }
                     float[] sanProbs = guardResult.sanitizedProbs;
@@ -348,34 +376,33 @@ public class MainViewModel extends AndroidViewModel {
                         }
                     }
 
-                    // 1. Zatrzymanie przy awarii po potwierdzeniu w co najmniej 2 oknach
-                    if (faultWindowCountContainer[0] >= 2) {
-                        Log.i(TAG, "Early Stopping: Potwierdzono awarię w co najmniej 2 oknach (okno " + windowIndex + ", faultProb=" + (faultProbability * 100) + "%)");
-                        return true;
-                    }
-
-                    // 2. Potwierdzony dysk sprawny z wykrytą rotacją (5400/7200 RPM) i wysoką pewnością (>= 80%)
-                    if (!isFaultWindow && rpmRes.hasRotation && confidence >= 0.80f) {
-                        Log.i(TAG, "Early Stopping: Jednoznaczny stan sprawny z potwierdzoną rotacją RPM (" + (confidence * 100) + "%) w oknie " + windowIndex);
-                        return true;
-                    }
-
-                    // 3. Spójność trzech kolejnych okien sprawnych (Consensus Voting)
                     int nRes = windowResults.size();
-                    if (nRes >= 3 && !isFaultWindow) {
-                        ClassificationResult prev1 = windowResults.get(nRes - 2);
-                        ClassificationResult prev2 = windowResults.get(nRes - 3);
-                        if (!prev1.isAnomaly() && !prev2.isAnomaly() && confidence >= 0.70f) {
+                    boolean prev1Anomaly = nRes >= 2 && windowResults.get(nRes - 2).isAnomaly();
+                    boolean prev2Anomaly = nRes >= 3 && windowResults.get(nRes - 3).isAnomaly();
+                    EarlyStopReason stopReason = evaluateEarlyStop(
+                            faultWindowCountContainer[0], isFaultWindow, rpmRes.hasRotation,
+                            confidence, nRes, prev1Anomaly, prev2Anomaly
+                    );
+                    switch (stopReason) {
+                        case FAULT_CONFIRMED:
+                            Log.i(TAG, "Early Stopping: Potwierdzono awarię w co najmniej 2 oknach (okno " + windowIndex + ", faultProb=" + (faultProbability * 100) + "%)");
+                            return true;
+                        case HEALTHY_WITH_ROTATION:
+                            Log.i(TAG, "Early Stopping: Jednoznaczny stan sprawny z potwierdzoną rotacją RPM (" + (confidence * 100) + "%) w oknie " + windowIndex);
+                            return true;
+                        case HEALTHY_CONSENSUS:
                             Log.i(TAG, "Early Stopping: Konsensus 3 kolejnych okien sprawnych w oknie " + windowIndex);
                             return true;
-                        }
+                        case NONE:
+                        default:
+                            break;
                     }
 
-                    if (windowIndex < 4 && !isCleared.get() && activeSessionId.get() == sessionId) {
+                    if (windowIndex < 4 && !isCleared.get() && sessionGate.isCurrent(sessionId)) {
                         int nextWindow = windowIndex + 2;
                         activeStatusMessage[0] = "Słucham dalej dla potwierdzenia... (okno " + nextWindow + "/5)";
                         int elapsedMs = (windowIndex + 1) * 1500 + 1500;
-                        uiState.postValue(DiagnosticUiState.recording(
+                        postIfCurrent(sessionId, DiagnosticUiState.recording(
                                 elapsedMs, maxSeconds * 1000, chunk.getRms(),
                                 activeStatusMessage[0]
                         ));
@@ -384,23 +411,24 @@ public class MainViewModel extends AndroidViewModel {
                     return false; // Słuchamy dalej
                 } catch (Exception e) {
                     Log.e(TAG, "Błąd analizy okna " + windowIndex, e);
+                    errorWindowCountContainer[0]++;
                     return false;
                 }
             }
 
             @Override
             public void onStreamComplete(List<AudioChunk> evaluatedChunks, float overallRms, boolean stoppedEarly) {
-                if (isCleared.get() || activeSessionId.get() != sessionId) {
+                if (isCleared.get() || !sessionGate.isCurrent(sessionId)) {
                     return;
                 }
                 if (evaluatedChunks == null || evaluatedChunks.isEmpty()) {
-                    uiState.postValue(DiagnosticUiState.error("Nie zarejestrowano wystarczającej ilości danych audio."));
+                    postIfCurrent(sessionId, DiagnosticUiState.error("Nie zarejestrowano wystarczającej ilości danych audio."));
                     return;
                 }
 
                 // Odrzucenie bezwzględnej ciszy cyfrowej / braku kontaktu z mikrofonem
                 if (overallRms < DspConstants.RMS_MIN_BOOSTABLE_THRESHOLD) {
-                    uiState.postValue(DiagnosticUiState.error(
+                    postIfCurrent(sessionId, DiagnosticUiState.error(
                             String.format(java.util.Locale.US,
                                     "Brak sygnału mikrofonu (RMS: %.5f < %.4f). Upewnij się, że mikrofon nie jest zasłonięty i przyłóż telefon do obudowy HDD.",
                                     overallRms, DspConstants.RMS_MIN_BOOSTABLE_THRESHOLD)
@@ -408,23 +436,27 @@ public class MainViewModel extends AndroidViewModel {
                     return;
                 }
 
+                // Adnotacja „pomiar skrócony” tylko przy ręcznym zatrzymaniu przez użytkownika
+                // (nie przy early stop algorytmu ani przy oknach utraconych przez błąd).
+                final boolean manualStop = userStoppedEarly.get() && !stoppedEarly;
                 String procMsg = stoppedEarly
                         ? "Potwierdzono stan dysku (Early Stopping) • Finalizowanie raportu..."
-                        : (windowResults.size() == 1
-                        ? "Zakończono pomiar skrócony (1 okno 3.0s) • Finalizowanie raportu..."
+                        : (manualStop
+                        ? "Zakończono pomiar skrócony (" + windowResults.size() + " okn.) • Finalizowanie raportu..."
                         : "Zakończono pełny nasłuch 9.0s • Generowanie raportu...");
-                uiState.postValue(DiagnosticUiState.processing(procMsg));
+                postIfCurrent(sessionId, DiagnosticUiState.processing(procMsg));
                 finalizeDiagnostic(sessionId, effectiveHddName, windowResults, windowChunks, repChunkContainer[0],
                         hasAnomalyContainer[0], bestAnomalyContainer[0], detectedRpmContainer[0],
-                        ambientOodWindowCountContainer[0], silenceWindowCountContainer[0], maxRawRmsContainer[0]);
+                        ambientOodWindowCountContainer[0], silenceWindowCountContainer[0], maxRawRmsContainer[0],
+                        manualStop, errorWindowCountContainer[0]);
             }
 
             @Override
             public void onError(String message) {
-                if (isCleared.get() || activeSessionId.get() != sessionId) {
+                if (isCleared.get() || !sessionGate.isCurrent(sessionId)) {
                     return;
                 }
-                uiState.postValue(DiagnosticUiState.error(message));
+                postIfCurrent(sessionId, DiagnosticUiState.error(message));
             }
         });
     }
@@ -442,24 +474,27 @@ public class MainViewModel extends AndroidViewModel {
                                     String detectedRpmOverall,
                                     int ambientOodWindowsCount,
                                     int silenceWindowsCount,
-                                    float maxRawRms) {
+                                    float maxRawRms,
+                                    boolean userStoppedEarlyFlag,
+                                    int errorWindowCount) {
         submitBackgroundTask(() -> {
-            if (isCleared.get() || activeSessionId.get() != sessionId) {
+            if (isCleared.get() || !sessionGate.isCurrent(sessionId)) {
                 return;
             }
             try {
                 if (windowResults.isEmpty() || representativeChunk == null) {
-                    uiState.postValue(DiagnosticUiState.error("Brak danych analitycznych do wystawienia diagnozy."));
+                    postIfCurrent(sessionId, DiagnosticUiState.error("Brak danych analitycznych do wystawienia diagnozy."));
                     return;
                 }
 
                 int numWindows = windowResults.size();
                 FinalVerdict verdict = computeFinalVerdict(
                         windowResults, bestAnomalyResult, detectedRpmOverall,
-                        ambientOodWindowsCount, silenceWindowsCount, maxRawRms
+                        ambientOodWindowsCount, silenceWindowsCount, maxRawRms,
+                        userStoppedEarlyFlag, errorWindowCount
                 );
 
-                if (isCleared.get() || activeSessionId.get() != sessionId) {
+                if (isCleared.get() || !sessionGate.isCurrent(sessionId)) {
                     return;
                 }
 
@@ -529,31 +564,101 @@ public class MainViewModel extends AndroidViewModel {
                         verdict.customRecommendation
                 );
 
-                if (isCleared.get() || activeSessionId.get() != sessionId) {
+                if (isCleared.get() || !sessionGate.isCurrent(sessionId)) {
                     return;
                 }
 
                 // Zapis do relacyjnej bazy SQLite
                 repository.insert(diagnosticModel, id -> {
+                    if (id == null || id < 0) {
+                        Log.e(TAG, "Zapis diagnozy do bazy SQLite nie powiódł się (insert zwrócił " + id + ")");
+                        postIfCurrent(sessionId, DiagnosticUiState.error(
+                                "Diagnoza (" + verdict.finalDominantClass + ") nie została zapisana w historii: błąd bazy danych."));
+                        return;
+                    }
                     diagnosticModel.setId(id);
                     loadHistory();
                 });
 
-                uiState.postValue(DiagnosticUiState.success(diagnosticModel, overallResult, specBitmap));
+                postIfCurrent(sessionId, DiagnosticUiState.success(diagnosticModel, overallResult, specBitmap));
 
             } catch (Exception e) {
                 Log.e(TAG, "Błąd podczas finalizowania diagnozy", e);
-                if (!isCleared.get() && activeSessionId.get() == sessionId) {
-                    uiState.postValue(DiagnosticUiState.error("Błąd diagnozy: " + e.getMessage()));
-                }
+                postIfCurrent(sessionId, DiagnosticUiState.error("Błąd diagnozy: " + e.getMessage()));
             }
         });
     }
 
+    /** Minimalna masa prawdopodobieństwa przesunięta do klasy normal, by uznać weto strażnika za zastosowane. */
+    static final float OOD_VETO_MASS_EPS = 1e-6f;
+
     /**
-     * Oblicza końcowy werdykt diagnostyczny na podstawie zebranych okien (C8).
-     * Dla numWindows >= 2 wymaga potwierdzenia awarii w co najmniej 2 oknach;
-     * dla ręcznie skróconego pomiaru (numWindows == 1, 3.0-4.4s) dopuszcza werdykt z 1 okna z adnotacją.
+     * Czy okno liczy się jako ambient/OOD (czysta funkcja, lustro: ml/app_parity.py ambient_ood_window).
+     * Bramka ciszy liczy się zawsze. Flagi strażnika (wentylator, ruch uliczny, coil whine, metronom)
+     * liczą się tylko wtedy, gdy weto faktycznie przesunęło masę do klasy normal
+     * (P_san(normal) - P_raw(normal) > {@link #OOD_VETO_MASS_EPS}); sama flaga bez weta
+     * (np. czysty ton stall beep oznaczony jako coil whine) nie czyni okna OOD.
+     *
+     * @param guardOodFlag  dowolna z flag strażnika: wentylator, ruch uliczny, coil whine, metronom
+     * @param silenceGate   bramka ciszy strażnika
+     * @param rawProbs      prawdopodobieństwa modelu [beeping, clicking, normal, scratching]
+     * @param sanitizedProbs prawdopodobieństwa po strażniku, ta sama kolejność
+     */
+    static boolean isAmbientOodWindow(boolean guardOodFlag, boolean silenceGate,
+                                      float[] rawProbs, float[] sanitizedProbs) {
+        if (silenceGate) {
+            return true;
+        }
+        if (!guardOodFlag || rawProbs == null || sanitizedProbs == null
+                || rawProbs.length < 3 || sanitizedProbs.length < 3) {
+            return false;
+        }
+        float moved = sanitizedProbs[2] - rawProbs[2];
+        return moved > OOD_VETO_MASS_EPS;
+    }
+
+    /** Powód wczesnego zatrzymania skanu (wynik {@link #evaluateEarlyStop}). */
+    enum EarlyStopReason {
+        NONE,
+        FAULT_CONFIRMED,
+        HEALTHY_WITH_ROTATION,
+        HEALTHY_CONSENSUS
+    }
+
+    /**
+     * Reguła wczesnego zatrzymania po bieżącym oknie (czysta funkcja).
+     * 1. faultWindowCount >= 2: awaria potwierdzona.
+     * 2. Reguły „sprawny” (okno sprawne + rotacja + pewność >= 0.80; 3 kolejne sprawne okna z pewnością >= 0.70)
+     *    działają tylko gdy faultWindowCount == 0, żeby pojedyncze okno awarii mogło zostać potwierdzone
+     *    w kolejnych oknach.
+     *
+     * @param faultWindowCount liczba okien awarii łącznie z bieżącym
+     * @param windowCount      liczba okien łącznie z bieżącym
+     * @param prev1Anomaly     czy okno poprzednie było awarią
+     * @param prev2Anomaly     czy okno sprzed dwóch było awarią
+     */
+    static EarlyStopReason evaluateEarlyStop(int faultWindowCount, boolean isFaultWindow, boolean hasRotation,
+                                             float confidence, int windowCount,
+                                             boolean prev1Anomaly, boolean prev2Anomaly) {
+        if (faultWindowCount >= 2) {
+            return EarlyStopReason.FAULT_CONFIRMED;
+        }
+        if (faultWindowCount != 0 || isFaultWindow) {
+            return EarlyStopReason.NONE;
+        }
+        if (hasRotation && confidence >= 0.80f) {
+            return EarlyStopReason.HEALTHY_WITH_ROTATION;
+        }
+        if (windowCount >= 3 && !prev1Anomaly && !prev2Anomaly && confidence >= 0.70f) {
+            return EarlyStopReason.HEALTHY_CONSENSUS;
+        }
+        return EarlyStopReason.NONE;
+    }
+
+    /**
+     * Przeciążenie zgodności wstecznej (testy): zakłada, że pojedyncze okno oznacza ręczne zatrzymanie
+     * przez użytkownika ({@code userStoppedEarly = numWindows == 1}) i brak okien utraconych przez błąd.
+     * Kod produkcyjny woła wersję z jawną flagą {@code userStoppedEarly}.
      */
     static FinalVerdict computeFinalVerdict(List<ClassificationResult> windowResults,
                                             ClassificationResult bestAnomalyResult,
@@ -564,17 +669,37 @@ public class MainViewModel extends AndroidViewModel {
         );
     }
 
-    /**
-     * Rozszerzona logika werdyktu końcowego (C8 + H4):
-     * Nie wymusza "ambient" wyłącznie z powodu detectedRpmOverall == null;
-     * rozróżnia "normal" vs "ambient" po sygnałach OOD strażnika, bramce rawRms, pewności probNormal i entropii.
-     */
+    /** Przeciążenie zgodności wstecznej (testy): jak wyżej, {@code userStoppedEarly = numWindows == 1}. */
     static FinalVerdict computeFinalVerdict(List<ClassificationResult> windowResults,
                                             ClassificationResult bestAnomalyResult,
                                             String detectedRpmOverall,
                                             int ambientOodWindowsCount,
                                             int silenceWindowsCount,
                                             float maxRawRms) {
+        return computeFinalVerdict(
+                windowResults, bestAnomalyResult, detectedRpmOverall,
+                ambientOodWindowsCount, silenceWindowsCount, maxRawRms,
+                windowResults.size() == 1, 0
+        );
+    }
+
+    /**
+     * Rozszerzona logika werdyktu końcowego (C8 + H4):
+     * Nie wymusza "ambient" wyłącznie z powodu detectedRpmOverall == null;
+     * rozróżnia "normal" vs "ambient" po sygnałach OOD strażnika, bramce rawRms, pewności probNormal i entropii.
+     * Awaria wymaga >= 2 okien z P(fault) >= 0.70. Wyjątek: użytkownik ręcznie zatrzymał pomiar
+     * ({@code userStoppedEarly}) po 1 oknie i żadne okno nie zostało utracone przez błąd — wtedy 1 okno
+     * wystarcza. Adnotacja {@link #SHORT_SCAN_ANNOTATION} pojawia się wyłącznie przy ręcznym zatrzymaniu
+     * (nie przy early stop algorytmu); okna utracone przez błąd są zgłaszane osobną adnotacją.
+     */
+    static FinalVerdict computeFinalVerdict(List<ClassificationResult> windowResults,
+                                            ClassificationResult bestAnomalyResult,
+                                            String detectedRpmOverall,
+                                            int ambientOodWindowsCount,
+                                            int silenceWindowsCount,
+                                            float maxRawRms,
+                                            boolean userStoppedEarly,
+                                            int errorWindowCount) {
         int numWindows = windowResults.size();
         Map<String, Float> avgProbs = new HashMap<>();
         long totalInfTime = 0L;
@@ -593,7 +718,7 @@ public class MainViewModel extends AndroidViewModel {
             }
         }
 
-        boolean isSingleWindowShortScan = (numWindows == 1);
+        boolean isSingleWindowShortScan = userStoppedEarly && numWindows == 1 && errorWindowCount == 0;
         boolean isFinalFault = (bestAnomalyResult != null)
                 && (faultWindowsCount >= 2 || (isSingleWindowShortScan && faultWindowsCount >= 1));
 
@@ -635,8 +760,12 @@ public class MainViewModel extends AndroidViewModel {
             }
         }
 
-        if (isSingleWindowShortScan) {
+        if (userStoppedEarly) {
             customRecommendation = customRecommendation + SHORT_SCAN_ANNOTATION;
+        }
+        if (errorWindowCount > 0) {
+            customRecommendation = customRecommendation + String.format(java.util.Locale.US,
+                    ERROR_WINDOWS_ANNOTATION_FORMAT, errorWindowCount);
         }
 
         long avgInfTimeMs = numWindows > 0 ? (totalInfTime / numWindows) : 0L;
@@ -688,6 +817,7 @@ public class MainViewModel extends AndroidViewModel {
 
     public void stopRecording() {
         if (audioRecorder.isRecording()) {
+            userStoppedEarly.set(true);
             audioRecorder.stopRecording();
         }
     }
@@ -709,11 +839,11 @@ public class MainViewModel extends AndroidViewModel {
             return;
         }
 
-        activeSessionId.incrementAndGet();
+        // Unieważnienie sesji i postValue(IDLE) pod zamkiem bramki: spóźnione postIfCurrent starej sesji
+        // nie mogą już nadpisać IDLE. IDLE zawsze przez postValue (ta sama kolejka co callbacki tła),
+        // więc wcześniej wysłany, jeszcze nie dostarczony RECORDING zostaje zastąpiony.
+        sessionGate.invalidate(isUiActive ? () -> uiState.postValue(DiagnosticUiState.idle()) : null);
         audioRecorder.stopRecording();
-        if (isUiActive) {
-            updateUiState(DiagnosticUiState.idle());
-        }
     }
 
     public void loadHistory() {
@@ -757,7 +887,7 @@ public class MainViewModel extends AndroidViewModel {
     protected void onCleared() {
         super.onCleared();
         isCleared.set(true);
-        activeSessionId.incrementAndGet();
+        sessionGate.invalidate(null);
 
         if (audioRecorder != null) {
             audioRecorder.stopRecording();

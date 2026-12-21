@@ -34,7 +34,8 @@ public class AudioPreprocessorTest {
             audio[i] = (float) Math.sin(2.0 * Math.PI * 1000.0 * i / DspConstants.SAMPLE_RATE);
         }
 
-        float[] flatTensor = preprocessor.processAudioChunkToFlatTensor(audio);
+        float[] flatTensor = new float[DspConstants.TENSOR_FLAT_SIZE];
+        preprocessor.processAudioChunkToFlatTensor(audio, flatTensor);
 
         assertNotNull("Płaski tensor nie może być nullem", flatTensor);
         assertEquals("Rozmiar tensora musi wynosić dokładnie 99456 elementów (3 * 128 * 259)",
@@ -258,7 +259,8 @@ public class AudioPreprocessorTest {
         polluted[2] = Float.NEGATIVE_INFINITY;
         polluted[100] = 0.25f;
 
-        float[] flatTensor = preprocessor.processAudioChunkToFlatTensor(polluted);
+        float[] flatTensor = new float[DspConstants.TENSOR_FLAT_SIZE];
+        preprocessor.processAudioChunkToFlatTensor(polluted, flatTensor);
         assertEquals(DspConstants.TENSOR_FLAT_SIZE, flatTensor.length);
         for (float v : flatTensor) {
             assertTrue("Tensor wyjściowy nie może zawierać NaN ani Infinity", Float.isFinite(v));

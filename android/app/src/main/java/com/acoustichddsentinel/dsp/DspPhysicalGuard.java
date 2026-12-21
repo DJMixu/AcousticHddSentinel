@@ -11,7 +11,7 @@ import java.util.Arrays;
  * 2. Przesterowania mikrofonu / clipping (maxFlatRun >= 3 i flatnessHigh < 0.08 na surowym sygnale sprzed boosta)
  *    -> Weto scratching/clicking (z wyjątkiem Smart Clipping Bypass) i beeping (z wyjątkiem isStrongStallTone)
  * 3. Coil Whine (wąskopasmowy pisk PWM) -> Weto scratching
- * 4. Periodyczny metronom (CV < 0.005, spójność widmowa > 0.96) -> Weto clicking/beeping
+ * 4. (usunięte 2026-12-21) Periodyczny metronom: odpalał tylko na prawdziwych awariach (kliki retry są regularne)
  * 5. Enterprise Spindle Windage (10k/15k RPM na 4096-FFT Welch, highFreq <= 0.12) -> Weto scratching
  * 6. Potwierdzona rotacja wrzeciona lub zakłócenia OOD -> Weto beeping (bez bezwarunkowego !hasStallTone - C4)
  */
@@ -181,6 +181,7 @@ public class DspPhysicalGuard {
         public final boolean vetoScratching;
         public final boolean vetoBeeping;
         public final boolean isCoilWhine;
+        /** Reguła metronomu usunięta (2026-12-21); pole zostaje dla zgodności (MainViewModel), zawsze false. */
         public final boolean isPeriodicMetronome;
         public final boolean isCityTrafficNoise;
         public final boolean isEnterpriseSpindleWindage;
@@ -353,10 +354,9 @@ public class DspPhysicalGuard {
             isClipped = isMicrophoneClipped(samples, peak, crestFactor, bands.flatnessHigh);
         }
 
-        // 5. Detekcja cech Mel (Coil Whine & Metronom) Zero-GC
+        // 5. Detekcja cech Mel (Coil Whine) Zero-GC; reguła metronomu usunięta (2026-12-21)
         MelFeatures melFeats = extractMelFeatures(zNormLogMel, flatTensor);
         boolean isCoilWhine = detectCoilWhine(melFeats, bands, crestFactor, transientCount);
-        boolean isPeriodicMetronome = detectPeriodicMetronome(melFeats);
 
         // 6. Enterprise Spindle Windage (10k/15k RPM) sprawdzane tylko gdy scratching jest istotny
         boolean isEnterpriseWindage = false;
@@ -369,6 +369,12 @@ public class DspPhysicalGuard {
         boolean effectiveClippingVeto = isClipped && !smartClippingBypass;
 
         float[] probs = Arrays.copyOf(rawProbs, rawProbs.length);
+        // NaN/Inf z modelu (np. w klasie normal) niszczyłby masę przenoszoną przez weta: zerujemy przed wetami.
+        for (int i = 0; i < probs.length; i++) {
+            if (!Float.isFinite(probs[i])) {
+                probs[i] = 0.0f;
+            }
+        }
         boolean vetoClicking = false;
         boolean vetoScratching = false;
         boolean vetoBeeping = false;
@@ -383,7 +389,6 @@ public class DspPhysicalGuard {
                 && (crestFactor >= impulsiveCrestThreshold(samples.length) || kurtosis >= IMPULSIVE_KURTOSIS);
         boolean vetoClickingCondition = (!hasClickingTransients)
                 || isFanOrPurifier
-                || isPeriodicMetronome
                 || effectiveClippingVeto
                 || (isCityTrafficNoise && (crestFactor < 4.0f || (crestFactor < 5.0f && kurtosis < 4.5f && highFreqFraction < 0.005f)));
 
@@ -394,8 +399,8 @@ public class DspPhysicalGuard {
                 probs[1] = 0.01f;
                 probs[2] += confiscated;
                 audit.append(String.format(java.util.Locale.US,
-                        "[Weto CLICKING: CF=%.2f, transients=%d, fan=%b, metro=%b, clipped=%b (bypass=%b), cityNoise=%b] ",
-                        crestFactor, transientCount, isFanOrPurifier, isPeriodicMetronome, isClipped, smartClippingBypass, isCityTrafficNoise));
+                        "[Weto CLICKING: CF=%.2f, transients=%d, fan=%b, clipped=%b (bypass=%b), cityNoise=%b] ",
+                        crestFactor, transientCount, isFanOrPurifier, isClipped, smartClippingBypass, isCityTrafficNoise));
             }
         } else if (isClipped && smartClippingBypass) {
             audit.append(String.format(java.util.Locale.US,
@@ -433,7 +438,6 @@ public class DspPhysicalGuard {
 
         boolean vetoBeepingCondition = hasNormalRotation
                 || (!hasStallTone && isFanOrPurifier)
-                || isPeriodicMetronome
                 || (!isStrongStallTone && effectiveClippingVeto)
                 || (!hasStallTone && isCityTrafficNoise);
 
@@ -444,8 +448,8 @@ public class DspPhysicalGuard {
                 probs[0] = 0.01f;
                 probs[2] += confiscated;
                 audit.append(String.format(java.util.Locale.US,
-                        "[Weto BEEPING: rot=%b, stallTone=%b (strong=%b), fan=%b, metro=%b, clipped=%b, cityNoise=%b] ",
-                        hasNormalRotation, hasStallTone, isStrongStallTone, isFanOrPurifier, isPeriodicMetronome, isClipped, isCityTrafficNoise));
+                        "[Weto BEEPING: rot=%b, stallTone=%b (strong=%b), fan=%b, clipped=%b, cityNoise=%b] ",
+                        hasNormalRotation, hasStallTone, isStrongStallTone, isFanOrPurifier, isClipped, isCityTrafficNoise));
             }
         }
 
@@ -475,7 +479,7 @@ public class DspPhysicalGuard {
                 vetoScratching,
                 vetoBeeping,
                 isCoilWhine,
-                isPeriodicMetronome,
+                false, // isPeriodicMetronome: reguła usunięta
                 isCityTrafficNoise,
                 isEnterpriseWindage,
                 false,
@@ -753,15 +757,6 @@ public class DspPhysicalGuard {
         double top6Sum = 0.0;
         for (float v : melTop6) top6Sum += v;
         return maxBin >= bin2000 && (top6Sum / sumTotal) > 0.45;
-    }
-
-    private static boolean detectPeriodicMetronome(MelFeatures mf) {
-        if (!mf.valid) {
-            return false;
-        }
-        return mf.numEvents >= 3
-                && mf.interEventCv < 0.005f
-                && mf.eventSpectralConsistency > 0.96f;
     }
 
     private boolean detectEnterpriseSpindleWindage(float[] zeroMeanSamples, MelFeatures mf, int transientCount, float highFreqFraction) {

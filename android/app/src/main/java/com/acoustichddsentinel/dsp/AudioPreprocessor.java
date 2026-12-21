@@ -25,7 +25,6 @@ public final class AudioPreprocessor {
 
     // Prealokowane bufory robocze - Zero GC Allocation podczas inferencji
     private final float[] preallocatedChunk;
-    private final float[] preallocatedFlatTensor;
     private final float[][] powerBuffer;
     private final float[][] melBuffer;
     private final float[][] logMelBuffer;
@@ -40,7 +39,6 @@ public final class AudioPreprocessor {
         this.melFilterBank = new MelFilterBank();
 
         this.preallocatedChunk = new float[DspConstants.CHUNK_SAMPLES];
-        this.preallocatedFlatTensor = new float[DspConstants.TENSOR_FLAT_SIZE];
 
         this.powerBuffer = new float[stftTransformer.getNumFftBins()][DspConstants.TIME_STEPS];
         this.melBuffer = new float[DspConstants.N_MELS][DspConstants.TIME_STEPS];
@@ -102,14 +100,6 @@ public final class AudioPreprocessor {
                 outFlatTensor[2 * channelStride + baseIndex] = Float.isFinite(d2Row[t]) ? d2Row[t] : 0.0f;
             }
         }
-    }
-
-    /**
-     * Metoda wstecznie kompatybilna (zwraca wewnętrzny bufor preallocatedFlatTensor).
-     */
-    public synchronized float[] processAudioChunkToFlatTensor(float[] rawSamples) {
-        processAudioChunkToFlatTensor(rawSamples, preallocatedFlatTensor);
-        return preallocatedFlatTensor;
     }
 
     /**
@@ -474,84 +464,5 @@ public final class AudioPreprocessor {
     public static float[] checkAndBoostAudio(float[] waveform, float targetRms) {
         checkAndBoostAudioInPlace(waveform, targetRms);
         return waveform;
-    }
-
-    /**
-     * Weryfikuje na podstawie fizyki akustycznej, czy analizowany wycinek dźwiękowy reprezentuje
-     * jednostajny szum aerodynamiczny (wentylator PC, cooler procesora/karty graficznej, oczyszczacz powietrza),
-     * który nie może być klasyfikowany jako mechaniczne klikanie głowicy HDD.
-     */
-    public static boolean isAerodynamicFanNoise(float[] waveform, float crestFactor, float[][] logMelSpectrogram) {
-        if (waveform == null || waveform.length < 1024 || !Float.isFinite(crestFactor)) return false;
-
-        // 1. Warunek braku ostrych uderzeń mechanicznych (Click of Death ma CF > 3.5, typowo 6.0 - 15.0)
-        if (crestFactor > 4.2f) {
-            return false;
-        }
-
-        // 2. Kurtoza fali czasowej (gaussowski szum przepływu powietrza ma kurtozę ~3.0, a klikanie > 6.0)
-        double sum = 0.0;
-        for (float s : waveform) {
-            if (Float.isFinite(s)) {
-                sum += s;
-            }
-        }
-        double mean = sum / waveform.length;
-        double m2 = 0.0, m4 = 0.0;
-        for (float s : waveform) {
-            if (Float.isFinite(s)) {
-                double d = s - mean;
-                double d2 = d * d;
-                m2 += d2;
-                m4 += d2 * d2;
-            }
-        }
-        double variance = m2 / waveform.length;
-        double kurtosis = variance > 1e-12 ? (m4 / waveform.length) / (variance * variance) : 3.0;
-
-        if (kurtosis > 5.5) {
-            return false;
-        }
-
-        // 3. Nachylenie widma (szum aerodynamiczny opada ze wzrostem częstotliwości: 1/f)
-        if (logMelSpectrogram != null && logMelSpectrogram.length >= 128) {
-            float lowEnergySum = 0.0f;
-            int lowCount = 0;
-            // Pasmo niskie/średnie: filtry 5 - 35 (ok. 100 - 1500 Hz)
-            for (int m = 5; m <= 35; m++) {
-                float[] mRow = logMelSpectrogram[m];
-                if (mRow == null) continue;
-                for (int t = 0; t < mRow.length; t++) {
-                    if (Float.isFinite(mRow[t])) {
-                        lowEnergySum += mRow[t];
-                        lowCount++;
-                    }
-                }
-            }
-            float avgLow = lowCount > 0 ? lowEnergySum / lowCount : 0.0f;
-
-            float highEnergySum = 0.0f;
-            int highCount = 0;
-            // Pasmo wysokie: filtry 80 - 120 (ok. 4000 - 9000 Hz)
-            for (int m = 80; m <= 120; m++) {
-                float[] mRow = logMelSpectrogram[m];
-                if (mRow == null) continue;
-                for (int t = 0; t < mRow.length; t++) {
-                    if (Float.isFinite(mRow[t])) {
-                        highEnergySum += mRow[t];
-                        highCount++;
-                    }
-                }
-            }
-            float avgHigh = highCount > 0 ? highEnergySum / highCount : 0.0f;
-
-            // Szum powietrza ma wyraźną dominację energii w niskim paśmie
-            float spectralDropDb = avgLow - avgHigh;
-            if (spectralDropDb > 12.0f && crestFactor < 3.8f) {
-                return true;
-            }
-        }
-
-        return (crestFactor < 2.8f && kurtosis < 4.0);
     }
 }

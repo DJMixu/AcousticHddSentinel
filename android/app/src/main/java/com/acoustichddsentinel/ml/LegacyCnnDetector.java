@@ -29,6 +29,7 @@ public class LegacyCnnDetector implements DiskFailureDetector {
     private static final String TAG = "LegacyCnnDetector";
     private static final String MODEL_ASSET_INT8 = "best_hdd_cnn_model_int8.onnx";
     private static final String MODEL_ASSET_FP32 = "best_hdd_cnn_model.onnx";
+    private static final String CLASSES_ASSET = "classes.json";
     private static final String INPUT_NODE_NAME = "input_audio_tensor";
 
     public static final String[] CLASS_NAMES = {
@@ -42,6 +43,7 @@ public class LegacyCnnDetector implements DiskFailureDetector {
     private OrtEnvironment environment;
     private OrtSession session;
     private volatile boolean isLoaded;
+    private volatile String loadedModelAsset;
 
     public LegacyCnnDetector(Context context) {
         this.context = context != null ? context.getApplicationContext() : null;
@@ -62,6 +64,19 @@ public class LegacyCnnDetector implements DiskFailureDetector {
         return ModelType.LEGACY;
     }
 
+    /**
+     * Nazwa pliku modelu z assets, który faktycznie działa ({@code best_hdd_cnn_model_int8.onnx}
+     * lub po fallbacku {@code best_hdd_cnn_model.onnx}); {@code null}, gdy model nie jest załadowany.
+     */
+    public String getLoadedModelName() {
+        return isLoaded ? loadedModelAsset : null;
+    }
+
+    /** {@code true}, gdy działa FP32 zamiast INT8 (cichy wcześniej fallback). */
+    public boolean isFp32Fallback() {
+        return isLoaded && MODEL_ASSET_FP32.equals(loadedModelAsset);
+    }
+
     @Override
     public synchronized boolean isLoaded() {
         return isLoaded && session != null;
@@ -76,6 +91,11 @@ public class LegacyCnnDetector implements DiskFailureDetector {
         if (context == null) {
             throw new IllegalStateException("Kontekst aplikacji jest null - nie można załadować modelu z assets.");
         }
+
+        // Kolejność klas w modelu musi być identyczna z CLASS_NAMES (inaczej werdykty są zamienione).
+        byte[] classesBytes = readAssetToByteArray(context, CLASSES_ASSET);
+        ClassOrderValidator.assertClassOrder(
+                new String(classesBytes, java.nio.charset.StandardCharsets.UTF_8), CLASS_NAMES);
 
         if (this.environment == null) {
             this.environment = OrtEnvironment.getEnvironment();
@@ -94,7 +114,8 @@ public class LegacyCnnDetector implements DiskFailureDetector {
                 loadedName = MODEL_ASSET_INT8;
                 Log.i(TAG, "Pomyślnie załadowano klasyczny model ONNX INT8: " + loadedName + " (" + modelBytes.length + " bajtów)");
             } catch (Exception e) {
-                Log.w(TAG, "Nie udało się uruchomić sesji INT8 (" + e.getMessage() + "), automatyczny fallback na bazowy FP32...");
+                Log.w(TAG, "FALLBACK: nie udało się uruchomić sesji INT8 " + MODEL_ASSET_INT8 + " (" + e
+                        + "), ładuję FP32 " + MODEL_ASSET_FP32 + ". Działający model to NIE wyeksportowany INT8.");
                 modelBytes = readAssetToByteArray(context, MODEL_ASSET_FP32);
                 loadedSession = environment.createSession(modelBytes, options);
                 loadedName = MODEL_ASSET_FP32;
@@ -102,6 +123,7 @@ public class LegacyCnnDetector implements DiskFailureDetector {
             }
 
             this.session = loadedSession;
+            this.loadedModelAsset = loadedName;
             this.isLoaded = true;
         }
     }
@@ -182,6 +204,7 @@ public class LegacyCnnDetector implements DiskFailureDetector {
             return;
         }
         isLoaded = false;
+        loadedModelAsset = null;
         try {
             if (session != null) {
                 session.close();

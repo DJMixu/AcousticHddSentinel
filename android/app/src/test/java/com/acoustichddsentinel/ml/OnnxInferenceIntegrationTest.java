@@ -106,7 +106,8 @@ public class OnnxInferenceIntegrationTest {
 
         float[][] testSignals = new float[][]{normalSamples, clickSamples};
         for (float[] samples : testSignals) {
-            float[] flatTensor = preprocessor.processAudioChunkToFlatTensor(samples);
+            float[] flatTensor = new float[DspConstants.TENSOR_FLAT_SIZE];
+            preprocessor.processAudioChunkToFlatTensor(samples, flatTensor);
             assertEquals(DspConstants.TENSOR_FLAT_SIZE, flatTensor.length);
 
             float[] probsInt8 = runInference(sessionInt8, flatTensor);
@@ -147,7 +148,8 @@ public class OnnxInferenceIntegrationTest {
         }
 
         // 1. DSP Preprocessing do tensora [3, 128, 259]
-        float[] flatTensor = preprocessor.processAudioChunkToFlatTensor(samples);
+        float[] flatTensor = new float[DspConstants.TENSOR_FLAT_SIZE];
+        preprocessor.processAudioChunkToFlatTensor(samples, flatTensor);
         assertEquals(DspConstants.TENSOR_FLAT_SIZE, flatTensor.length);
 
         // 2. Wnioskowanie ONNX wyłącznie na modelu INT8 QDQ

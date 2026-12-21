@@ -206,6 +206,18 @@ public class MainActivity extends AppCompatActivity {
                 return;
             }
             ModelType targetType = (checkedId == R.id.btnModelAlternative) ? ModelType.ALTERNATIVE : ModelType.LEGACY;
+            // Podczas nagrywania/przetwarzania ViewModel ignoruje zmianę modelu: cofamy zaznaczenie
+            // do aktywnego modelu (ponowne wywołanie listenera trafi w activeType == targetType, bez pętli).
+            DiagnosticUiState busyState = viewModel.getUiState().getValue();
+            if (busyState != null && (busyState.getStatus() == DiagnosticUiState.Status.RECORDING
+                    || busyState.getStatus() == DiagnosticUiState.Status.PROCESSING)) {
+                ModelType activeType = viewModel.getActiveModelType();
+                if (activeType != targetType) {
+                    binding.toggleGroupModel.check(activeType == ModelType.ALTERNATIVE
+                            ? R.id.btnModelAlternative : R.id.btnModelLegacy);
+                }
+                return;
+            }
             if (viewModel.getActiveModelType() != targetType) {
                 viewModel.setModelType(targetType);
                 Toast.makeText(this, getString(R.string.toast_model_switched, targetType.getTitle()), Toast.LENGTH_SHORT).show();
@@ -675,8 +687,11 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onStop() {
         super.onStop();
-        // C8: wyjście do tła anuluje sesję bez finalizeDiagnostic() i bez błędu ERROR
-        if (viewModel != null) {
+        // C8: wyjście do tła anuluje sesję bez finalizeDiagnostic() i bez błędu ERROR.
+        // Zmiana konfiguracji (obrót, motyw, multi-window) odtwarza aktywność, ale ViewModel
+        // (ViewModelProvider) przeżywa, a obserwatorzy LiveData podpinają się ponownie w onCreate()
+        // i dostają bieżący stan: sesji nie anulujemy.
+        if (viewModel != null && !isChangingConfigurations()) {
             viewModel.cancelRecording();
         }
         if (playbackHelper != null) {

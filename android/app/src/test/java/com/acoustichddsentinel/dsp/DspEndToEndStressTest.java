@@ -33,7 +33,8 @@ public class DspEndToEndStressTest {
             chirp[i] = (float) Math.sin(2.0 * Math.PI * freq * t);
         }
 
-        float[] tensor = preprocessor.processAudioChunkToFlatTensor(chirp);
+        float[] tensor = new float[DspConstants.TENSOR_FLAT_SIZE];
+        preprocessor.processAudioChunkToFlatTensor(chirp, tensor);
         assertEquals(DspConstants.TENSOR_FLAT_SIZE, tensor.length);
 
         for (float v : tensor) {
@@ -58,7 +59,8 @@ public class DspEndToEndStressTest {
             if (i + 2 < n) clicks[i + 2] = 0.5f;
         }
 
-        float[] tensor = preprocessor.processAudioChunkToFlatTensor(clicks);
+        float[] tensor = new float[DspConstants.TENSOR_FLAT_SIZE];
+        preprocessor.processAudioChunkToFlatTensor(clicks, tensor);
         assertEquals(DspConstants.TENSOR_FLAT_SIZE, tensor.length);
 
         for (float v : tensor) {
@@ -76,7 +78,8 @@ public class DspEndToEndStressTest {
             noise[i] = (rnd.nextFloat() * 2.0f) - 1.0f;
         }
 
-        float[] tensor = preprocessor.processAudioChunkToFlatTensor(noise);
+        float[] tensor = new float[DspConstants.TENSOR_FLAT_SIZE];
+        preprocessor.processAudioChunkToFlatTensor(noise, tensor);
         assertEquals(DspConstants.TENSOR_FLAT_SIZE, tensor.length);
 
         for (float v : tensor) {

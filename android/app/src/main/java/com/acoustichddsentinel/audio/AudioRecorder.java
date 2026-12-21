@@ -1,7 +1,10 @@
 package com.acoustichddsentinel.audio;
 
 import android.annotation.SuppressLint;
+import android.content.Context;
+import android.media.AudioDeviceInfo;
 import android.media.AudioFormat;
+import android.media.AudioManager;
 import android.media.AudioRecord;
 import android.media.MediaRecorder;
 import android.media.audiofx.AcousticEchoCanceler;
@@ -38,36 +41,79 @@ public class AudioRecorder {
     private static final int MAX_INIT_RETRIES = 3;
     private static final long HAL_COOLDOWN_MS = 150L;
 
-    // Współczynniki 2-sekcyjnego kaskadowego filtru Butterwortha 4. rzędu (fc = 9500 Hz przy fs = 44100 Hz)
-    // Sekcja 1
-    public static final float B0_1 = 0.058872744f;
-    public static final float B1_1 = 0.11774549f;
-    public static final float B2_1 = 0.058872744f;
-    public static final float A1_1 = -0.22665857f;
-    public static final float A2_1 = 0.051437586f;
-
-    // Sekcja 2
-    public static final float B0_2 = 1.0f;
-    public static final float B1_2 = 2.0f;
-    public static final float B2_2 = 1.0f;
-    public static final float A1_2 = -0.31385655f;
-    public static final float A2_2 = 0.4559369f;
+    /**
+     * Rozbieg HAL: pierwsze ~300-500 ms po startRecording() zawiera rampę wzmocnienia / zera /
+     * transjent włączenia mikrofonu. Odrzucamy stałe 400 ms przechwyconego audio (po decymacji,
+     * w domenie 22050 Hz) przed oknem 0, aby okno 0 nie widziało artefaktów startu.
+     */
+    static final int HAL_WARMUP_DISCARD_MS = 400;
+    static final int HAL_WARMUP_DISCARD_SAMPLES = DspConstants.SAMPLE_RATE * HAL_WARMUP_DISCARD_MS / 1000; // 8820
 
     /**
-     * Kaskadowy filtr Butterwortha 4. rzędu (Direct Form II Transposed) z decymacją 2:1
-     * z 44100 Hz do 22050 Hz.
+     * Antyaliasingowy FIR o fazie liniowej (79 tapów, equiripple / Parks-McClellan, scipy.signal.remez,
+     * fs = 44100 Hz, pasmo 0-10000 Hz, zaporowe od 12050 Hz, suma tapów = 1). Zastępuje Butterwortha
+     * 4. rzędu (fc 9.5 kHz), który dawał tylko -13 dB przy 12.05 kHz (alias na 10 kHz) i -4.5 dB przy 10 kHz.
+     * Odpowiedź (float32): 1 kHz 0.00 dB, 10 kHz 0.00 dB (falistość pasma <= 0.009 dB),
+     * 11.025 kHz -6.0 dB (nowe Nyquist, właściwość półpasmowa), >= 12.05 kHz <= -65.7 dB.
+     * Opóźnienie grupowe stałe: 39 próbek 44.1 kHz (~0.88 ms). Koszt: 79 MAC na próbkę wyjściową.
+     * Generator: remez(79, [0, 10000, 12050, 22050], [1, 0], fs=44100), normalizacja do sumy 1.
+     */
+    static final float[] AA_FIR_TAPS = {
+            -0.00046281542745418847f, -4.354020006758219e-07f, 0.0005417359643615782f, -2.1064174404727964e-07f, -0.0008455458446405828f,
+            -7.7864206105005e-07f, 0.0012527459766715765f, 1.4087231647863518e-07f, -0.0017816616455093026f, -9.170357770926785e-07f,
+            0.0024596136063337326f, 5.712091137866082e-07f, -0.003310881555080414f, -1.2652719760808395e-06f, 0.004371530842036009f,
+            1.1809235047621769e-06f, -0.005679375492036343f, -1.91527692550153e-06f, 0.007288629189133644f, 1.5631701444362989e-06f,
+            -0.009266446344554424f, -2.454998366374639e-06f, 0.011714133433997631f, 2.0442653294594493e-06f, -0.014778221026062965f,
+            -3.013604782609036e-06f, 0.018700310960412025f, 2.5232372991013108e-06f, -0.023891180753707886f, -3.3097478535637492e-06f,
+            0.03113672509789467f, 2.8225524602021324e-06f, -0.04212106391787529f, -3.538897772159544e-06f, 0.06124624237418175f,
+            2.9871700917283306e-06f, -0.10467267036437988f, -3.6009325867780717e-06f, 0.31797605752944946f, 0.500259518623352f,
+            0.31797605752944946f, -3.6009325867780717e-06f, -0.10467267036437988f, 2.9871700917283306e-06f, 0.06124624237418175f,
+            -3.538897772159544e-06f, -0.04212106391787529f, 2.8225524602021324e-06f, 0.03113672509789467f, -3.3097478535637492e-06f,
+            -0.023891180753707886f, 2.5232372991013108e-06f, 0.018700310960412025f, -3.013604782609036e-06f, -0.014778221026062965f,
+            2.0442653294594493e-06f, 0.011714133433997631f, -2.454998366374639e-06f, -0.009266446344554424f, 1.5631701444362989e-06f,
+            0.007288629189133644f, -1.91527692550153e-06f, -0.005679375492036343f, 1.1809235047621769e-06f, 0.004371530842036009f,
+            -1.2652719760808395e-06f, -0.003310881555080414f, 5.712091137866082e-07f, 0.0024596136063337326f, -9.170357770926785e-07f,
+            -0.0017816616455093026f, 1.4087231647863518e-07f, 0.0012527459766715765f, -7.7864206105005e-07f, -0.0008455458446405828f,
+            -2.1064174404727964e-07f, 0.0005417359643615782f, -4.354020006758219e-07f, -0.00046281542745418847f,
+    };
+
+    /**
+     * Antyaliasingowy FIR (AA_FIR_TAPS) z decymacją 2:1 z 44100 Hz do 22050 Hz.
+     * Nazwa klasy zachowana dla zgodności API. Stan (linia opóźniająca + faza decymacji)
+     * jest zachowywany między wywołaniami, więc przetwarzanie porcjami == jedno wywołanie.
+     * Zachowywana jest pierwsza próbka każdej pary (indeksy 0, 2, 4, ... strumienia wejściowego).
      */
     public static class ButterworthDecimator {
-        private float s1_1 = 0.0f, s2_1 = 0.0f;
-        private float s1_2 = 0.0f, s2_2 = 0.0f;
+        private static final int NTAPS = AA_FIR_TAPS.length;
+        // Podwójny bufor kołowy: hist[pos + k] == x[n - k] dla k in [0, NTAPS), bez modulo w pętli MAC.
+        private final float[] hist = new float[2 * NTAPS];
+        private int pos = 0;
         private boolean decimateToggle = false;
 
         public void reset() {
-            s1_1 = 0.0f;
-            s2_1 = 0.0f;
-            s1_2 = 0.0f;
-            s2_2 = 0.0f;
+            java.util.Arrays.fill(hist, 0.0f);
+            pos = 0;
             decimateToggle = false;
+        }
+
+        /** Wpycha próbkę do linii opóźniającej; zwraca true, gdy ta próbka daje próbkę wyjściową. */
+        private boolean push(float s) {
+            pos = (pos == 0) ? NTAPS - 1 : pos - 1;
+            hist[pos] = s;
+            hist[pos + NTAPS] = s;
+            decimateToggle = !decimateToggle;
+            return decimateToggle;
+        }
+
+        private float convolve() {
+            final float[] h = AA_FIR_TAPS;
+            final float[] x = hist;
+            final int p = pos;
+            float acc = 0.0f;
+            for (int k = 0; k < NTAPS; k++) {
+                acc += h[k] * x[p + k];
+            }
+            return acc;
         }
 
         public int decimateInto(
@@ -86,18 +132,8 @@ public class AudioRecorder {
                 // Nie przycinamy programowo po preGain: prawdziwy hardware clip ADC (±32767)
                 // zachowa płaskie wierzchołki, a głośny zdrowy pik nie dostanie sztucznego flat-topu.
                 float s = (inputShorts44k[i] / 32768.0f) * preGain;
-
-                float y1 = B0_1 * s + s1_1;
-                s1_1 = B1_1 * s - A1_1 * y1 + s2_1;
-                s2_1 = B2_1 * s - A2_1 * y1;
-
-                float y2 = B0_2 * y1 + s1_2;
-                s1_2 = B1_2 * y1 - A1_2 * y2 + s2_2;
-                s2_2 = B2_2 * y1 - A2_2 * y2;
-
-                decimateToggle = !decimateToggle;
-                if (decimateToggle && idx < maxCapacity) {
-                    outputBuffer22k[idx++] = y2;
+                if (push(s) && idx < maxCapacity) {
+                    outputBuffer22k[idx++] = convolve();
                 }
             }
             return idx;
@@ -110,19 +146,8 @@ public class AudioRecorder {
             float[] output22k = new float[input44k.length / 2];
             int outIdx = 0;
             for (float s : input44k) {
-                // Kaskada Biquad Sekcja 1
-                float y1 = B0_1 * s + s1_1;
-                s1_1 = B1_1 * s - A1_1 * y1 + s2_1;
-                s2_1 = B2_1 * s - A2_1 * y1;
-
-                // Kaskada Biquad Sekcja 2
-                float y2 = B0_2 * y1 + s1_2;
-                s1_2 = B1_2 * y1 - A1_2 * y2 + s2_2;
-                s2_2 = B2_2 * y1 - A2_2 * y2;
-
-                decimateToggle = !decimateToggle;
-                if (decimateToggle && outIdx < output22k.length) {
-                    output22k[outIdx++] = y2;
+                if (push(s) && outIdx < output22k.length) {
+                    output22k[outIdx++] = convolve();
                 }
             }
             return output22k;
@@ -136,20 +161,8 @@ public class AudioRecorder {
             int outIdx = 0;
             for (int i = 0; i < length; i++) {
                 float s = inputShorts44k[offset + i] / 32768.0f;
-
-                // Kaskada Biquad Sekcja 1
-                float y1 = B0_1 * s + s1_1;
-                s1_1 = B1_1 * s - A1_1 * y1 + s2_1;
-                s2_1 = B2_1 * s - A2_1 * y1;
-
-                // Kaskada Biquad Sekcja 2
-                float y2 = B0_2 * y1 + s1_2;
-                s1_2 = B1_2 * y1 - A1_2 * y2 + s2_2;
-                s2_2 = B2_2 * y1 - A2_2 * y2;
-
-                decimateToggle = !decimateToggle;
-                if (decimateToggle && outIdx < output22k.length) {
-                    output22k[outIdx++] = y2;
+                if (push(s) && outIdx < output22k.length) {
+                    output22k[outIdx++] = convolve();
                 }
             }
             return output22k;
@@ -262,11 +275,39 @@ public class AudioRecorder {
     private boolean needsHalCooldown = false;
 
     public AudioRecorder() {
-        this(AudioRecorder::tryInitializeAudioRecord);
+        this((Context) null);
+    }
+
+    /**
+     * @param context dowolny Context (zapisywany jest tylko getApplicationContext()); umożliwia
+     *                wybór wbudowanego mikrofonu (setPreferredDevice) oraz detekcję wsparcia
+     *                UNPROCESSED przez AudioManager. Przy null obie funkcje są pomijane.
+     */
+    public AudioRecorder(Context context) {
+        final AudioManager audioManager = resolveAudioManager(context);
+        this.recordInitializer = (targetSr, channelConfig, audioFormat, rawAudioMode) ->
+                tryInitializeAudioRecord(targetSr, channelConfig, audioFormat, rawAudioMode, audioManager);
+    }
+
+    private static AudioManager resolveAudioManager(Context context) {
+        if (context == null) {
+            return null;
+        }
+        try {
+            Context app = context.getApplicationContext();
+            Context ctx = app != null ? app : context;
+            return (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
+        } catch (Exception e) {
+            Log.w(TAG, "Brak dostępu do AudioManager: " + e.getMessage());
+            return null;
+        }
     }
 
     AudioRecorder(RecordInitializer recordInitializer) {
-        this.recordInitializer = recordInitializer != null ? recordInitializer : AudioRecorder::tryInitializeAudioRecord;
+        this.recordInitializer = recordInitializer != null
+                ? recordInitializer
+                : (targetSr, channelConfig, audioFormat, rawAudioMode) ->
+                        tryInitializeAudioRecord(targetSr, channelConfig, audioFormat, rawAudioMode, null);
     }
 
     public boolean isRecording() {
@@ -529,6 +570,7 @@ public class AudioRecorder {
                     if (localRecord.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING) {
                         throw new IllegalStateException("AudioRecord nie przeszedł w stan RECORDSTATE_RECORDING");
                     }
+                    logInputRoute(localRecord, finalHardwareSr);
                 } catch (SecurityException se) {
                     Log.e(TAG, "Brak uprawnień RECORD_AUDIO przy starcie: " + se.getMessage(), se);
                     if (mySessionId == activeSessionId) {
@@ -564,6 +606,8 @@ public class AudioRecorder {
 
                 int nextWindowIndex = 0;
                 final ButterworthDecimator decimator = new ButterworthDecimator();
+                // Pozostała liczba próbek (22050 Hz) rozbiegu HAL do odrzucenia przed oknem 0
+                int warmupRemaining = HAL_WARMUP_DISCARD_SAMPLES;
 
                 while (isRecording.get() && !isSessionCancelled(mySessionId)) {
                     long elapsedMs = System.currentTimeMillis() - startTime;
@@ -601,6 +645,17 @@ public class AudioRecorder {
                         sampleCount = decimator.decimateInto(
                                 readBuffer, readShorts, 1.0f, sampleBuffer, sampleCount, maxCapacity
                         );
+                    }
+
+                    // Odrzucenie rozbiegu HAL (filtr decymatora przechodzi przez rozbieg i jest już ustalony)
+                    if (warmupRemaining > 0 && sampleCount > 0) {
+                        int drop = Math.min(sampleCount, warmupRemaining);
+                        int keep = sampleCount - drop;
+                        if (keep > 0) {
+                            System.arraycopy(sampleBuffer, drop, sampleBuffer, 0, keep);
+                        }
+                        sampleCount = keep;
+                        warmupRemaining -= drop;
                     }
 
                     // Raportowanie poziomu RMS (zero-mean na surowym sygnale z opcjonalnym podglądem preGain)
@@ -765,11 +820,20 @@ public class AudioRecorder {
      * SecurityException jest natychmiast propagowany dalej bez ponawiania prób.
      */
     @SuppressLint("MissingPermission")
-    private static InitResult tryInitializeAudioRecord(int targetSr, int channelConfig, int audioFormat, boolean rawAudioMode)
+    private static InitResult tryInitializeAudioRecord(int targetSr, int channelConfig, int audioFormat, boolean rawAudioMode,
+                                                       AudioManager audioManager)
             throws SecurityException {
         List<SourceSrPair> candidates = new ArrayList<>();
 
-        if (rawAudioMode) {
+        if (rawAudioMode && isUnprocessedSupported(audioManager)) {
+            // Urządzenie deklaruje UNPROCESSED (PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED): płaskie pasmo bez DSP mowy
+            candidates.add(new SourceSrPair(MediaRecorder.AudioSource.UNPROCESSED, targetSr));
+            candidates.add(new SourceSrPair(MediaRecorder.AudioSource.UNPROCESSED, DspConstants.FALLBACK_SAMPLE_RATE));
+            candidates.add(new SourceSrPair(MediaRecorder.AudioSource.VOICE_RECOGNITION, targetSr));
+            candidates.add(new SourceSrPair(MediaRecorder.AudioSource.VOICE_RECOGNITION, DspConstants.FALLBACK_SAMPLE_RATE));
+            candidates.add(new SourceSrPair(MediaRecorder.AudioSource.MIC, targetSr));
+            candidates.add(new SourceSrPair(MediaRecorder.AudioSource.MIC, DspConstants.FALLBACK_SAMPLE_RATE));
+        } else if (rawAudioMode) {
             candidates.add(new SourceSrPair(MediaRecorder.AudioSource.VOICE_RECOGNITION, targetSr));
             candidates.add(new SourceSrPair(MediaRecorder.AudioSource.VOICE_RECOGNITION, DspConstants.FALLBACK_SAMPLE_RATE));
             candidates.add(new SourceSrPair(MediaRecorder.AudioSource.UNPROCESSED, targetSr));
@@ -800,6 +864,7 @@ public class AudioRecorder {
                 if (record.getState() == AudioRecord.STATE_INITIALIZED) {
                     Log.i(TAG, "AudioRecord pomyślnie zainicjalizowany ze źródłem: " +
                             getSourceName(pair.source) + " (" + pair.sampleRate + " Hz, rawMode=" + rawAudioMode + ")");
+                    preferBuiltInMic(record, audioManager);
                     return new InitResult(record, pair.sampleRate, bufferSize, pair.source);
                 }
                 record.release();
@@ -812,6 +877,71 @@ public class AudioRecorder {
         }
 
         return null;
+    }
+
+    /** true, gdy AudioManager deklaruje wsparcie AudioSource.UNPROCESSED (API 24+, minSdk 26). */
+    private static boolean isUnprocessedSupported(AudioManager audioManager) {
+        if (audioManager == null) {
+            return false;
+        }
+        try {
+            return "true".equalsIgnoreCase(
+                    audioManager.getProperty(AudioManager.PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED));
+        } catch (Exception e) {
+            Log.w(TAG, "Nie można odczytać PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED: " + e.getMessage());
+            return false;
+        }
+    }
+
+    /**
+     * Wskazuje wbudowany mikrofon (TYPE_BUILTIN_MIC) jako preferowane wejście, aby słuchawki BT
+     * (SCO 8/16 kHz, brak pasma > 4-8 kHz) ani mikrofon przewodowy nie przejęły nagrania.
+     * Wywoływane przed startRecording(). Brak AudioManager lub brak wbudowanego mikrofonu: bez zmian.
+     */
+    private static void preferBuiltInMic(AudioRecord record, AudioManager audioManager) {
+        if (record == null || audioManager == null) {
+            return;
+        }
+        try {
+            AudioDeviceInfo[] inputs = audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS);
+            if (inputs == null) {
+                return;
+            }
+            for (AudioDeviceInfo dev : inputs) {
+                if (dev != null && dev.getType() == AudioDeviceInfo.TYPE_BUILTIN_MIC) {
+                    boolean ok = record.setPreferredDevice(dev);
+                    Log.i(TAG, "setPreferredDevice(TYPE_BUILTIN_MIC id=" + dev.getId() + "): " + ok);
+                    return;
+                }
+            }
+            Log.w(TAG, "Brak wejścia TYPE_BUILTIN_MIC na liście urządzeń; trasa systemowa bez zmian.");
+        } catch (Exception e) {
+            Log.w(TAG, "Nie udało się ustawić preferowanego mikrofonu: " + e.getMessage());
+        }
+    }
+
+    /** Loguje faktyczną trasę wejścia i częstotliwość próbkowania po startRecording(). */
+    private static void logInputRoute(AudioRecord record, int requestedSr) {
+        if (record == null) {
+            return;
+        }
+        try {
+            int actualSr = record.getSampleRate();
+            AudioDeviceInfo routed = record.getRoutedDevice();
+            int type = routed != null ? routed.getType() : -1;
+            Log.i(TAG, "Trasa wejścia: routedDeviceType=" + type
+                    + (routed != null ? " (" + routed.getProductName() + ")" : " (nieznana)")
+                    + ", sampleRate=" + actualSr + " Hz (żądane " + requestedSr + " Hz)");
+            if (type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO) {
+                Log.w(TAG, "Wejście przekierowane na Bluetooth SCO (8/16 kHz, brak pasma > 4-8 kHz): "
+                        + "wynik diagnozy będzie niewiarygodny. Odłącz słuchawki BT.");
+            }
+            if (actualSr != requestedSr) {
+                Log.w(TAG, "Faktyczne sampleRate (" + actualSr + " Hz) różni się od żądanego (" + requestedSr + " Hz).");
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "Nie można odczytać trasy wejścia: " + e.getMessage());
+        }
     }
 
     /**

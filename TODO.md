@@ -1,5 +1,92 @@
 # Zadania do wykonania — Acoustic HDD Sentinel
 
+## [P0] Audyt całości 2026-12-21: testy, potok aplikacji, logika, DSP, trening
+
+Stan: `audit/v6-prep` @ 66b15ba. Testy Python zielone poza `test_computer_sound_rejection` (exit 1: „unexpected success” seized spindle po zmianie modelu na C). `./gradlew test` 133/133, `verify_dsp_parity_python_java.py` OK. Testy mutacyjne (commit 66b15ba): Android 9/43 zabitych, Python model/trening 25/50, DSP i dane/loadery: wyniki niżej; kod CV bez żadnych testów.
+
+### Dane i ewaluacja (wpływ na wszystkie liczby)
+- [ ] `dataset_encoded/` nadal zawiera nagrania odrzucone 2026-12-18 (muzyka `archive_slowly_degenerating_hdd` = ~46% train/scratching, cewki EM `freesound_250214` w test i `250217` w train, 4 pliki bez `SPEECH_CUTS`, jeden w test). Regeneracja + nowa CV (pokrywa się z „Integracja” niżej).
+- [ ] `split_files`/`resolve_group_key` (`ml/hdd_audio_encoder.py:382-388`): plik spoza mapy dysków po cichu dostaje klucz z nazwy → ten sam dysk może trafić do dwóch splitów. Błąd dla niezmapowanych plików spoza train-only; nazwy `synth_computer_fan_*` bez losowego RPM (13 nazw w mapie już nie istnieje).
+- [ ] `apply_segment_cuts` (`ml/prepare_audio_dataset.py:112-119`): twarde sklejenie po wycięciu mowy daje transjent jak klik; crossfade 10–20 ms.
+- [ ] Holdout „PC ambient” (`scripts/evaluate_app_pipeline_on_dataset.py:363`): 15 z 33 okien to pliki identyczne (MD5) z `oe_pc_fan_turbulent_*` w train; glob tylko `*.wav` gubi `.ogg`. Wykluczać po hashu, globować wszystkie rozszerzenia.
+- [ ] Reguła sesji w CV ≠ aplikacja (`cross_validate.py:179-189`, `evaluate_acceptance.py:88-98`, `cv_analyze.py:73`): sesje 1–4 okien z ogonów, reguła 1-z-1, brak wczesnego zatrzymania. Wspólna funkcja sesji (≥2, early stop jak w `MainViewModel`), krótkie ogony dopełniać ciszą jak aplikacja albo odrzucać. Na pełnych sesjach A rep0: 9.3/26.5 → 8.6/23.9.
+- [ ] `cv_analyze.py:298-301`: B−A porównuje B rep0 ze średnią A z 3 powtórzeń; parować w tym samym powtórzeniu (vs A rep0 ≈ +7 pp czułości, nie +2.4).
+- [ ] `cv_analyze.py:177`: ablacja DSP liczy bias na siatce 0.25, a CNN na 0.05 (różnica ~0.6 pp = rozmiar efektu DSP). Ta sama siatka; dopuścić bias < 0 (`:41`, oraz `calibrate_normal_logit_bias` w `dataset_pytorch.py:994`); `first_ok` (`:171`) nie może po cichu zwracać 8.0.
+- [ ] Skrypty raportów pomijają wyjątki bez licznika w JSON (`evaluate_app_pipeline_on_dataset.py:234,389`, `full_dataset_fault_detection_rate.py:123,127`).
+- [ ] `scripts/demo_session_eval.py`: własna kopia `speaker_chain` ze starym pogłosem (zamiast `ml.playback_augment.speaker_chain`); OOD liczone z tekstu powodu (coil whine nie łapany, jeden powód na okno) zamiast z flag; `source_pre_gain=1.0` zamiast 4.0 jak w aplikacji; wynik per sesja, nie per dysk.
+- [ ] Model C: bias −1.4 dobrany na `demo_test` i trenowany na łańcuchu odtwarzania sprzed poprawki DRR (2620d78). Zapisać `bias_source`/`bias_selected_on` w checkpoincie i `model_card.json`; progi OOD = 0.30 to podłoga clampa, nie kalibracja. Przed jakimkolwiek cytowaniem: CV po dyskach.
+
+### Trening i eksport
+- [ ] `ml/train_cnn.py:833,837`: domyślne `--target-val-fpr 0.09 --min-bias-recordings 15`, a validate ma 7 nagrań `normal` → komenda z AGENTS.md trenuje wszystkie epoki i pada na kroku 5.5/6. Sprawdzać liczbę nagrań przed epoką 1 albo domyślnie `--target-val-fpr 0`.
+- [ ] `normal_logit_bias` działa tylko przy `use_open_set` (`ml/model_cnn.py:342-382`): asercja spójności albo bias poza bramką.
+- [ ] Komitet (`model_cnn.py:509-515`) uśrednia prawdopodobieństwa po biasie członków; dla cross-fit biasu komitetu zapisywać surowe logity członków.
+- [ ] Eksport INT8 (`ml/export_model.py:613-631`): bramka tylko na argmax; dodać bramkę na zmianę werdyktu P(fault) ≥ 0.70 FP32 vs INT8 i `--max-int8-prob-diff` ~0.1 (pomiar: 1/200 okien zmienia werdykt).
+- [ ] Eksport nie sprawdza `split_manifest_sha256` katalogów `--calibration-dir`/`--eval-dir` względem checkpointu; zapisywać pełne ścieżki.
+- [ ] Android ignoruje `classes.json`/`model_card.json` (kolejność klas na sztywno w 3 klasach); czytać i asertować przy ładowaniu, ujawniać, który model (INT8/FP32) faktycznie działa (`LegacyCnnDetector.java:96-100` cichy fallback).
+- [ ] Niski: determinizm ROCm (`use_deterministic_algorithms`), `hparams` puste przy wywołaniu z kodu, brak hasha commita w proweniencji; weight decay na BatchNorm; brakująca podgrupa w `normal_composition` po cichu zerowana (`dataset_pytorch.py:349`).
+
+### Aplikacja Android: logika i potok
+- [ ] **Wczesne zatrzymanie** (`MainViewModel.java` ~336-349): reguła „okno sprawne + rotacja + pewność ≥ 0.80” i „3 kolejne sprawne” działają także po oknie awarii, więc pojedyncze okno awarii nigdy nie dostanie potwierdzenia. Warunek `faultWindowCount == 0` (lub pozwolić dokończyć 5 okien), wydzielić regułę do metody statycznej i przetestować.
+- [ ] **UI zawiesza się po anulowaniu** (`MainViewModel.java:253,416,447,715`): spóźniony `postValue(RECORDING/PROCESSING)` nadpisuje `setValue(idle)`; potem start jest blokowany. Stan z `sessionId` i ignorowanie starych, IDLE przez `postValue`.
+- [ ] **Obrót ekranu przerywa skan** (`MainActivity.java:676-681`): nie anulować przy `isChangingConfigurations()` / zablokować orientację.
+- [ ] „Pomiar skrócony” wnioskowany z `numWindows == 1` (`MainViewModel.java:596-598`): okna utracone przez wyjątek, błąd HAL albo timeout dają werdykt awarii z 1 okna; early stop po oknie 0 też dostaje adnotację. Jawna flaga `userStoppedEarly`, liczyć okna z błędem.
+- [ ] Flagi strażnika (`isCoilWhine`, metronom, ruch uliczny, wentylator) liczone jako OOD nawet bez weta (`MainViewModel.java:296-301`, `DspPhysicalGuard.java:334-359`): czysty ton stall beep oznaczony jako coil whine → werdykt „ambient”. Liczyć tylko okna, w których weto przesunęło masę, i odwzorować to w Pythonie.
+- [ ] Inferencja na wątku nagrywania, bufor AudioRecord 2 s, czekanie na `modelLock` przy ładowaniu/przełączaniu modelu → przepełnienie bez wykrycia, sklejki wyglądające jak kliki (`AudioRecorder.java:636,796`). Osobny executor albo detekcja luk przez `getTimestamp()`.
+- [ ] Brak odrzucenia rozbiegu HAL (pierwsze 300–500 ms) w oknie 0 (`AudioRecorder.java:559-632`).
+- [ ] Brak kontroli trasy/formatu wejścia (`AudioRecorder.java:788-804`): słuchawki BT → SCO 8/16 kHz, brak pasma > 4–8 kHz. Preferować `TYPE_BUILTIN_MIC`, logować `getRoutedDevice()`/`getSampleRate()`.
+- [ ] Kolejność źródeł niezgodna z dokumentacją: w trybie RAW najpierw VOICE_RECOGNITION@22050 (pasmo gwarantowane przez CDD ~100–4000 Hz), UNPROCESSED praktycznie nieosiągane. UNPROCESSED pierwsze, gdy `PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED`.
+- [ ] Ścieżka 44.1 kHz: Butterworth 4. rzędu fc 9.5 kHz daje tylko −13 dB przy 12.05 kHz (alias na 10 kHz) i −4.5 dB przy 10 kHz, inaczej niż `soxr_hq` w treningu. Ostrzejszy filtr (FIR/polifaza) albo 48 kHz i resampling w aplikacji.
+- [ ] Bramka ciszy na `rawRms` sprzed pre-gain (×4/×8): 4–8× ostrzejsza niż na danych i zależna od źródła. Skalibrować na zmierzonym rawRms telefonów przy prawdziwych dyskach, per źródło.
+- [ ] Zapis WAV (`MainViewModel.java:472`) zapisuje przetworzone 3 s (gain, boost) zamiast surowego audio i całej sesji; etykieta = werdykt modelu. Do zbierania holdoutu z telefonu: surowe 9 s + etykieta użytkownika, `drive_id`, model telefonu, `mic_type`.
+- [ ] SQLite bez try/catch w zadaniach executora (`DiagnosticRepository.java:64-155`), `insert` = −1 niesprawdzane, pliki usuwane przed wierszem.
+- [ ] Przełączanie modelu w trakcie skanu dozwolone (`MainViewModel.java:130-160`), dziś nieosiągalne (brak assetu SMPC); blokować podczas RECORDING/PROCESSING.
+- [ ] Niski: model niezaładowany → 9 s skanu i „Brak danych” zamiast błędu ładowania; NaN w `normal` niszczy masę weta (`DspPhysicalGuard.java:371`, zerować po `copyOf`); martwy kod `AudioPreprocessor.isAerodynamicFanNoise`, statyczne helpery ThreadLocal w strażniku; 1-argumentowe `processAudioChunkToFlatTensor` zwraca współdzielony bufor (usunąć); `model_card.json` „4.0.0”/model C vs AGENTS.md (v5, bias 2.00).
+
+### DSP: zasadność reguł strażnika (Python + Java razem)
+Front-end (log-mel 50–10 kHz, hop 256, delty, z-score) uzasadniony; parytet Java↔Python potwierdzony. Reguły weta oceniane na `dataset_categorized` (odsetek okien, w których reguła odpala):
+- [ ] Ablacja leave-one-out reguł na logitach sesji CV (Δczułość przy tym samym cross-fit FPR, ta sama siatka biasu); zostawić tylko reguły, których CI wyklucza szkodę.
+- [ ] Usunąć **metronom** (odpala ~0% normal, 0.7–0.9% awarii: działa tylko na prawdziwe awarie; kliki retry są regularne z natury).
+- [ ] Usunąć/ograniczyć **„ruch uliczny”** (pasmo 50–300 Hz = brum wrzeciona; 24% normal, 11.4% beeping, weto beeping bez stall tone) i **windage enterprise** jako weto scratching (dysk 10k/15k drapie, kręcąc się).
+- [ ] **Coil whine** przebudować na cechach surowego widma (Welch: prominencja piku, flatness) zamiast z-score log-mel (progi 0.22/0.93/0.012 na arbitralnej skali; weto 7.1% test/scratching; źródło expectedFailure 7200 RPM).
+- [ ] **Weto clicking „brak impulsu”** odpala na 17.7% okien clicking: ograniczyć (np. tylko przy małym marginesie CNN) albo uczyć progów na foldach po dyskach.
+- [ ] Grzebień RPM zależny od f0 w paśmie spadku mikrofonu telefonu (wykrywa rotację w 26% zdrowych okien): wynik sumy harmonicznych 2–12×f0 (brakujący fundament).
+- [ ] Clipping + „smart bypass” praktycznie martwe (0% na danych, 0/15 na sztucznie przesterowanych klikach); zwalidować na przesterowaniu z telefonu albo uprościć.
+- [ ] Ewaluacja zgodna z aplikacją (pre-gain, boost, clipping sprzed boosta) dla bramki ciszy i clippingu; ablacja CV tego nie obejmuje (zob. „Python ≠ aplikacja” niżej).
+
+### Testy: czy badają to, co deklarują (testy mutacyjne)
+- [ ] `test_computer_sound_rejection`: zdjąć `@expectedFailure` z seized spindle (suite exit 1) i przenieść testy na realnym modelu do osobnej „regresji modelu” z SHA modelu i plikami z test/holdoutu (TOSHIBA_HDWR480, Aesonlabs, Seized Spindle są w train). Nie używać `expectedFailure` do zachowania modelu.
+- [ ] Te same 5 testów „produktowych” przechodzi z **wyłączonym strażnikiem** (testują model, nie weto; prawdziwy wentylator łapany jako „ruch uliczny”). Dodać warianty ze stałymi prawdopodobieństwami per klip i per klasa i asertować oczekiwane weto + `guard_reason`.
+- [ ] Ścieżkę beeping chroni tylko test `expectedFailure`: zamiana indeksów beeping/clicking i P(fault) bez beeping zostawiają suite zielony. Test stub `[.8,.05,.1,.05]` na tonie bez rotacji → fault/beeping.
+- [ ] Brak zabijającego testu dla: coil whine, metronom, ruch uliczny, smart bypass, weto beeping przy rotacji, brum sieci, 10k/15k RPM, ścieżka sharpness, auto-gain/pre-gain, renormalizacja. Po jednym przypadku pozytywnym i negatywnym na detektor.
+- [ ] Wczesne zatrzymanie nie ma testów (Python: kopie w `simulate_full_pipeline_dataset.py:137-165` i `demo_session_eval.py:107-116`; Java: `onWindowReady`). Jedna funkcja w `ml/app_parity.py` + testy tabelaryczne; w Javie metoda statyczna + testy.
+- [ ] `verify_dsp_parity_python_java.py`: strażnik porównywany tylko w pasmach/crest/transjentach/wentylatorze/wecie clicking/windage, Java dostaje `rpmRes=null` i `preBoost=null`. Porównać pełny wektor prawdopodobieństw i wszystkie flagi z tym samym RPM; dodać max-hold stall beep, 60 Hz, 15k RPM, sharpness.
+- [ ] Android: 133 testy zabijają 9/43 mutantów. Żaden nie łapie zepsucia ekstrakcji cech (bez okna Hanna, zły znak delty, `fmax` 8000, brak normy Slaneya, `top_db` 60). Test złotego tensora: `.npy` z enkodera Pythona dla stałego WAV vs `flatTensor` Javy (tol. 1e-3 per kanał).
+- [ ] Android: brak testów `onWindowReady`, `ButterworthDecimator.decimateInto` (używanej w produkcji; testowana jest `process()`), `LegacyCnnDetector` z prawdziwym ONNX i fallbackiem; brak testów granic progu 0.70 (0.69/0.71), większości OOD, ciszy przy RPM.
+- [ ] `DatasetAudioPipelineTest` (Android): pliki „unseen/test” są w train, FP32 zamiast INT8, próg 0.65 zamiast 0.70, argmax zamiast P(fault), strażnik dostaje log-mel w dB zamiast z-score. Przepisać na split test i ścieżkę aplikacji.
+- [ ] `MainViewModelVerdictTest.testHighEntropyWithoutRpmProducesAmbient`: kombinacja niemożliwa w produkcji (P(fault) 0.72 i `bestAnomaly=null`); testy pojedynczego okna utrwalają błędną adnotację „pomiar skrócony”.
+- [ ] Python, drobne: `test_smpc_option_a_mathematical_equivalence` liczy Option A w teście zamiast wołać kod produkcyjny; `SubCenterArcMarginLoss` sprawdzana tylko na skończoność/znak; `assertGreaterEqual(acc, 0.0)`; asercja `trace` w `test_computer_sound_rejection.py:181` nie może zawieść; `test_export_and_calibration_safety.py:250` `min_argmax_agreement=0.0` wyłącza parytet INT8; `test_gpu_resident_loader` nie sprawdza, że augmentacja w ogóle działa; pusty warunek `test_rpm_harmonics_analyzer.py:199`; ogólne `assertRaises` zamiast `assertRaisesRegex`; liczba testów `test_dsp_guard_and_pipeline` 15, nie 13 (AGENTS.md).
+- [ ] **Kod CV bez testów** (`scripts/cross_validate.py`, `cv_analyze.py`, `evaluate_acceptance.py`): 6/6 mutantów przeżyło (fold po nazwie pliku zamiast dysku, reguła 1 okna, bias dopasowany na ocenianym foldzie, zły rozmiar bootstrapu, akceptacja ≥1 okno, bramka ciszy pominięta). Testy minimum: brak dysku w dwóch foldach; 1/5 okien → nie awaria, 2/5 → awaria; `biases[k]` tylko z pozostałych foldów; długość resamplingu = liczba dysków; 9 s → 5 okien co 1.5 s.
+- [ ] Split: `test_adding_group_in_one_class_keeps_other_class_split` pusty (wszystkie `clicking_*` zwijają się do jednej grupy; wspólny RNG dla klas przeżywa). Mapa dysków per plik + `len(set(groups)) == 10`. Brak testu kilku plików jednego dysku w tej samej klasie i `github_hdds_*` → zawsze train.
+- [ ] Sampler w `create_pytorch_dataloaders(balance_by_recording=True)` nietestowany (ignorowanie `normal_target_share`, waga bez ÷n_okien, mapa dysków nieużyta: przeżywają). Asercja udziału masy `normal` i równej masy na nagranie.
+- [ ] `test_gpu_resident_loader`: stałe tensory (i+1) przepuszczają transpozycję/odbicie; zakres startu maski bez ostatniego wiersza/kolumny i kolejność szum↔maska przeżywają. Losowe tensory + `torch.equal`, częstość maski per pozycja, szum po masce. Testy GPU dają pokrycie tylko na maszynie z GPU.
+- [ ] `test_low_priority_ml.test_zscore_axes_consistent_and_4d` reimplementuje wzór przy std≈4 (progi min_std nie działają); użyć std≈0.03 dla kanału 2. `TestAppPipelineReports`: biały szum i tak wetowany, bramka rawRms nie jest sprawdzana; porównanie skryptu z `app_parity` samym sobą. Granica VAD (5%) nietestowana.
+- [ ] **Model/trening/eksport** (`test_smpc_architecture`, `test_project_logic`, `test_training_provenance`, `test_export_and_calibration_safety`): 25/50 mutantów przeżyło. Poprawki:
+  - ArcFace: przeżywa odwrócony znak marginesu, brak marginesu, margines na wszystkich klasach, brak skali. Policzyć oczekiwaną stratę ręcznie (`phi=cos(acos(0.85)+0.25)`, CE ze skalą 16 i label smoothing) + `loss(m=0.25) > loss(m=0)` + przypadek cos −0.99 (gałąź `th`/`mm`).
+  - Option A: test liczy wzór sam; ustawić znane prototypy i porównać `compute_smpc_class_similarities`/`compute_smpc_cosine_similarities` z pętlą (przeżywa max→mean i transpozycja view).
+  - Channel-last: `dummy_cl = dummy_cf.permute(0,2,3,1)` i `allclose(out_cf, out_cl)` (przeżywa reshape zamiast permute).
+  - Bramka OOD i `smpc_scale`: znany z, przesunięcie logitu ≈0 / ≈log(1e-4); bez open-set `logits == cos*scale` (przeżywa odwrócony znak sigmoidy i brak skali).
+  - Pętla treningu: przeżywa brak kar ortho/inter i podanie logitów zamiast cosinusów do ArcFace.
+  - `spherical_kmeans`: przeżywa zwrot inicjalizacji i argmin; asercja cos > 0.9 do obu centrów.
+  - `calibrate_normal_logit_bias`: przeżywa wybór największego biasu i FPR na oknach awarii; asercja najmniejszego biasu z FPR ≤ cel na oknach `normal`.
+  - `train_augment: False` w `calibrate_open_set_prototypes` to stała (`dataset_pytorch.py:892`); sprawdzać, że `SpecAugmentPyTorch.__call__` nie jest wołany.
+  - `test_project_logic` to kontrola integralności danych, nie testuje `split_files`/`resolve_group_key` (mutanty mapy dysków przeżywają); dodać test jednostkowy splitu na katalogu tymczasowym.
+  - Proweniencja: zapis logitów testu z biasem zamiast zerowego przeżywa; porównać wartości CSV z modelem przy biasie 0.
+  - Kalibracja/eksport: fixture ma `use_open_set=False`, więc bramka OOD i bias nigdy nie są eksportowane ani sprawdzane; brak bramki parytetu FP32 przeżywa (wstrzyknąć `max_fp32_prob_diff=0` → `RuntimeError`); zapis nieskalibrowanego `state_dict` przeżywa (progi = `threshold_max`).
+
+### Drogi rozwoju (ocena)
+- Wąskim gardłem są dane i etykiety, nie przepis: 44 zdrowe dyski = rozdzielczość FPR ~2.3 pp; brak holdoutu z telefonu.
+- Kolejność: (1) integracja zebranych nagrań i nowa CV; (2) sonda liniowa na zamrożonych embeddingach (AST/BEATs/PANNs) na tych samych foldach, żeby oddzielić limit reprezentacji od limitu etykiet; (3) krzywa czułości vs długość sesji (9/30/60 s); (4) tryb nagrywania z etykietą w aplikacji (surowe WAV, `drive_id`, telefon, `mic_type`, opcjonalnie SMART) jako jedyne źródło danych z domeny; (5) wynik trójstanowy sprawny/uszkodzony/niepewny z limitem abstencji; (6) decyzja o strażniku DSP po ablacji; dłużej: odcisk dysku i wykrywanie zmian w czasie, aplikacja desktopowa smartctl + mikrofon.
+
 ## [P0] Nowe nagrania i audyt obecnych (2026-12-18/19)
 
 Kandydaci i skrypty audytu: `~/hdd_harvest_2026-12-19/` (`harvest/<agent>/`, `audit/`; kopia scratchpadu sesji z 2026-12-19, 6.8 GB, 16 402 pliki).

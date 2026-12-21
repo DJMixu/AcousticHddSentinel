@@ -94,7 +94,7 @@ Transformacja surowego sygnału fonicznego z mikrofonu do tensora tensora $(3, 1
 
 ```mermaid
 flowchart TD
-    A["Surowy strumień PCM (22050 Hz lub 44100 Hz RAW)"] --> B["Decymacja IIR Butterworth 4. rzędu (fc = 9.92 kHz)"]
+    A["Surowy strumień PCM (22050 Hz lub 44100 Hz RAW)"] --> B["Decymacja 2:1 przy 44.1 kHz: FIR 79 tapów (pasmo 0-10 kHz)"]
     B --> C["Cięcie na okna 3.0s (N = 66150 próbek)"]
     C --> D{"RMS >= 0.002 ?"}
     D -- "Nie (Cisza / Tło)" --> D1["Odrzucenie ramki (Drop)"]
@@ -115,9 +115,9 @@ flowchart TD
 - **Ominięcie filtrów systemowych (AudioSource.UNPROCESSED / VOICE_RECOGNITION):**
   Systemy mobilne domyślnie aplikują agresywną redukcję szumów (Noise Suppression - NS), automatyczną kontrolę wzmocnienia (AGC) oraz eliminację echa (AEC). Algorytmy te traktują jednostajny szum obracającego się dysku HDD jako "hałas tła" i mechanicznie go wycinają, zniekształcając widmo. W projekcie wymuszony jest bezpośredni tor **RAW PCM**, w którym przetwornik ADC przekazuje nienaruszony sygnał akustyczny.
 - **Filtracja antyaliasingowa (Decymacja na Androidzie):**
-  Gdy przetwornik sprzętowy wymaga próbkowania $44.1\text{ kHz}$, sygnał poddawany jest 2-krotnej decymacji przy użyciu kaskadowego cyfrowego filtra dolnoprzepustowego IIR Butterwortha 4. rzędu o częstotliwości odcięcia $f_c = 9\ 922.5\text{ Hz}$ ($0.45 \times f_{s, target}$):
+  Gdy przetwornik sprzętowy wymaga próbkowania $44.1\text{ kHz}$, sygnał poddawany jest 2-krotnej decymacji po filtrze dolnoprzepustowym FIR o fazie liniowej (79 tapów, equiripple, `scipy.signal.remez`, suma tapów = 1). Pasmo przepustowe $0$–$10\text{ kHz}$ z falistością $\le 0.009\text{ dB}$, pasmo zaporowe od $12.05\text{ kHz}$ z tłumieniem $\ge 65.7\text{ dB}$, stałe opóźnienie grupowe 39 próbek przy $44.1\text{ kHz}$ (~0.88 ms). Filtr zastąpił Butterwortha 4. rzędu, który przy $12.05\text{ kHz}$ tłumił tylko o ok. 13 dB:
 
-$$H(z) = \prod_{i=1}^{2} \frac{b_{0,i} + b_{1,i} z^{-1} + b_{2,i} z^{-2}}{1 + a_{1,i} z^{-1} + a_{2,i} z^{-2}}$$
+$$y[m] = \sum_{k=0}^{78} h_k \, x[2m - k]$$
 
 ---
 

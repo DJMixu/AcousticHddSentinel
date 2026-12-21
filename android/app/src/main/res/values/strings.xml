@@ -50,13 +50,13 @@
     <!-- Ekran wyniku (prezentacja werdyktu) -->
     <string name="verdict_fault">DYSK USZKODZONY</string>
     <string name="verdict_normal">DYSK SPRAWNY</string>
-    <string name="verdict_ambient">BRAK DYSKU / SZUM TŁA</string>
+    <string name="verdict_ambient">BRAK PEWNEGO WYNIKU</string>
     <string name="verdict_fault_type_fmt">Typ usterki: %1$s</string>
     <string name="verdict_normal_subtitle">Profil akustyczny prawidłowy</string>
-    <string name="verdict_ambient_subtitle">Nie wykryto pracy dysku twardego</string>
+    <string name="verdict_ambient_subtitle">Nie rozpoznano wyraźnej pracy dysku (szum tła lub za cicho)</string>
     <string name="fault_clicking">Klikanie głowic</string>
     <string name="fault_scratching">Tarcie / drapanie głowic</string>
-    <string name="fault_beeping">Piszczenie (beeping)</string>
+    <string name="fault_beeping">Pikanie (beeping)</string>
     <string name="fault_unknown">Nieznana usterka mechaniczna</string>
     <string name="confidence_fault">Pewność awarii</string>
     <string name="confidence_normal">Pewność: dysk sprawny</string>
@@ -67,7 +67,7 @@
     <string name="title_prob_chart">Średni rozkład z okien analizy</string>
     <string name="prob_label_normal">Sprawny</string>
     <string name="prob_label_clicking">Klikanie głowic</string>
-    <string name="prob_label_beeping">Piszczenie (beeping)</string>
+    <string name="prob_label_beeping">Pikanie (beeping)</string>
     <string name="prob_label_scratching">Tarcie / drapanie</string>
     <string name="title_tech_details">Szczegóły techniczne</string>
     <string name="title_advanced_settings">Ustawienia zaawansowane</string>
@@ -93,6 +93,6 @@
     <!-- Historia -->
     <string name="chip_fault">USZKODZONY</string>
     <string name="chip_normal">SPRAWNY</string>
-    <string name="chip_ambient">BRAK DYSKU</string>
+    <string name="chip_ambient">NIEPEWNE</string>
     <string name="history_ambient_detail">Szum tła / brak dysku</string>
 </resources>

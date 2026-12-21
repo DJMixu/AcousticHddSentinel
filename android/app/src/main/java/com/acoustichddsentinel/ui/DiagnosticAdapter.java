@@ -277,7 +277,7 @@ public class DiagnosticAdapter extends RecyclerView.Adapter<DiagnosticAdapter.Vi
 
         holder.tvProbNormal.setText(String.format(Locale.US, "Sprawny: %.0f%%", item.getProbNormal() * 100.0f));
         holder.tvProbClicking.setText(String.format(Locale.US, "Klikanie: %.0f%%", item.getProbClicking() * 100.0f));
-        holder.tvProbBeeping.setText(String.format(Locale.US, "Piszczenie: %.0f%%", item.getProbBeeping() * 100.0f));
+        holder.tvProbBeeping.setText(String.format(Locale.US, "Pikanie: %.0f%%", item.getProbBeeping() * 100.0f));
         holder.tvProbScratching.setText(String.format(Locale.US, "Tarcie: %.0f%%", item.getProbScratching() * 100.0f));
 
         if (item.getRecommendation() != null && !item.getRecommendation().trim().isEmpty()) {

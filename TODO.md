@@ -173,16 +173,16 @@ Kandydaci i skrypty audytu: `~/hdd_harvest_2026-12-19/` (`harvest/<agent>/`, `au
 ### Do zrobienia
 - [ ] Odsłuch: `audit/listen/zone055/` (17), `l2_aligned/` (12), `ast_flags/` (21), 4 filmy z muzyką w opisie; decyzja o hubach (TheDragonFire123/`cjpQ`, `mMFEn9ydykg_2`, toshiba/„Beeping Sound”) oraz `yOe3dqp_JwM_0`/`zNIp2ME5TZU_1`/`29R3bcb6y1I_0`.
 - [ ] Decyzja: czy awarie tylko z opisu z objawem słyszalnym (117 grup) wchodzą do ewaluacji binarnej CV; do treningu 4-klasowego potrzebny typ.
-- [ ] Decyzja: 124 pętle emulatorów z `datasets/` (86box, deervo, hddsynth); obecnie HDDSynth tylko w train.
+- [x] Decyzja: 124 pętle emulatorów z `datasets/` (86box, deervo, hddsynth); obecnie HDDSynth tylko w train. *(Decyzja użytkownika 2026-12-21: tylko `train`, nigdy w ewaluacji; wdrożyć przy regeneracji „Integracja”.)*
 - [ ] Decyzja: bias kanału TheDragonFire123 (opcja a lub b wyżej).
-- [ ] Decyzja: pasmo (filtr 8 kHz dla wszystkich nagrań albo ablacja w CV).
+- [x] Decyzja: pasmo (filtr 8 kHz dla wszystkich nagrań albo ablacja w CV). *(Decyzja użytkownika 2026-12-21: ablacja w CV, bez zmian enkodera do tego czasu; wdrożyć przy regeneracji „Integracja”.)*
 - [ ] Odsłuch: `unknown` z `binary_hint` UNCLEAR (105) i sporne LLM/reguła (`binary_source` `*_kw_disagree`, 145), qT5PxfwpOTE, t_aFzI0kwKQ, WAR8kMPrZJs, AB89cJ0jHI4.
 - [ ] Integracja (za zgodą użytkownika): jedna regeneracja datasetu (cięcia + usunięcia + nowe dane), aktualizacja `data/recording_drive_map.csv`, `scripts/check_near_duplicates.py`, testy, nowa CV po dyskach.
 - [ ] Przed treningiem z nagraniami kontaktowymi: balans `mic_type` między klasami i ablacja z/bez kontaktowych w CV.
 
 ### Decyzje użytkownika
-- [ ] 9 plików z emulatorów SSD ma fałszywe etykiety awarii (to zdrowe dyski: `github_clicker_loop_1..3` = Toshiba MG04A, deervo `fujitsu_mpg3204at`, `ibm_deskstar_75gxp`, `quantum_bigfoot` ×2 każdy; 7 z 9 w validate/test): przenieść do `normal` czy usunąć?
-- [ ] `freesound_137209` (prawdopodobnie zakłócenia EM, Akai MPC): usunąć?
+- [x] 9 plików z emulatorów SSD ma fałszywe etykiety awarii (to zdrowe dyski: `github_clicker_loop_1..3` = Toshiba MG04A, deervo `fujitsu_mpg3204at`, `ibm_deskstar_75gxp`, `quantum_bigfoot` ×2 każdy; 7 z 9 w validate/test): przenieść do `normal` czy usunąć? *(Decyzja użytkownika 2026-12-21: przenieść do `normal`; wdrożyć przy regeneracji „Integracja”.)*
+- [x] `freesound_137209` (prawdopodobnie zakłócenia EM, Akai MPC): usunąć? *(Decyzja użytkownika 2026-12-21: usunąć; wdrożyć przy regeneracji „Integracja”.)*
 - [ ] `freesound_825619` („seamless loop”): zostawić?
 - [ ] `freesound_272341` (Ghostcodex, pakiet może zawierać kopie Northwind): sprawdzić z Northwind. *(2026-12-19: brak dopasowania do żadnego nagrania projektu, w tym Northwind: nie ma go wśród par L2 > 0.5 (M6) ani wśród 80 najlepszych par L4 (próg listy 0.34, `audit/speed_calib.tsv`). Zostaje pytanie o obróbkę artystyczną.)*
 - [ ] Commit bieżących zmian na `audit/v6-prep`.

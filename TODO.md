@@ -94,6 +94,17 @@ Front-end (log-mel 50–10 kHz, hop 256, delty, z-score) uzasadniony; parytet Ja
 - [x] `MainViewModel`: błąd `insert` przychodzi po `success`, więc nieudany zapis do historii zastępuje kartę werdyktu ekranem błędu; pokazać jako komunikat, nie stan błędu. *(2026-12-21: jednorazowy `userNotice` (Toast w `MainActivity`); tak samo błąd przełączenia modelu; `MainViewModelReadinessTest`.)*
 - [ ] Zaktualizować AGENTS.md §4–5 (reguła sesji, liczby testów: Android 205, nowe pliki testów Pythona) i `docx/TECHNICAL_DOCUMENTATION.pdf` (stary opis filtra). *(2026-12-21: AGENTS.md zrobione (reguła sesji, model C, macierz testów wg grep: Android 209/30 klas); PDF otwarty.)*
 
+### Ablacja leave-one-out reguł strażnika (2026-12-22, PRZERWANA na 5/7)
+- [ ] Dokończyć `coil_whine` i `rotation_beep` (komenda z `cv_runs/guard_loo/run.sh`, tylko te dwie reguły, ok. 1 h każda), potem `python scripts/compare_guard_ablation.py cv_runs/guard_loo/full.json cv_runs/guard_loo/*.json`. Wyniki częściowe w `cv_runs/guard_loo/compare_partial.txt` (A×3 powt., B×1; różnica parowana po dyskach, wyłączenie reguły − pełny strażnik):
+  - `no_impulse`: A ΔFPR +0.0 pp, Δczułość −0.6 pp (CI −2.3…+1.4; powt. +1.8 / +0.3 / −4.0); B +1.7 pp → weto zostaje (decyzja 2026-12-21);
+  - `fan`: dokładnie 0 w A i B: na danych CV reguła nie odpala; jedyny sens to ochrona przed wentylatorem PC (testy `test_computer_sound_rejection`), czego CV nie mierzy;
+  - `city` (ruch uliczny): bez reguły czułość +0.5 pp (CI 0…+1.2), FPR bez zmian → reguła lekko szkodzi na dyskach; kandydat do usunięcia/ograniczenia (l. 49), ale sprawdzić wpływ na dźwięki otoczenia;
+  - `windage`: dokładnie 0 → martwa na danych.
+  - Ograniczenie: FPR w CV liczony tylko na sprawnych dyskach, nie na hałasie komputera/biura.
+
+### Ustalenia z przeglądu potoku DSP aplikacji (2026-12-22)
+- [ ] Okna w aplikacji nachodzą na siebie (3 s, krok 1.5 s, 5 okien z 9 s), a validate/test i CV używają okien bez nakładania (OVERLAP 0.0). Reguła sesji „≥ 2 okna awarii” działa więc na oknach dzielących połowę dźwięku: jeden zdarzeniowy klik może dać 2 okna awarii. Sprawdzić: CV z oknami nakładanymi jak w aplikacji albo aplikacja z krokiem 3 s (wtedy 3 okna na 9 s); decyzja po pomiarze.
+
 ### Drogi rozwoju (ocena)
 - Wąskim gardłem są dane i etykiety, nie przepis: 44 zdrowe dyski = rozdzielczość FPR ~2.3 pp; brak holdoutu z telefonu.
 - Kolejność: (1) integracja zebranych nagrań i nowa CV; (2) sonda liniowa na zamrożonych embeddingach (AST/BEATs/PANNs) na tych samych foldach, żeby oddzielić limit reprezentacji od limitu etykiet; (3) krzywa czułości vs długość sesji (9/30/60 s); (4) tryb nagrywania z etykietą w aplikacji (surowe WAV, `drive_id`, telefon, `mic_type`, opcjonalnie SMART) jako jedyne źródło danych z domeny; (5) wynik trójstanowy sprawny/uszkodzony/niepewny z limitem abstencji; (6) decyzja o strażniku DSP po ablacji; dłużej: odcisk dysku i wykrywanie zmian w czasie, aplikacja desktopowa smartctl + mikrofon.

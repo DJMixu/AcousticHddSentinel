@@ -116,9 +116,10 @@ def bootstrap(values, n_boot, rng):
 class DspCache:
     """Wejścia strażnika DSP per okno (tensor, rpm) liczone raz i trzymane w pamięci podręcznej na dysku."""
 
-    def __init__(self, veto_clicking_without_impulse: bool = True):
+    def __init__(self, veto_clicking_without_impulse: bool = True, disabled_rules=()):
         from dsp_adversarial_guard import DSPAdversarialGuard
-        self.guard = DSPAdversarialGuard(veto_clicking_without_impulse=veto_clicking_without_impulse)
+        self.guard = DSPAdversarialGuard(veto_clicking_without_impulse=veto_clicking_without_impulse,
+                                         disabled_rules=disabled_rules)
         self.mem = {}
 
     def windows(self, file_rel: str):
@@ -298,17 +299,22 @@ def main():
     ap.add_argument("--with-dsp", action="store_true")
     ap.add_argument("--no-impulse-veto-off", action="store_true",
                     help="Ablacja: strażnik bez weta clicking 'brak impulsu' (domyślnie weto włączone, jak w aplikacji)")
+    ap.add_argument("--disable-rule", action="append", default=[],
+                    help="Ablacja leave-one-out: wyłącz regułę strażnika (no_impulse, fan, city, windage, coil_whine, "
+                         "rotation_beep); można powtarzać")
     ap.add_argument("--workers", type=int, default=12)
     ap.add_argument("--min-folds", type=int, default=5)
     ap.add_argument("--out", default=str(RUNS / "cv_report.json"))
     ap.add_argument("--summary", default=str(RUNS / "SUMMARY.md"))
     args = ap.parse_args()
 
-    dsp = DspCache(veto_clicking_without_impulse=not args.no_impulse_veto_off) if args.with_dsp else None
+    dsp = (DspCache(veto_clicking_without_impulse=not args.no_impulse_veto_off, disabled_rules=args.disable_rule)
+           if args.with_dsp else None)
     variants = [x.strip() for x in args.variants.split(",") if x.strip()]
     repeats = [int(x) for x in args.repeats.split(",") if x.strip()]
     report = {"target_fpr": args.target_fpr, "fault_threshold": FAULT_THRESHOLD, "per_repeat": {}, "combined": {},
-              "paired_vs_A": {}}
+              "paired_vs_A": {}, "disabled_rules": sorted(args.disable_rule),
+              "drive_scores": {}}  # {variant: {mode: {repeat: [[is_fault, drive, score], ...]}}} do porównań parowanych
     lines = [f"# Walidacja krzyżowa po dyskach — podsumowanie", "",
              f"Cel FPR przy doborze biasu (cross-fit): {args.target_fpr:.0%}. Kryteria: FPR ≤ 5%, czułość ≥ 85% "
              f"(sesja 9 s, ≥2 okna z P(fault) ≥ 0.70, równa waga dysków, 95% CI bootstrap po dyskach).", ""]
@@ -332,6 +338,8 @@ def main():
                                                    "bias_target_unmet": unmet})
                 report["per_repeat"].setdefault(str(r), {}).setdefault(v, {})[mode] = res
                 rep_scores[(v, mode)][r] = scores
+                report["drive_scores"].setdefault(v, {}).setdefault(mode, {})[str(r)] = [
+                    [bool(k[0]), k[1], float(val)] for k, val in sorted(scores.items())]
                 for k, val in scores.items():
                     all_scores[(v, mode)][k].append(val)
                 warn = f" | UWAGA: cel FPR nieosiągnięty dla {unmet}" if unmet else ""

@@ -46,11 +46,19 @@ class DSPAdversarialGuard:
     2. Aerodynamiczny szum wentylatorów PC / turbin serwerowych / odkurzaczy (niska kurtoza, spadek 1/f -> fałszywy clicking/scratching)
     """
 
-    def __init__(self, eps: float = 1e-8, veto_clicking_without_impulse: bool = True):
+    # Reguły, które można wyłączyć do ablacji leave-one-out na logitach CV (scripts/cv_analyze.py --disable-rule).
+    ABLATABLE_RULES = ("no_impulse", "fan", "city", "windage", "coil_whine", "rotation_beep")
+
+    def __init__(self, eps: float = 1e-8, veto_clicking_without_impulse: bool = True,
+                 disabled_rules: Sequence[str] = ()):
         self.eps = eps
+        unknown = set(disabled_rules) - set(self.ABLATABLE_RULES)
+        if unknown:
+            raise ValueError(f"Nieznane reguły do wyłączenia: {sorted(unknown)}; dostępne: {self.ABLATABLE_RULES}")
+        self.disabled_rules = frozenset(disabled_rules)
         # Weto clicking „brak impulsu” (domyślnie wł., parytet z Javą). Wyłączenie tylko do ablacji CV:
-        # +czułość na dyskach, ale traci odrzucanie stacjonarnego szumu (wentylator GPU, ton, szum Gaussa).
-        self.veto_clicking_without_impulse = veto_clicking_without_impulse
+        # bez niego przechodzi stacjonarny szum (wentylator GPU, ton, szum Gaussa); ablacja 2026-12-21: brak zysku.
+        self.veto_clicking_without_impulse = veto_clicking_without_impulse and "no_impulse" not in self.disabled_rules
 
     def _prepare_mel_matrix(self, tensor: Union[np.ndarray, torch.Tensor]) -> np.ndarray:
         """
@@ -527,6 +535,14 @@ class DSPAdversarialGuard:
             is_ent, reason_ent = self.is_enterprise_spindle_windage(
                 tensor, waveform=chunk_zm, sr=sr, _feats=feats, _bands=bands, _transient_count=transient_count
             )
+
+        # Ablacja (domyślnie nic nie jest wyłączone; aplikacja nie ma tego przełącznika).
+        if self.disabled_rules:
+            is_fan = is_fan and "fan" not in self.disabled_rules
+            is_city = is_city and "city" not in self.disabled_rules
+            is_ent = is_ent and "windage" not in self.disabled_rules
+            is_cw = is_cw and "coil_whine" not in self.disabled_rules
+            has_normal_rotation = has_normal_rotation and "rotation_beep" not in self.disabled_rules
 
         high_freq_frac = bands["high_freq_fraction"] if bands is not None else 0.0
         # Clipping liczony tylko diagnostycznie, bez weta (TODO 2026-12-21: 0% okien na danych, 0/15 przesterowanych

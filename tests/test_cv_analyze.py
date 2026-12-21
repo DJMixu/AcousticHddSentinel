@@ -110,5 +110,42 @@ class TestDriveScoresSessionRule(unittest.TestCase):
         self.assertEqual(sc[(False, "n1")], 0.0)
 
 
+
+class TestGuardAblationCompare(unittest.TestCase):
+    """scripts/compare_guard_ablation.py: różnica parowana z drive_scores; reguły strażnika do wyłączenia."""
+
+    def test_paired_delta_from_drive_scores(self):
+        import json
+        import tempfile
+        import compare_guard_ablation as cga
+
+        def rep(scores, rules=()):
+            return {"disabled_rules": list(rules), "drive_scores": {"A": {"cnn+dsp": {
+                "0": [[f, d, s] for (f, d), s in scores.items()]}}}}
+
+        base = {(False, f"n{i}"): 0.0 for i in range(20)}
+        base.update({(True, f"f{i}"): 0.0 for i in range(20)})
+        other = dict(base)
+        other.update({(True, f"f{i}"): 1.0 for i in range(5)})
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "b.json").write_text(json.dumps(rep(base)))
+            Path(d, "o.json").write_text(json.dumps(rep(other, ["fan"])))
+            Path(d, "old.json").write_text(json.dumps({"combined": {}}))
+            r = cga.compare(str(Path(d, "b.json")), str(Path(d, "o.json")), "A", "cnn+dsp", bootstrap=200)
+            self.assertAlmostEqual(r["sensitivity"][0], 0.25)
+            self.assertEqual(r["fpr"][0], 0.0)
+            self.assertEqual(r["disabled_rules"], ["fan"])
+            with self.assertRaises(ValueError):
+                cga.compare(str(Path(d, "b.json")), str(Path(d, "old.json")), "A", "cnn+dsp")
+
+    def test_unknown_guard_rule_rejected(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "ml"))
+        from dsp_adversarial_guard import DSPAdversarialGuard
+        with self.assertRaises(ValueError):
+            DSPAdversarialGuard(disabled_rules=["clipping"])
+        g = DSPAdversarialGuard(disabled_rules=["no_impulse"])
+        self.assertFalse(g.veto_clicking_without_impulse)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

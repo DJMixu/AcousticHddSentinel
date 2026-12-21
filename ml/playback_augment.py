@@ -40,8 +40,12 @@ def speaker_chain(y: np.ndarray, sr: int, rng: np.random.Generator, strength: fl
     # room
     rt60 = rng.uniform(0.15, 0.5)
     n = max(1, int(rt60 * sr))
-    ir = rng.standard_normal(n) * np.exp(-6.9 * np.arange(n) / n)
-    ir[0] = 1.0 / max(rng.uniform(0.3, 1.0), 1e-3)
+    tail = rng.standard_normal(n) * np.exp(-6.9 * np.arange(n) / n)
+    tail[0] = 0.0
+    # direct-to-reverberant ratio 0..+10 dB (laptop speaker at 0.3-1 m), audit H3 2026-12-20
+    drr_db = rng.uniform(0.0, 10.0)
+    ir = tail * (10 ** (-drr_db / 20) / (np.sqrt(np.sum(tail ** 2)) + 1e-12))
+    ir[0] = 1.0
     y = fftconvolve(y, ir)[: len(y)]
     # level and mic noise
     y = y / (np.sqrt(np.mean(y ** 2)) + 1e-12) * rng.uniform(0.01, 0.08)

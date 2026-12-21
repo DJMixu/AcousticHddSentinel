@@ -88,6 +88,9 @@ def eval_file(args):
         return {"path": path, "label": label, "error": "too short"}
     start = int(max(0, len(y) - need) * start_frac)
     seg = y[start:start + need]
+    if len(seg) < need:
+        # the phone keeps recording after a short clip ends: pad with silence (audit M5)
+        seg = np.concatenate([seg, np.zeros(need - len(seg), dtype=seg.dtype)])
     if chain:
         rng = np.random.default_rng(seed)
         seg = speaker_chain(seg, rng)
@@ -95,13 +98,24 @@ def eval_file(args):
         # recorder-level normalisation like a phone at a sane distance
         seg = (seg / (np.sqrt(np.mean(seg ** 2)) + 1e-12) * 0.03).astype(np.float32)
     wins = []
+    n_fault = 0
     for i in range(5):
         a = i * HOP
         if a + WIN > len(seg):
             break
-        wins.append(diagnose_chunk_app_parity(seg[a:a + WIN], _PRED))
-    n_fault = sum(w["is_fault_window"] for w in wins)
-    is_fault = n_fault >= 2 or (len(wins) == 1 and n_fault >= 1)
+        w = diagnose_chunk_app_parity(seg[a:a + WIN], _PRED)
+        wins.append(w)
+        # MainViewModel.onWindowReady early stopping (:351-372), audit H1
+        f = w["is_fault_window"]
+        n_fault += f
+        conf = w["sanitized_probabilities"]["normal"]
+        if n_fault >= 2:
+            break
+        if not f and w["has_rotation"] and conf >= 0.80:
+            break
+        if len(wins) >= 3 and not f and not wins[-2]["is_fault_window"] and not wins[-3]["is_fault_window"] and conf >= 0.70:
+            break
+    is_fault = n_fault >= 2  # 1-window rule only applies to a manual short stop, never simulated here
     avg = np.mean([[w["sanitized_probabilities"][k] for k in ("beeping", "clicking", "normal", "scratching")] for w in wins], 0)
     rpm = any(w["has_rotation"] for w in wins)
     ood = sum(1 for w in wins if w["guard_triggered"] and any(k in (w["guard_reason"] or "").lower() for k in OOD_KEYS))

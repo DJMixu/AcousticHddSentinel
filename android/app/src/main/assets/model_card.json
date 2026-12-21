@@ -15,7 +15,12 @@
       0.3,
       0.3
     ],
-    "normal_logit_bias": -1.4
+    "normal_logit_bias": -1.4,
+    "bias_source": "demo_test selection (7dd72cc)",
+    "bias_selected_on": "demo_test",
+    "ood_threshold_floor": 0.3,
+    "thresholds_at_floor": true,
+    "provenance_note": "Bias -1.4 wybrany na demo_test (nie cross-fit); model trenowany na łańcuchu odtwarzania sprzed poprawki DRR (2620d78); progi OOD = podłoga clampa, nie kalibracja. Nie cytować bez CV po dyskach."
   },
   "quantization": {
     "method": "static_qdq",

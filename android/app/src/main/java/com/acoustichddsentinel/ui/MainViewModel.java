@@ -48,6 +48,11 @@ public class MainViewModel extends AndroidViewModel {
 
     private final MutableLiveData<DiagnosticUiState> uiState = new MutableLiveData<>(DiagnosticUiState.idle());
     private final MutableLiveData<List<DiagnosticModel>> historyList = new MutableLiveData<>(new ArrayList<>());
+    /**
+     * Jednorazowe komunikaty (Toast), które nie zmieniają stanu UI: np. nieudany zapis do historii
+     * nie może zastąpić karty werdyktu ekranem błędu. Konsumowane przez {@link #consumeUserNotice()}.
+     */
+    private final MutableLiveData<String> userNotice = new MutableLiveData<>(null);
 
     private final AudioRecorder audioRecorder;
     private final AudioPreprocessor audioPreprocessor;
@@ -66,6 +71,12 @@ public class MainViewModel extends AndroidViewModel {
     /** Użytkownik ręcznie zatrzymał bieżącą sesję (stopRecording); jedyne źródło adnotacji „pomiar skrócony”. */
     private final AtomicBoolean userStoppedEarly = new AtomicBoolean(false);
     private final Object modelLock = new Object();
+    /**
+     * Stan aktywnego modelu bez blokowania wątku UI (metody ModelStrategyManager są synchronized,
+     * a ładowanie ONNX trzyma ten zamek). null = gotowy, LOADING = w trakcie, inny tekst = błąd ładowania.
+     */
+    private volatile String modelLoadProblem = MODEL_LOADING;
+    static final String MODEL_LOADING = "LOADING";
 
     public MainViewModel(@NonNull Application application) {
         super(application);
@@ -90,9 +101,11 @@ public class MainViewModel extends AndroidViewModel {
                 }
                 try {
                     modelStrategyManager.loadActiveModel();
+                    modelLoadProblem = null;
                     Log.i(TAG, "Aktywny model (" + modelStrategyManager.getActiveModelType() + ") zainicjalizowany pomyślnie.");
                 } catch (Exception e) {
                     Log.e(TAG, "Błąd inicjalizacji modelu ONNX", e);
+                    modelLoadProblem = "Błąd ładowania modelu ONNX: " + e.getMessage();
                     if (!isCleared.get()) {
                         uiState.postValue(DiagnosticUiState.error("Błąd ładowania modelu ONNX: " + e.getMessage()));
                     }
@@ -159,20 +172,30 @@ public class MainViewModel extends AndroidViewModel {
                 if (modelType == previousType) {
                     return;
                 }
+                modelLoadProblem = MODEL_LOADING;
                 try {
                     modelStrategyManager.setModelType(modelType);
                     modelStrategyManager.loadActiveModel();
+                    modelLoadProblem = null;
                     selectedModelType.postValue(modelType);
                     Log.i(TAG, "Załadowano nowy model po przełączeniu: " + modelType);
                 } catch (Exception e) {
                     Log.e(TAG, "Błąd ładowania modelu po przełączeniu: " + modelType, e);
+                    // setModelType zamknął poprzedni detektor: po powrocie trzeba go załadować ponownie,
+                    // inaczej kolejny skan klasyfikowałby niezaładowanym modelem.
+                    String revertProblem = null;
                     try {
                         modelStrategyManager.setModelType(previousType);
-                    } catch (Exception ignored) {
+                        modelStrategyManager.loadActiveModel();
+                    } catch (Exception revertError) {
+                        Log.e(TAG, "Nie udało się przywrócić modelu: " + previousType, revertError);
+                        revertProblem = "Błąd ładowania modelu ONNX: " + revertError.getMessage();
                     }
+                    modelLoadProblem = revertProblem;
                     if (!isCleared.get()) {
                         selectedModelType.postValue(previousType);
-                        uiState.postValue(DiagnosticUiState.error("Błąd ładowania wybranego modelu: " + e.getMessage()));
+                        // Komunikat, nie stan ERROR: nie zastępuje karty ostatniego werdyktu.
+                        userNotice.postValue("Błąd ładowania wybranego modelu: " + e.getMessage());
                     }
                 }
             }
@@ -204,6 +227,37 @@ public class MainViewModel extends AndroidViewModel {
 
     public LiveData<List<DiagnosticModel>> getHistoryList() {
         return historyList;
+    }
+
+    /** Jednorazowy komunikat dla użytkownika (Toast); null = brak. */
+    public LiveData<String> getUserNotice() {
+        return userNotice;
+    }
+
+    /** Wywoływane przez widok po wyświetleniu komunikatu, by nie pokazać go ponownie po rekonfiguracji. */
+    public void consumeUserNotice() {
+        userNotice.setValue(null);
+    }
+
+    /**
+     * Komunikat blokujący start skanu, gdy model nie jest gotowy (czysta funkcja).
+     *
+     * @param loadProblem null = model gotowy, {@link #MODEL_LOADING} = ładowanie w toku, inny tekst = błąd ładowania
+     * @return null, gdy skan może wystartować; inaczej komunikat błędu
+     */
+    static String modelNotReadyMessage(String loadProblem) {
+        if (loadProblem == null) {
+            return null;
+        }
+        if (MODEL_LOADING.equals(loadProblem)) {
+            return "Model AI (ONNX) jest jeszcze ładowany. Spróbuj ponownie za chwilę.";
+        }
+        return loadProblem;
+    }
+
+    /** Komunikat po nieudanym zapisie diagnozy do historii (czysta funkcja). */
+    static String historySaveFailedMessage(String dominantClass) {
+        return "Diagnoza (" + dominantClass + ") nie została zapisana w historii: błąd bazy danych.";
     }
 
     /**
@@ -240,8 +294,10 @@ public class MainViewModel extends AndroidViewModel {
                 ? "HDD Generic"
                 : hddName.trim();
 
-        if (modelStrategyManager == null) {
-            updateUiState(DiagnosticUiState.error("Silnik AI (ONNX) nie jest jeszcze gotowy."));
+        // Bez tego skan trwałby 9 s i kończył się „Brak danych” (każde okno rzuca wyjątek w classifyChunk).
+        String notReady = modelNotReadyMessage(modelLoadProblem);
+        if (notReady != null) {
+            updateUiState(DiagnosticUiState.error(notReady));
             return;
         }
 
@@ -572,8 +628,10 @@ public class MainViewModel extends AndroidViewModel {
                 repository.insert(diagnosticModel, id -> {
                     if (id == null || id < 0) {
                         Log.e(TAG, "Zapis diagnozy do bazy SQLite nie powiódł się (insert zwrócił " + id + ")");
-                        postIfCurrent(sessionId, DiagnosticUiState.error(
-                                "Diagnoza (" + verdict.finalDominantClass + ") nie została zapisana w historii: błąd bazy danych."));
+                        // Callback przychodzi po success(): komunikat zamiast stanu ERROR, karta werdyktu zostaje.
+                        if (!isCleared.get()) {
+                            userNotice.postValue(historySaveFailedMessage(verdict.finalDominantClass));
+                        }
                         return;
                     }
                     diagnosticModel.setId(id);

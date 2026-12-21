@@ -268,6 +268,12 @@ public class MainActivity extends AppCompatActivity {
 
     private void observeViewModel() {
         viewModel.getUiState().observe(this, this::renderUiState);
+        viewModel.getUserNotice().observe(this, notice -> {
+            if (notice != null) {
+                Toast.makeText(this, notice, Toast.LENGTH_LONG).show();
+                viewModel.consumeUserNotice();
+            }
+        });
 
         viewModel.getSelectedModelType().observe(this, modelType -> {
             int targetId = (modelType == ModelType.ALTERNATIVE) ? R.id.btnModelAlternative : R.id.btnModelLegacy;

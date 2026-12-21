@@ -70,17 +70,23 @@ AcousticHddSentinel/
 │   └── compare_ensembles.py           # Narzędzie ewaluacji porównawczej komitetu modeli z modelem bazowym
 │
 ├── tests/                             # 🧪 Wyłącznie testy z asercjami (niezerowy kod wyjścia przy błędzie)
-│   ├── test_project_logic.py          # Automatyczny test integralności projektu i niezmienników ADR-001 (6/6)
-│   ├── test_smpc_architecture.py      # Testy jednostkowe architektury Sub-Center Multi-Prototype Cosine (SMPC Option A, 17/17)
-│   ├── test_rpm_harmonics_analyzer.py # Testy jednostkowe analizatora harmonicznych obrotowych RPM i odrzucania głosu (14/14)
-│   ├── test_computer_sound_rejection.py # Decyzja okna jak w aplikacji (ml/app_parity.py, model INT8 z assetów): wentylatory, GPU, 45 dB, kolejność operacji (13 OK + 2 expectedFailure = znane różnice; nie jest dowodem odporności produktu)
-│   ├── test_dsp_guard_and_pipeline.py # Testy jednostkowe strażnika DSP, deduplikacji datasetu, enkodera oraz eksportu ONNX (13/13)
-│   ├── test_sampler_and_drive_split.py # Skład klasy 'normal' w samplerze, podział po fizycznym dysku, ukryte duplikaty (15/15)
-│   ├── test_training_provenance.py    # Proweniencja checkpointu i ochrona przed nadpisaniem (2/2)
-│   ├── test_export_and_calibration_safety.py # Eksport etapowy, parytet FP32/INT8, kalibracja biasu (12/12)
-│   ├── test_gpu_resident_loader.py    # GpuResidentLoader / spec_augment_batch: kolejność próbek i rozkład masek jak w ścieżce CPU (11/11)
-│   ├── test_low_priority_ml.py        # Ścieżki latentne ml/ z audytu 2026-12-16 (19/19)
-│   ├── test_low_priority_scripts.py   # Ścieżki latentne scripts/ z audytu 2026-12-16 (15/15)
+│   ├── test_project_logic.py          # Automatyczny test integralności projektu i niezmienników ADR-001
+│   ├── test_smpc_architecture.py      # Testy jednostkowe architektury Sub-Center Multi-Prototype Cosine (SMPC Option A)
+│   ├── test_rpm_harmonics_analyzer.py # Testy jednostkowe analizatora harmonicznych obrotowych RPM i odrzucania głosu
+│   ├── test_computer_sound_rejection.py # Decyzja okna jak w aplikacji (ml/app_parity.py, model INT8 z assetów): wentylatory, GPU, 45 dB, kolejność operacji (bez expectedFailure; strażnik testowany stubem modelu, znane błędy jako skip("BUG"); testy na realnym modelu: `tests/regression_model_behavior.py` (raport z SHA modelu); nie jest dowodem odporności produktu)
+│   ├── test_dsp_guard_and_pipeline.py # Testy jednostkowe strażnika DSP, deduplikacji datasetu, enkodera oraz eksportu ONNX
+│   ├── test_sampler_and_drive_split.py # Skład klasy 'normal' w samplerze, podział po fizycznym dysku, ukryte duplikaty
+│   ├── test_training_provenance.py    # Proweniencja checkpointu i ochrona przed nadpisaniem
+│   ├── test_export_and_calibration_safety.py # Eksport etapowy, parytet FP32/INT8, kalibracja biasu
+│   ├── test_gpu_resident_loader.py    # GpuResidentLoader / spec_augment_batch: kolejność próbek i rozkład masek jak w ścieżce CPU
+│   ├── test_low_priority_ml.py        # Ścieżki latentne ml/ z audytu 2026-12-16
+│   ├── test_low_priority_scripts.py   # Ścieżki latentne scripts/ z audytu 2026-12-16
+│   ├── test_guard_detectors.py        # Detektory strażnika: przypadek pozytywny i negatywny na regułę
+│   ├── test_cv_scripts.py / test_cv_analyze.py # Kod CV: foldy po dysku, reguła sesji, cross-fit biasu, bootstrap
+│   ├── test_model_mutation_gaps.py / test_training_loop_mutation_gaps.py # Luki z testów mutacyjnych (model, pętla SMPC, kalibracja OOD)
+│   ├── test_ensemble_committee_bias.py / test_bias_provenance.py # Bias komitetu na surowych logitach; proweniencja biasu w karcie modelu
+│   ├── test_session_rules.py / test_ood_window_rule.py # Reguła sesji i okna OOD wspólne z aplikacją (ml/app_parity.py)
+│   ├── regression_model_behavior.py   # Raport (bez asercji) zachowania realnego modelu z SHA modelu
 │   ├── verify_binary_verdict_and_real_drives.py # Test 320 okien rzeczywistych dysków laboratoryjnych + ambient + unseen test
 │   ├── verify_dsp_parity_python_java.py # Weryfikacja numerycznej parzystości DSP & RPM (Python vs Android Java 17)
 │   ├── verify_cnn_model.py            # 6-etapowy test weryfikacyjny sprawności modelu PyTorch
@@ -112,7 +118,7 @@ AcousticHddSentinel/
 │   │   ├── src/main/assets/           # Skwantyzowany model ONNX INT8, classes.json, model_card.json
 │   │   ├── src/main/java/             # Pakiety: audio (AudioRecord, RAW mode), data (SQLite), dsp (Zero GC Churn), ml (Wzorzec Strategii Dual-Model), ui (MVVM & LiveData)
 │   │   ├── src/main/res/              # Zasoby UI (układ radarowy, motywy Material 3, kolory, ikony)
-│   │   ├── src/test/java/             # 20 klas testowych (133 testy jednostkowe w czystej Javie 17)
+│   │   ├── src/test/java/             # 30 klas testowych (209 testów jednostkowych w czystej Javie 17, stan 2026-12-21)
 │   │   ├── build.gradle.kts           # Zależności: ONNX Runtime Mobile, AndroidX AppCompat, Material 3, Lifecycle (0 Kotlina)
 │   │   └── AndroidManifest.xml        # Uprawnienia RECORD_AUDIO, deklaracje aktywności
 │   ├── build.gradle.kts / settings.gradle.kts # Konfiguracja projektu Gradle
@@ -126,8 +132,8 @@ AcousticHddSentinel/
 ├── dataset_categorized/               # Nagrania źródłowe podzielone na 4 klasy
 ├── dataset_encoded/                   # 4 248 tensorów .npy z 313 nagrań (split_manifest.json: train 3 788, validate 170, test 290); synth_*, oe_* i github_hdds_* (oryginalne nagrania HDDSynth, nie syntetyki) tylko w train
 │
-├── training_output/                   # Model w aplikacji smpc_v5_calibrated (zob. LAST_RUN_SUMMARY.md) i raporty; smpc_v6/ odrzucony (FPR 25.8%)
-│   ├── best_hdd_cnn_model.pt          # Wagi smpc_v5_calibrated (normal_logit_bias = 2.00)
+├── training_output/                   # Wagi smpc_v5_calibrated (zob. LAST_RUN_SUMMARY.md) i raporty; smpc_v6/ odrzucony (FPR 25.8%). Aplikacja od 2026-12-20 używa modelu C (wagi w ~/demo_work, zob. §5 i model_card.json)
+│   ├── best_hdd_cnn_model.pt          # Wagi smpc_v5_calibrated (normal_logit_bias = 2.00); nie jest to model z aplikacji
 │   ├── fused_ensemble_model.pt        # Wagi zintegrowanego komitetu modeli
 │   ├── ensemble_model_1_seed_42.pt    # Model składowy komitetu (seed 42)
 │   ├── ensemble_model_2_seed_123.pt   # Model składowy komitetu (seed 123)
@@ -166,16 +172,16 @@ Każdy agent lub programista może uruchomić kluczowe etapy za pomocą gotowych
 
 ### A. Sprawdzenie integralności i oficjalnych zestawów testowych systemu:
 ```bash
-# 1. Automatyczny test integralności projektu i niezmienników ADR-001 (6/6, 0 MD5 leakage):
+# 1. Automatyczny test integralności projektu i niezmienników ADR-001 (0 MD5 leakage):
 python tests/test_project_logic.py
 
-# 2. Test architektury wielomodalnych podcentrów (SMPC Option A, 17/17):
+# 2. Test architektury wielomodalnych podcentrów (SMPC Option A):
 python tests/test_smpc_architecture.py
 
-# 3. Test analizatora harmonicznych obrotowych RPM i odrzucania głosu (14/14):
+# 3. Test analizatora harmonicznych obrotowych RPM i odrzucania głosu:
 python tests/test_rpm_harmonics_analyzer.py
 
-# 4. Decyzja okna jak w aplikacji (ml/app_parity.py): 13 OK + 2 expectedFailure (znane różnice, zob. docstringi):
+# 4. Decyzja okna jak w aplikacji (ml/app_parity.py), strażnik ze stubem modelu; znane błędy jako skip("BUG"):
 python tests/test_computer_sound_rejection.py
 
 # 5. Testy jednostkowe strażnika DSP, deduplikacji datasetu, enkodera oraz eksportu ONNX:
@@ -187,7 +193,7 @@ python scripts/full_dataset_fault_detection_rate.py
 # 7. Raport (nie test): ewaluacja potoku aplikacji (z DSP vs bez DSP):
 python scripts/evaluate_app_pipeline_on_dataset.py
 
-# 8. Zestaw testów jednostkowych aplikacji mobilnej Android (Czysta Java 17, 20 klas, 133 testy):
+# 8. Zestaw testów jednostkowych aplikacji mobilnej Android (Czysta Java 17, 30 klas, 209 testów):
 cd android && ./gradlew test && cd ..
 ```
 
@@ -239,7 +245,7 @@ cd android && ./gradlew test
 - **Zbiór danych:** `313` nagrań → `4 248` tensorów (`train 3 788` / `validate 170` / `test 290`, `dataset_encoded/split_manifest.json`), podział po fizycznym dysku (`data/recording_drive_map.csv`). `synth_*`, `oe_*` i `github_hdds_*` (oryginalne nagrania HDDSynth) tylko w `train`. `validate` ma za mało dysków na wybór checkpointu lub biasu.
 - **Protokół główny** (`scripts/cross_validate.py`, `scripts/cv_analyze.py`; wyniki w `cv_runs/SUMMARY.md` i `cv_runs/SUMMARY_dsp_v2.md`):
   - 5 foldów po `drive_id`, `179` dysków (`44` sprawne / `135` uszkodzone);
-  - sesja 9 s (5 okien): awaria, gdy co najmniej 2 okna mają P(fault) ≥ 0.70;
+  - sesja 9 s (5 okien): awaria, gdy co najmniej 2 okna mają P(fault) ≥ 0.70; od 2026-12-21 jedna reguła sesji z wczesnym zatrzymaniem jak w aplikacji (`ml/app_parity.py`: `session_verdict`, `early_stop_index`; ogony dopełniane ciszą), wspólna dla CV, `evaluate_acceptance`, `cv_analyze`, symulacji i demo;
   - bias `normal` dobierany cross-fit (cel FPR 5%);
   - 95% CI z bootstrapu po dyskach.
 - **Wyniki** (CNN + DSP = strażnik po poprawkach M7/M8/M10/L1–L3):
@@ -250,12 +256,15 @@ cd android && ./gradlew test
   | B: komitet 777+42+123 | 1 | `5.1%` / `33.5%` | `5.0%` / `38.2%` (30.9–45.6) |
   | C: `normal` 80/10/10 | 3 | `5.9%` / `23.5%` | `5.0%` / `23.2%` |
 
+  Po ujednoliceniu reguły sesji (2026-12-21, TODO.md): A `6.3%` / `31.8%`, B `5.0%` / `33.2%`, C `7.2%` / `26.8%`; B−A sparowane w rep0: +6.4 pp czułości (CI +1.6…+11.2), 1 para.
+
   B ma 1 powtórzenie i dzieli seed 777 z A: obiecujący, niepotwierdzony. C ma istotnie niższą czułość niż A. Strażnik DSP nie zmienia istotnie FPR. Bias `normal` jest niestabilny między powtórzeniami (A: 2.2 / 3.8 / 3.45).
-- **Decyzja:** `smpc_v7` nie był trenowany, aplikacja zostaje na `smpc_v5_calibrated`. v5 nie był oceniony tym protokołem: na starym podziale po pliku miał FPR `7.27%` i czułość `48.09%` (potok aplikacji z DSP, wynik optymistyczny). `smpc_v6` (FPR 25.8%) nie został wyeksportowany. Kolejny krok to dane (więcej nagrań awarii z różnych dysków, holdout z telefonu), a nie strojenie przepisu na tej samej CV.
+- **Model w aplikacji (od 2026-12-20, build demo `7dd72cc`):** model C (dane v7 + szum OE + augmentacja odtwarzania), `normal_logit_bias = −1.4` wybrany na `demo_test` (nie cross-fit), progi OOD = podłoga clampa 0.30 (proweniencja w `model_card.json`, sekcja `open_set_ood`). Nie oceniony protokołem CV po dyskach: liczb demo nie cytować. Ścieżka aplikacji zmieniła się od buildu demo (`f0c155f`: FIR, odrzucanie 400 ms, wczesne zatrzymanie, reguła OOD).
+- **Decyzja (2026-12-17):** `smpc_v7` nie był trenowany; wtedy aplikacja została na `smpc_v5_calibrated`. v5 nie był oceniony tym protokołem: na starym podziale po pliku miał FPR `7.27%` i czułość `48.09%` (potok aplikacji z DSP, wynik optymistyczny). `smpc_v6` (FPR 25.8%) nie został wyeksportowany. Kolejny krok to dane (więcej nagrań awarii z różnych dysków, holdout z telefonu), a nie strojenie przepisu na tej samej CV.
 - **Holdouty:** `4-min study` (4 dyski z jednej sesji, `320` okien) i `PC ambient` (`33` okna) są za małe, żeby rozstrzygać o FPR. Bramka „FPR ≤ 1% na 320 oknach” jest statystycznie nierozstrzygalna.
-- **Macierz testów (2026-12-17):**
-  - Python: `test_project_logic` 6/6, `test_smpc_architecture` 17/17, `test_rpm_harmonics_analyzer` 14/14, `test_dsp_guard_and_pipeline` 13/13, `test_computer_sound_rejection` 13 OK + 2 expectedFailure (prawdziwe błędy aplikacji: zatarte wrzeciono → `normal`, weto coil whine na syntetycznym 7200 RPM z drapaniem), `test_sampler_and_drive_split` 15/15, `test_training_provenance` 2/2, `test_export_and_calibration_safety` 12/12, `test_low_priority_ml` 19/19, `test_low_priority_scripts` 15/15, `test_gpu_resident_loader` 11/11;
-  - Android: `./gradlew test` 133/133.
+- **Macierz testów (2026-12-21, liczba funkcji `test_*` wg grep; wszystkie pliki `tests/test_*.py` mają asercje i niezerowy kod wyjścia):**
+  - Python: `test_smpc_architecture` 17, `test_rpm_harmonics_analyzer` 14, `test_dsp_guard_and_pipeline` 15, `test_computer_sound_rejection` 22 (bez expectedFailure, błędy strażnika jako `skip("BUG")`), `test_guard_detectors` 29, `test_sampler_and_drive_split` 19, `test_export_and_calibration_safety` 22, `test_low_priority_ml` 19, `test_low_priority_scripts` 19, `test_gpu_resident_loader` 15, `test_cv_scripts` 17, `test_cv_analyze` 11, `test_model_mutation_gaps` 12, `test_training_loop_mutation_gaps` 4, `test_ensemble_committee_bias` 4, `test_bias_provenance` 5, `test_train_provenance_extra` 14, `test_normal_bias_consistency` 7, `test_ood_window_rule` 8, `test_session_rules` 6, `test_segment_cuts_crossfade` 6, `test_dataset_bias_and_composition` 8, `test_train_precheck` 5, `test_unmapped_drive_key` 4, `test_training_provenance` 2, `test_logits_csv_bias_zero` 1, `test_project_logic` (kontrola integralności danych); raport bez asercji: `regression_model_behavior.py`;
+  - Android: `./gradlew test` 209 testów w 30 klasach (m.in. złoty tensor Python↔Java, `decimateInto`, wczesne zatrzymanie, bramka sesji).
 
 ---
 

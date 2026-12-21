@@ -525,15 +525,50 @@ class FusedEnsemblePyTorch(nn.Module):
     Komitet N modeli PyTorch z uśrednianiem Softmax (Soft Voting).
     Redukuje wariancję błędu i podnosi stabilność klasyfikacji na próbkach brzegowych.
     """
-    def __init__(self, models: List[AcousticHddSentinelCNN]):
+    def __init__(
+        self,
+        models: List[AcousticHddSentinelCNN],
+        committee_normal_bias: Optional[float] = None,
+        normal_class_index: Optional[int] = None,
+    ):
+        """
+        committee_normal_bias = None: każdy członek stosuje własny normal_logit_bias (zachowanie historyczne).
+        Liczba: biasy członków są pomijane, a jeden wspólny bias komitetu (np. dobrany cross-fit na
+        surowych logitach członków, jak scripts/cv_analyze.probs_with_bias) dodawany jest do logitu
+        'normal' każdego członka przed softmaxem i uśrednieniem. Atrybut nie jest buforem: nie trafia
+        do state_dict, po wczytaniu komitet wraca do biasów członków, dopóki nie poda się go ponownie.
+        """
         super().__init__()
         if not models:
             raise ValueError("FusedEnsemblePyTorch wymaga co najmniej jednego modelu.")
         self.models = nn.ModuleList(models)
         self.num_classes = models[0].num_classes
+        if committee_normal_bias is not None and normal_class_index is None:
+            raise ValueError("committee_normal_bias wymaga normal_class_index.")
+        self.committee_normal_bias = committee_normal_bias
+        self.normal_class_index = normal_class_index
+
+    @staticmethod
+    def _member_raw_logits(m: AcousticHddSentinelCNN, x: torch.Tensor) -> torch.Tensor:
+        """Logity członka bez jego normal_logit_bias (bias działa tylko w eval z Open-Set)."""
+        z = m(x, return_logits=True)
+        bias = float(m.normal_logit_bias.item()) if hasattr(m, "normal_logit_bias") else 0.0
+        if bias != 0.0 and not m.training and bool(m.use_open_set.item()):
+            z = z.clone()
+            z[:, int(m.normal_class_index.item())] -= bias
+        return z
+
+    def member_raw_logits(self, x: torch.Tensor) -> torch.Tensor:
+        """Surowe logity członków (N_modeli, B, C) z biasem 0: wejście do cross-fit biasu komitetu."""
+        return torch.stack([self._member_raw_logits(m, x) for m in self.models], dim=0)
 
     def forward(self, x: torch.Tensor, return_logits: bool = False) -> torch.Tensor:
-        probs = [m(x, return_logits=False) for m in self.models]
+        if self.committee_normal_bias is None:
+            probs = [m(x, return_logits=False) for m in self.models]
+        else:
+            z = self.member_raw_logits(x).clone()
+            z[:, :, self.normal_class_index] += float(self.committee_normal_bias)
+            probs = [torch.softmax(zi, dim=-1) for zi in z]
         avg_prob = torch.stack(probs, dim=0).mean(dim=0)
         if return_logits:
             if self.num_classes == 1:

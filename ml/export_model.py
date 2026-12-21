@@ -485,6 +485,7 @@ def export_pipeline(
             max_parity_samples=max_parity_samples,
             split_manifest_sha=split_manifest_sha,
             data_provenance=data_provenance,
+            bias_provenance=bias_provenance_from_checkpoint(checkpoint),
         )
         # Publikacja dopiero po pełnej weryfikacji; model_card.json jako ostatni (znacznik kompletnego zestawu).
         staged = sorted(p.name for p in staging.iterdir() if p.is_file())
@@ -521,6 +522,36 @@ def sync_android_assets(src_dir: Path, android_assets_dir: Path) -> None:
     print("✅ Synchronizacja z aplikacją mobilną Android zakończona sukcesem.")
 
 
+def bias_provenance_from_checkpoint(checkpoint: Any) -> Dict[str, Any]:
+    """Skąd pochodzi normal_logit_bias i dolna granica progów OOD (TODO: model C, bias z demo_test).
+
+    Brak pól w checkpoincie = "unknown" (nie zgadujemy: bias mógł być ustawiony ręcznie).
+    """
+    ckpt = checkpoint if isinstance(checkpoint, dict) else {}
+    floor = ckpt.get("recalibration_threshold_min", ckpt.get("ood_threshold_min"))
+    return {
+        "bias_source": str(ckpt.get("bias_source", "unknown")),
+        "bias_selected_on": str(ckpt.get("bias_selected_on", "unknown")),
+        "ood_threshold_floor": (float(floor) if floor is not None else None),
+    }
+
+
+def open_set_provenance_fields(provenance: Dict[str, Any], thresholds: List[float]) -> Dict[str, Any]:
+    """Pola proweniencji do sekcji open_set_ood karty modelu.
+
+    thresholds_at_floor = True, gdy każdy próg OOD równa się podłodze clampa: wtedy progi nie są
+    kalibracją, tylko wartością minimalną (None, gdy podłoga nieznana).
+    """
+    floor = provenance.get("ood_threshold_floor")
+    at_floor = None if floor is None else all(abs(float(t) - float(floor)) < 1e-6 for t in thresholds)
+    return {
+        "bias_source": provenance.get("bias_source", "unknown"),
+        "bias_selected_on": provenance.get("bias_selected_on", "unknown"),
+        "ood_threshold_floor": floor,
+        "thresholds_at_floor": at_floor,
+    }
+
+
 def _export_and_verify(
     model: AcousticHddSentinelCNN,
     class_names: List[str],
@@ -537,6 +568,7 @@ def _export_and_verify(
     max_parity_samples: int,
     split_manifest_sha: Optional[str],
     data_provenance: Optional[Dict[str, Any]] = None,
+    bias_provenance: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Zapisuje wszystkie artefakty do `staging` i weryfikuje je; każdy nieudany test rzuca wyjątek."""
     # 3. Przykładowy tensor wejściowy (1, 3, 128, 259) do eksportu/trace
@@ -780,6 +812,9 @@ def _export_and_verify(
             "gamma": float(model.gamma.item()),
             "thresholds": [round(float(t), 4) for t in model.fault_thresholds.tolist()],
             "normal_logit_bias": round(float(model.normal_logit_bias.item()), 4),
+            **open_set_provenance_fields(
+                bias_provenance or {}, [float(t) for t in model.fault_thresholds.tolist()]
+            ),
         },
         "quantization": {
             "method": "static_qdq",

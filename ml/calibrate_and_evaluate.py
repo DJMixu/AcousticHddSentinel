@@ -178,6 +178,10 @@ def main(argv: Optional[List[str]] = None) -> Dict[str, Any]:
     out_ckpt["normal_logit_bias"] = float(model.normal_logit_bias.item())
     out_ckpt["recalibrated_from"] = str(input_weights)
     out_ckpt["recalibration_threshold_min"] = float(threshold_min)
+    if args.target_val_fpr > 0:
+        out_ckpt["bias_source"] = "calibrate_and_evaluate:calibrate_normal_logit_bias"
+        out_ckpt["bias_selected_on"] = str((dataset_dir / "validate").resolve())
+    # Bez rekalibracji bias z checkpointu wejściowego: jego proweniencja przechodzi przez dict(ckpt).
     # Metryki val_*_post_ood z treningu dotyczą starego biasu/progów: nie przenoś ich do nowego pliku.
     for key in STALE_VAL_POST_OOD_KEYS:
         out_ckpt.pop(key, None)

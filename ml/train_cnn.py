@@ -861,6 +861,12 @@ def run_training(
     best_checkpoint["state_dict"] = model.state_dict()
     best_checkpoint["open_set_calibrated"] = True
     best_checkpoint["normal_logit_bias"] = float(model.normal_logit_bias.item())
+    # Proweniencja biasu i progów OOD (eksport przepisuje je do model_card.json).
+    best_checkpoint["bias_source"] = (
+        "train_cnn:calibrate_normal_logit_bias" if target_val_fpr > 0 else "train_cnn:none (bias 0)"
+    )
+    best_checkpoint["bias_selected_on"] = "validate" if target_val_fpr > 0 else "n/a"
+    best_checkpoint["ood_threshold_min"] = float(ood_threshold_min)
     best_checkpoint["val_loss_insample"] = float(val_loss_post)
     best_checkpoint["val_acc_insample"] = float(val_acc_post)
     best_checkpoint["val_macro_f1_insample"] = float(val_macro_f1_post)

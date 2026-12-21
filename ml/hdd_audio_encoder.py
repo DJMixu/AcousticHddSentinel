@@ -409,6 +409,7 @@ def split_files(
     seed: int = RANDOM_SEED,
     drive_map: Optional[Dict[Tuple[str, str], str]] = None,
     allow_unmapped: bool = False,
+    quota_mode: str = "floor",
 ) -> Dict[str, List[Tuple[Path, str]]]:
     """
     Dzieli zbiór na poziomie grup fizycznych nagrań źródłowych (Group Split — Zero Data Leakage).
@@ -419,7 +420,13 @@ def split_files(
     Plik spoza train-only bez wpisu w niepustej mapie to błąd (ValueError z listą wszystkich takich plików):
     klucz z nazwy pliku mógłby rozdzielić jeden fizyczny dysk między splity. allow_unmapped=True świadomie
     przywraca grupowanie takich plików po extract_recording_group_key.
+
+    quota_mode (L14): "floor" (domyślnie, dotychczasowy podział bit w bit) albo "largest_remainder":
+    kwoty grup metodą największej reszty, a klasa z mniej niż 3 grupami idzie w całości do train z ostrzeżeniem.
+    "largest_remainder" zmienia podział (włączać tylko przy pełnej regeneracji + nowej CV).
     """
+    if quota_mode not in ("floor", "largest_remainder"):
+        raise ValueError(f"quota_mode musi być 'floor' albo 'largest_remainder', otrzymano {quota_mode!r}")
     drive_map = load_drive_map() if drive_map is None else drive_map
     if drive_map and not allow_unmapped:
         unmapped = find_unmapped_files(input_dir, drive_map)
@@ -474,10 +481,16 @@ def split_files(
                 free_keys.append(k)
 
         n_groups = len(group_keys)
-        n_train = int(n_groups * ratios[0])
-        n_val = int(n_groups * ratios[1])
+        if quota_mode == "largest_remainder":
+            n_train, n_val, _ = largest_remainder_quotas(n_groups, ratios)
+            if 0 < n_groups < 3:
+                print(f"[split_files] UWAGA: klasa '{cls}' ma {n_groups} grup(y) (< 3): wszystkie do train (L14)")
+                n_train, n_val = n_groups, 0
+        else:
+            n_train = int(n_groups * ratios[0])
+            n_val = int(n_groups * ratios[1])
 
-        if n_groups >= 3:
+        if quota_mode == "floor" and n_groups >= 3:
             if (n_groups - (n_train + n_val)) == 0 and n_train > 1:
                 n_train -= 1
             if n_val == 0 and n_train > 1:
@@ -522,7 +535,24 @@ def split_files(
 SPLIT_MANIFEST_NAME = "split_manifest.json"
 
 
-def write_split_manifest(output_dir: Path, files: List[Dict], ratios, seed: int) -> Path:
+def largest_remainder_quotas(n: int, ratios) -> Tuple[int, int, int]:
+    """Kwoty (train, validate, test) sumujące się do n, metoda największej reszty (L14).
+    Przy n >= 3 każdy split dostaje co najmniej 1 grupę (kosztem największego)."""
+    raw = [n * float(r) / float(sum(ratios)) for r in ratios]
+    q = [int(x) for x in raw]
+    order = sorted(range(3), key=lambda i: (-(raw[i] - q[i]), i))
+    for i in order[: n - sum(q)]:
+        q[i] += 1
+    if n >= 3:
+        for i in range(3):
+            if q[i] == 0:
+                j = max(range(3), key=lambda k: q[k])
+                q[j] -= 1
+                q[i] += 1
+    return q[0], q[1], q[2]
+
+
+def write_split_manifest(output_dir: Path, files: List[Dict], ratios, seed: int, quota_mode: str = "floor") -> Path:
     """Audyt M5: zapisuje dataset_encoded/split_manifest.json, jedyne źródło prawdy o podziale."""
     import json
     manifest = {
@@ -532,6 +562,8 @@ def write_split_manifest(output_dir: Path, files: List[Dict], ratios, seed: int)
         "drive_map_sha256": drive_map_sha256(),
         "files": sorted(files, key=lambda f: (f["split"], f["file"])),
     }
+    if quota_mode != "floor":  # domyślny tryb nie zmienia manifestu (hash bit w bit jak dotąd)
+        manifest["quota_mode"] = quota_mode
     path = Path(output_dir) / SPLIT_MANIFEST_NAME
     path.write_text(json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8")
     return path
@@ -639,12 +671,13 @@ def encode_file_to_dir(fpath: Path, label: str, out_class_dir: Path, is_train: b
 def process_dataset(
     input_dir: Path = INPUT_DIR,
     output_dir: Path = OUTPUT_DIR,
-    ratios: Tuple[float, float, float] = SPLIT_RATIOS
+    ratios: Tuple[float, float, float] = SPLIT_RATIOS,
+    quota_mode: str = "floor",
 ):
     """Enkoduje zbiór danych do plików .npy."""
     assert_safe_output_dir(output_dir, input_dir)
     # Podział liczymy przed kasowaniem: błąd mapy dysków nie może zostawić pustego dataset_encoded/.
-    splits = split_files(input_dir, ratios)
+    splits = split_files(input_dir, ratios, quota_mode=quota_mode)
     collisions = find_output_name_collisions(splits)
     if collisions:
         raise ValueError(f"Kolizje nazw tensorów .npy (nadpisałyby się): {collisions}")
@@ -672,7 +705,7 @@ def process_dataset(
                 "group_key": resolve_group_key(fpath, label, drive_map), "n_tensors": n,
             })
 
-    write_split_manifest(output_dir, manifest_files, ratios=ratios, seed=RANDOM_SEED)
+    write_split_manifest(output_dir, manifest_files, ratios=ratios, seed=RANDOM_SEED, quota_mode=quota_mode)
 
     print("\n=== PODSUMOWANIE WYGENEROWANYCH TENSORÓW .NPY ===")
     for split_name, counts in chunk_counts.items():
@@ -689,6 +722,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Enkoder audio do tensorów .npy (ADR-001).")
     parser.add_argument("--input-dir", type=str, default=str(INPUT_DIR), help="Katalog wejściowy dataset_categorized")
     parser.add_argument("--output-dir", type=str, default=str(OUTPUT_DIR), help="Katalog wyjściowy dataset_encoded")
+    parser.add_argument("--quota-mode", choices=["floor", "largest_remainder"], default="floor",
+                        help="L14: kwoty grup; largest_remainder zmienia podział (tylko przy pełnej regeneracji + CV)")
     args = parser.parse_args()
 
-    process_dataset(input_dir=Path(args.input_dir), output_dir=Path(args.output_dir))
+    process_dataset(input_dir=Path(args.input_dir), output_dir=Path(args.output_dir), quota_mode=args.quota_mode)

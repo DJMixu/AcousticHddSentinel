@@ -23,7 +23,7 @@ sys.path.insert(0, str(PROJECT_ROOT / "ml"))
 from ml.dataset_pytorch import (  # noqa: E402
     _cap_shares, compute_recording_shares, create_pytorch_dataloaders, normal_subgroup,
 )
-from ml.hdd_audio_encoder import load_drive_map, split_files  # noqa: E402
+from ml.hdd_audio_encoder import largest_remainder_quotas, load_drive_map, split_files  # noqa: E402
 
 
 class TestNormalComposition(unittest.TestCase):
@@ -193,6 +193,44 @@ class TestDriveSplit(unittest.TestCase):
                     self.assertTrue(splits[sp], f"seed={seed}: pusty {sp}")
                 n_train = sum(1 for p, _ in splits["train"] if p.name.startswith("github_hdds_"))
                 self.assertEqual(n_train, 10)
+
+
+class TestQuotaModeL14(unittest.TestCase):
+    """L14: kwoty metodą największej reszty i klasa < 3 grup do train (tylko quota_mode='largest_remainder')."""
+
+    RATIOS = (0.68, 0.14, 0.18)
+
+    def test_largest_remainder_sums_and_min_one(self):
+        for n in range(0, 60):
+            q = largest_remainder_quotas(n, self.RATIOS)
+            self.assertEqual(sum(q), n, n)
+            if n >= 3:
+                self.assertTrue(all(x >= 1 for x in q), (n, q))
+        self.assertEqual(largest_remainder_quotas(10, self.RATIOS), (7, 1, 2))
+        self.assertEqual(largest_remainder_quotas(3, self.RATIOS), (1, 1, 1))
+
+    def _tree(self, tmp, counts):
+        root = Path(tmp) / "cat"
+        y = np.zeros(2205, dtype=np.float32)
+        for cls, n in counts.items():
+            (root / cls).mkdir(parents=True)
+            for i in range(n):
+                sf.write(str(root / cls / f"{cls} {'abcdefghijklmnop'[i] * 3} drive.wav"), y, 22050)
+        return root
+
+    def test_small_class_goes_to_train_and_floor_unchanged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._tree(tmp, {"beeping": 2, "normal": 10})
+            lr = split_files(root, seed=1, drive_map={}, quota_mode="largest_remainder")
+            beep = {sp for sp, items in lr.items() for _, c in items if c == "beeping"}
+            self.assertEqual(beep, {"train"})
+            n_norm = {sp: sum(1 for _, c in items if c == "normal") for sp, items in lr.items()}
+            self.assertEqual(n_norm, {"train": 7, "validate": 1, "test": 2})
+            a = split_files(root, seed=1, drive_map={})
+            b = split_files(root, seed=1, drive_map={}, quota_mode="floor")
+            self.assertEqual(a, b)
+            with self.assertRaises(ValueError):
+                split_files(root, seed=1, drive_map={}, quota_mode="round")
 
 
 class TestRecordingBalancedSampler(unittest.TestCase):

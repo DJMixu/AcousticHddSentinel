@@ -185,7 +185,7 @@ Kandydaci i skrypty audytu: `~/hdd_harvest_2026-12-19/` (`harvest/<agent>/`, `au
 - [x] `freesound_137209` (prawdopodobnie zakłócenia EM, Akai MPC): usunąć? *(Decyzja użytkownika 2026-12-21: usunąć; wdrożyć przy regeneracji „Integracja”.)*
 - [ ] `freesound_825619` („seamless loop”): zostawić?
 - [ ] `freesound_272341` (Ghostcodex, pakiet może zawierać kopie Northwind): sprawdzić z Northwind. *(2026-12-19: brak dopasowania do żadnego nagrania projektu, w tym Northwind: nie ma go wśród par L2 > 0.5 (M6) ani wśród 80 najlepszych par L4 (próg listy 0.34, `audit/speed_calib.tsv`). Zostaje pytanie o obróbkę artystyczną.)*
-- [ ] Commit bieżących zmian na `audit/v6-prep`.
+- [x] Commit bieżących zmian na `audit/v6-prep`. *(2026-12-21: drzewo czyste poza `docx.zip`.)*
 
 ---
 
@@ -366,7 +366,7 @@ Pełny opis (root cause, scenariusz, diff, testy): [docx/audit-ml-2026-12-16.md]
   - `normal_weight_cap` tylko dla klasy normal;
   - walidacja kształtu i NaN w `HddNpyDataset`;
   - błąd, gdy val/test ma klasę spoza train (L15).
-- [ ] **`hdd_audio_encoder.py`** (`ba3dca6`: wszystko poza L14):
+- [x] **`hdd_audio_encoder.py`** (`ba3dca6`: wszystko poza L14; 2026-12-21: L14 jako `--quota-mode largest_remainder` (domyślnie `floor`, podział bit w bit jak manifest 313/313); włączyć przy regeneracji „Integracja”, tryb zapisywany w manifeście):
   - kwoty grup przez `round` lub największą resztę; klasa z mniej niż 3 grupami → train z ostrzeżeniem (L14);
   - `sr != TARGET_SR` → `ValueError`;
   - `normalize_tensor_zscore`: `moveaxis` i `nan_to_num` jak w Javie;

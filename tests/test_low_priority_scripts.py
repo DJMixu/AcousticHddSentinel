@@ -263,17 +263,42 @@ class TestEnsemble(unittest.TestCase):
 
 
 class TestAppPipelineReports(unittest.TestCase):
-    """Raporty używają prawdziwej decyzji aplikacji (diagnose_chunk_app_parity)."""
+    """Raporty używają prawdziwej decyzji aplikacji (diagnose_chunk_app_parity).
+
+    Oczekiwania liczone niezależnie (nie przez diagnose_chunk_app_parity): strażnik DSP zastąpiony
+    przepustką, więc wynik okna zależy tylko od bramki ciszy (rawRms < 0.002 przed sourcePreGain) i progu
+    P(fault) >= 0.70 dla FAULT_PROBS (0.95, clicking).
+    """
+
+    RAW_RMS_GATE = 0.002  # DspPhysicalGuard.java:305-321, surowy RMS przed sourcePreGain/Auto-Gain
 
     @staticmethod
     def _predict(_tensor):
         return FAULT_PROBS
 
+    @staticmethod
+    def _exact_rms_noise(target_rms: float, seed: int) -> np.ndarray:
+        """Szum o zerowej średniej i dokładnie zadanym RMS (DC-removal w aplikacji go nie zmienia)."""
+        x = np.random.default_rng(seed).standard_normal(CHUNK_SAMPLES)
+        x -= x.mean()
+        x *= target_rms / np.sqrt(np.mean(x ** 2))
+        return x.astype(np.float32)
+
+    @staticmethod
+    def _passthrough_guard():
+        guard = mock.Mock()
+        guard.protect_and_sanitize_predictions.side_effect = (
+            lambda probs, *a, **k: (np.asarray(probs, dtype=np.float32).copy(), False, "")
+        )
+        return guard
+
+    def _make(self, mod, cls_name, pre_gain=1.0):
+        with mock.patch.object(mod, "onnx_predictor", return_value=self._predict):
+            return getattr(mod, cls_name)(Path("fake.onnx"), source_pre_gain=pre_gain)
+
     def _check(self, module_name, cls_name, method):
         mod = __import__(module_name)
-        with mock.patch.object(mod, "onnx_predictor", return_value=self._predict):
-            obj = getattr(mod, cls_name)(Path("fake.onnx"))
-        guard = DSPAdversarialGuard()
+        obj = self._make(mod, cls_name)
 
         # Ciche nagranie (rawRms 0.001): aplikacja je podbija (Auto-Gain), ale bramka ciszy działa na
         # surowym RMS przed wzmocnieniem, więc okno nie może być awarią.
@@ -283,13 +308,38 @@ class TestAppPipelineReports(unittest.TestCase):
         self.assertEqual(res["dsp_pred_class"], "normal")
         self.assertTrue(res["raw_is_fault"])
 
-        loud = _noise(3.0, 12, amp=0.05)
-        res = getattr(obj, method)(loud)
-        ref = diagnose_chunk_app_parity(loud, self._predict, guard=guard)
-        self.assertEqual(res["dsp_is_fault"], ref["is_fault_window"])
-        self.assertEqual(res["dsp_pred_class"], ref["dominant_class"])
-        np.testing.assert_allclose(res["dsp_probs"], [ref["sanitized_probabilities"][c] for c in CLASSES])
-        return obj
+        # Granica bramki rawRms tuż poniżej / tuż powyżej 0.002, z sourcePreGain 1.0 (Auto-Gain podbija
+        # oba do ~0.025) i 4.0 (RAW_MIC: po wzmocnieniu RMS ~0.008, więc bramka działa tylko na surowym RMS).
+        for pre_gain in (1.0, 4.0):
+            obj = self._make(mod, cls_name, pre_gain=pre_gain)
+            obj.guard = self._passthrough_guard()
+            for target in (0.0019, 0.0021):
+                with self.subTest(pre_gain=pre_gain, raw_rms=target):
+                    x = self._exact_rms_noise(target, seed=int(target * 1e5))
+                    expected_gate = float(np.sqrt(np.mean(x.astype(np.float64) ** 2))) < self.RAW_RMS_GATE
+                    self.assertEqual(expected_gate, target < self.RAW_RMS_GATE)
+                    res = getattr(obj, method)(x)
+                    self.assertAlmostEqual(res["rms"], target, places=6)
+                    self.assertTrue(res["raw_is_fault"])
+                    if "silence_gate" in res:  # simulate_full_pipeline nie eksportuje tego pola
+                        self.assertEqual(res["silence_gate"], expected_gate)
+                    if expected_gate:
+                        np.testing.assert_array_equal(res["dsp_probs"], [0.0, 0.0, 1.0, 0.0])
+                        self.assertFalse(res["dsp_is_fault"])
+                        self.assertEqual(res["dsp_pred_class"], "normal")
+                        self.assertIn("Silence gate", res["guard_reason"])
+                    else:
+                        np.testing.assert_allclose(res["dsp_probs"], FAULT_PROBS, atol=1e-6)
+                        self.assertTrue(res["dsp_is_fault"])
+                        self.assertEqual(res["dsp_pred_class"], "clicking")
+            # Strażnik wołany tylko dla okien ponad bramką, na próbkach po wzmocnieniu z surowymi obok.
+            calls = obj.guard.protect_and_sanitize_predictions.call_args_list
+            self.assertEqual(len(calls), 1)
+            kw = calls[0].kwargs
+            raw = kw["pre_boost_waveform"]
+            self.assertAlmostEqual(float(np.sqrt(np.mean(np.asarray(raw, np.float64) ** 2))), 0.0021, places=6)
+            self.assertGreater(float(np.sqrt(np.mean(np.asarray(kw["waveform"], np.float64) ** 2))), 0.005)
+        return self._make(mod, cls_name)
 
     def test_evaluate_app_pipeline_uses_app_parity(self):
         self._check("evaluate_app_pipeline_on_dataset", "AppPipelineTester", "evaluate_chunk")
@@ -298,6 +348,72 @@ class TestAppPipelineReports(unittest.TestCase):
         sim = self._check("simulate_full_pipeline_dataset", "FullPipelineSimulator", "process_and_classify_chunk")
         session = sim.simulate_session_recording(_noise(9.0, 13, amp=0.001), max_windows=5)
         self.assertFalse(session["is_final_dsp_fault"])
+
+
+class TestSpeechVadBoundary(unittest.TestCase):
+    """Odrzucenie źródła freesound z mową: speech_pct > 5.0 (ostro), 5.0 dokładnie zostaje."""
+
+    def test_vad_5_percent_boundary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            vad = Path(tmp) / "speech_vad_results.json"
+            vad.write_text(json.dumps({
+                "401": {"file": "freesound_401_a.wav", "speech_pct": 4.9},
+                "402": {"file": "freesound_402_b.wav", "speech_pct": 5.0},
+                "403": {"file": "freesound_403_c.wav", "speech_pct": 5.1},
+                "404": {"file": "freesound_404_d.wav", "speech_pct": "5.01"},
+                "405": {"file": "freesound_405_e.wav"},
+            }), encoding="utf-8")
+            self.assertEqual(load_speech_rejected_ids(vad), {"freesound:403", "freesound:404"})
+            self.assertEqual(load_speech_rejected_ids(vad, max_speech_pct=4.95),
+                             {"freesound:402", "freesound:403", "freesound:404"})
+
+
+class TestAmbientHoldoutHygiene(unittest.TestCase):
+    """Holdout „PC ambient”: wszystkie rozszerzenia audio i wykluczenie duplikatów MD5 z train."""
+
+    def test_glob_all_extensions_and_md5_exclusion(self):
+        import evaluate_app_pipeline_on_dataset as ev
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            hold, train = tmp / "holdout", tmp / "train"
+            hold.mkdir()
+            train.mkdir()
+            sr = TARGET_SR
+            sf.write(hold / "oe_pc_fan_a.wav", _noise(1.0, 1), sr)
+            sf.write(hold / "oe_pc_fan_b.ogg", _noise(1.0, 2), sr)
+            sf.write(hold / "oe_pc_fan_c.flac", _noise(1.0, 3), sr)
+            (hold / "oe_pc_fan_notes.txt").write_text("x")
+            sf.write(hold / "other.wav", _noise(1.0, 4), sr)
+            # Kopia bajtowa pliku holdoutu pod inną nazwą w train.
+            (train / "renamed.wav").write_bytes((hold / "oe_pc_fan_a.wav").read_bytes())
+            sf.write(train / "unrelated.wav", _noise(1.0, 5), sr)
+
+            found = ev.glob_audio(hold, "oe_pc_fan*")
+            self.assertEqual([p.name for p in found],
+                             ["oe_pc_fan_a.wav", "oe_pc_fan_b.ogg", "oe_pc_fan_c.flac"])
+            self.assertEqual(ev.glob_audio(tmp / "missing"), [])
+
+            kept, excluded = ev.exclude_training_duplicates(
+                found, [train / "renamed.wav", train / "unrelated.wav", train / "gone.wav"])
+            self.assertEqual([p.name for p in excluded], ["oe_pc_fan_a.wav"])
+            self.assertEqual([p.name for p in kept], ["oe_pc_fan_b.ogg", "oe_pc_fan_c.flac"])
+
+    def test_real_oe_pc_fan_sources_are_training_duplicates(self):
+        import evaluate_app_pipeline_on_dataset as ev
+        hold = ev.glob_audio(PROJECT_ROOT / "data" / "raw" / "outliers_oe", "oe_pc_fan*")
+        train = ev.glob_audio(PROJECT_ROOT / "dataset_categorized" / "normal", "oe_pc_fan*")
+        if not hold or not train:
+            self.skipTest("brak data/raw/outliers_oe lub dataset_categorized/normal")
+        kept, excluded = ev.exclude_training_duplicates(hold, train)
+        self.assertEqual(len(excluded), len(hold))
+        self.assertEqual(kept, [])
+
+    def test_ambient_ogg_files_are_globbed(self):
+        import evaluate_app_pipeline_on_dataset as ev
+        amb = PROJECT_ROOT / "data" / "raw" / "computer_ambient"
+        if not any(amb.glob("*.ogg")):
+            self.skipTest("brak plików .ogg w computer_ambient")
+        self.assertTrue(any(p.suffix == ".ogg" for p in ev.glob_audio(amb)))
 
 
 if __name__ == "__main__":

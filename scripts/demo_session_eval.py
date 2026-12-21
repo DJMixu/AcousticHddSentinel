@@ -6,7 +6,9 @@ Session = up to 5 windows of 3 s with 1.5 s hop (MainViewModel), fault if >= 2 f
 Non-fault verdict approximates computeFinalVerdict: 'normal' if RPM seen (and not all silence) or
 (probNormal >= 0.55 and entropy <= 0.78 and ambient-OOD windows < half), else 'ambient'.
 
-Input list: TSV/CSV with columns path,label (label in {fault, healthy, ambient}) [,group].
+Input list: TSV/CSV with columns path,label (label in {fault, healthy, ambient}) [,group] [,drive_id].
+Without drive_id, the drive is looked up in data/recording_drive_map.csv by class/filename; per-drive
+rates weight each physical drive equally.
 """
 import argparse, csv, json, os, sys
 from concurrent.futures import ProcessPoolExecutor
@@ -16,45 +18,52 @@ import numpy as np
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
+from ml.dsp_adversarial_guard import DSPAdversarialGuard  # noqa: E402
+from ml.playback_augment import speaker_chain  # noqa: E402
+
 SR = 22050
 WIN = int(3.0 * SR)
 HOP = int(1.5 * SR)
-OOD_KEYS = ("fan", "wentyl", "traffic", "ruch", "coil", "metronom", "silence", "cisza", "purifier", "aerodyn")
+# AudioRecorder: default raw mode (AudioPreferences.DEFAULT_RAW_AUDIO_MODE=true) opens VOICE_RECOGNITION first
+# -> sourcePreGain = DspConstants.RAW_MIC_HARDWARE_PREGAIN (4.0); UNPROCESSED would give 8.0, non-raw mode 1.0.
+DEFAULT_SOURCE_PRE_GAIN = 4.0
+DRIVE_MAP = os.path.join(ROOT, "data", "recording_drive_map.csv")
 
 
-def speaker_chain(y, rng, strength=1.0):
-    """Laptop speaker + room + phone mic. Deterministic given rng."""
-    from scipy.signal import butter, sosfilt, fftconvolve
-    hp = rng.uniform(120, 250) * strength + 20 * (1 - strength)
-    sos = butter(4, hp, btype="highpass", fs=SR, output="sos")
-    y = sosfilt(sos, y)
-    lp = rng.uniform(6500, 10000)
-    y = sosfilt(butter(4, lp, btype="lowpass", fs=SR, output="sos"), y)
-    # speaker resonance bump 600-3000 Hz
-    f0 = rng.uniform(600, 3000)
-    sos = butter(2, [f0 / 1.4, f0 * 1.4], btype="bandpass", fs=SR, output="sos")
-    y = y + rng.uniform(0.2, 0.8) * strength * sosfilt(sos, y)
-    # soft clipping of cheap speaker
-    drive = rng.uniform(1.0, 3.0)
-    y = np.tanh(drive * y / (np.max(np.abs(y)) + 1e-9)) / np.tanh(drive)
-    # room
-    rt60 = rng.uniform(0.15, 0.5)
-    n = int(rt60 * SR)
-    ir = rng.standard_normal(n) * np.exp(-6.9 * np.arange(n) / n)
-    ir[0] = 1.0 / max(rng.uniform(0.3, 1.0), 1e-3)
-    y = fftconvolve(y, ir)[: len(y)]
-    # mic noise
-    y = y / (np.sqrt(np.mean(y ** 2)) + 1e-12) * rng.uniform(0.01, 0.08)
-    snr_db = rng.uniform(20, 40)
-    y = y + rng.standard_normal(len(y)) * np.sqrt(np.mean(y ** 2)) * 10 ** (-snr_db / 20)
-    return y.astype(np.float32)
+class _FlagGuard(DSPAdversarialGuard):
+    """DSPAdversarialGuard that records the per-window OOD detector flags (DspPhysicalGuard.SanitizationResult
+    isAerodynamicFanOrPurifier / isCityTrafficNoise / isCoilWhine / isPeriodicMetronome), which the app counts
+    as ambient-OOD windows in MainViewModel.java:299-305 (together with isSilenceGate)."""
+
+    def protect_and_sanitize_predictions(self, *args, **kwargs):
+        self.flags = {"fan": False, "city": False, "coil": False, "metronome": False}
+        return super().protect_and_sanitize_predictions(*args, **kwargs)
+
+    def _rec(self, key, res):
+        if hasattr(self, "flags"):
+            self.flags[key] = bool(res[0])
+        return res
+
+    def is_aerodynamic_fan(self, *a, **k):
+        return self._rec("fan", super().is_aerodynamic_fan(*a, **k))
+
+    def is_city_traffic_noise(self, *a, **k):
+        return self._rec("city", super().is_city_traffic_noise(*a, **k))
+
+    def is_coil_whine(self, *a, **k):
+        return self._rec("coil", super().is_coil_whine(*a, **k))
+
+    def is_periodic_metronome(self, *a, **k):
+        return self._rec("metronome", super().is_periodic_metronome(*a, **k))
 
 
 _PRED = None
+_GUARD = None
 
 
 def _init(model_path):
-    global _PRED
+    global _PRED, _GUARD
+    _GUARD = _FlagGuard()
     if model_path.endswith(".pt"):
         import torch
         torch.set_num_threads(1)
@@ -76,9 +85,9 @@ def _entropy(p):
 
 
 def eval_file(args):
-    path, label, chain, seed, start_frac = args
+    path, label, chain, seed, start_frac, pre_gain = args
     import librosa
-    from ml.app_parity import diagnose_chunk_app_parity
+    from ml.app_parity import EARLY_STOP_NONE, diagnose_chunk_app_parity, early_stop_reason
     try:
         y, _ = librosa.load(path, sr=SR, mono=True)
     except Exception as e:  # noqa
@@ -93,7 +102,7 @@ def eval_file(args):
         seg = np.concatenate([seg, np.zeros(need - len(seg), dtype=seg.dtype)])
     if chain:
         rng = np.random.default_rng(seed)
-        seg = speaker_chain(seg, rng)
+        seg = speaker_chain(seg, SR, rng)
     else:
         # recorder-level normalisation like a phone at a sane distance
         seg = (seg / (np.sqrt(np.mean(seg ** 2)) + 1e-12) * 0.03).astype(np.float32)
@@ -103,22 +112,25 @@ def eval_file(args):
         a = i * HOP
         if a + WIN > len(seg):
             break
-        w = diagnose_chunk_app_parity(seg[a:a + WIN], _PRED)
+        _GUARD.flags = {"fan": False, "city": False, "coil": False, "metronome": False}
+        w = diagnose_chunk_app_parity(seg[a:a + WIN], _PRED, source_pre_gain=pre_gain, guard=_GUARD)
+        w["ood_flags"] = dict(_GUARD.flags)
+        # MainViewModel.java:299-305: fan/purifier, city traffic, coil whine, metronome or silence gate
+        w["is_ood"] = bool(w["silence_gate"] or any(w["ood_flags"].values()))
         wins.append(w)
         # MainViewModel.onWindowReady early stopping (:351-372), audit H1
-        f = w["is_fault_window"]
+        f = bool(w["is_fault_window"])
         n_fault += f
         conf = w["sanitized_probabilities"]["normal"]
-        if n_fault >= 2:
-            break
-        if not f and w["has_rotation"] and conf >= 0.80:
-            break
-        if len(wins) >= 3 and not f and not wins[-2]["is_fault_window"] and not wins[-3]["is_fault_window"] and conf >= 0.70:
+        reason = early_stop_reason(n_fault, f, bool(w["has_rotation"]), conf, len(wins),
+                                   len(wins) >= 2 and bool(wins[-2]["is_fault_window"]),
+                                   len(wins) >= 3 and bool(wins[-3]["is_fault_window"]))
+        if reason != EARLY_STOP_NONE:
             break
     is_fault = n_fault >= 2  # 1-window rule only applies to a manual short stop, never simulated here
     avg = np.mean([[w["sanitized_probabilities"][k] for k in ("beeping", "clicking", "normal", "scratching")] for w in wins], 0)
     rpm = any(w["has_rotation"] for w in wins)
-    ood = sum(1 for w in wins if w["guard_triggered"] and any(k in (w["guard_reason"] or "").lower() for k in OOD_KEYS))
+    ood = sum(1 for w in wins if w["is_ood"])
     allsil = all(w["silence_gate"] for w in wins)
     if is_fault:
         verdict = "fault"
@@ -143,6 +155,7 @@ def eval_file(args):
         "win_rotation": [bool(w["has_rotation"]) for w in wins],
         "win_normal": [round(float(w["sanitized_probabilities"]["normal"]), 4) for w in wins],
         "win_is_fault": [bool(w["is_fault_window"]) for w in wins],
+        "win_ood_flags": [w["ood_flags"] for w in wins],
     }
 
 
@@ -154,26 +167,73 @@ def main():
     ap.add_argument("--sessions", type=int, default=1, help="sessions per file (different start offsets / chain seeds)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--workers", type=int, default=14)
+    ap.add_argument("--source-pre-gain", type=float, default=DEFAULT_SOURCE_PRE_GAIN,
+                    help="AudioRecorder sourcePreGain (app default 4.0 = raw mode on VOICE_RECOGNITION/MIC; 8.0 UNPROCESSED; 1.0 raw mode off)")
+    ap.add_argument("--drive-map", default=DRIVE_MAP, help="CSV with plik,drive_id for per-drive aggregation")
     a = ap.parse_args()
     rows = list(csv.DictReader(open(a.list), delimiter="\t" if a.list.endswith(".tsv") else ","))
     jobs = []
     for i, r in enumerate(rows):
         for s in range(a.sessions):
             frac = 0.5 if a.sessions == 1 else (s + 0.5) / a.sessions
-            jobs.append((r["path"], r["label"], a.chain, 1000 * i + s, frac))
+            jobs.append((r["path"], r["label"], a.chain, 1000 * i + s, frac, a.source_pre_gain))
     with ProcessPoolExecutor(a.workers, initializer=_init, initargs=(a.onnx,)) as ex:
         res = list(ex.map(eval_file, jobs, chunksize=4))
+    dmap = load_drive_map(a.drive_map)
+    drive_of = {r["path"]: (r.get("drive_id") or "").strip() or lookup_drive(r["path"], dmap) for r in rows}
+    for r in res:
+        r["drive_id"] = drive_of.get(r["path"])
     with open(a.out, "w") as f:
         for r in res:
             f.write(json.dumps(r, ensure_ascii=False) + "\n")
     ok = [r for r in res if "error" not in r]
-    print(f"{len(ok)} sessions ({len(res) - len(ok)} errors), chain={a.chain}, onnx={os.path.basename(a.onnx)}")
+    print(f"{len(ok)} sessions ({len(res) - len(ok)} errors), chain={a.chain}, onnx={os.path.basename(a.onnx)}, "
+          f"source_pre_gain={a.source_pre_gain}")
     for lab in ("fault", "healthy", "ambient"):
         rr = [r for r in ok if r["label"] == lab]
         if not rr:
             continue
         c = {v: sum(r["verdict"] == v for r in rr) for v in ("fault", "normal", "ambient")}
         print(f"  {lab:8s} n={len(rr):4d}  -> fault {c['fault']/len(rr):6.1%}  normal {c['normal']/len(rr):6.1%}  ambient {c['ambient']/len(rr):6.1%}")
+    print_per_drive(ok)
+
+
+def load_drive_map(path):
+    """recording_drive_map.csv: plik (class/filename relative to dataset_categorized) -> drive_id."""
+    if not path or not os.path.exists(path):
+        return {}
+    with open(path, newline="") as f:
+        return {os.path.normpath(r["plik"]): r["drive_id"].strip()
+                for r in csv.DictReader(f) if r.get("plik") and (r.get("drive_id") or "").strip()}
+
+
+def lookup_drive(path, dmap):
+    """drive_id for a recording path by matching its trailing class/filename (or filename) against the map."""
+    if not dmap:
+        return None
+    parts = os.path.normpath(path).split(os.sep)
+    for k in (os.path.join(*parts[-2:]) if len(parts) >= 2 else None, parts[-1]):
+        if k and k in dmap:
+            return dmap[k]
+    base = parts[-1]
+    hits = {d for key, d in dmap.items() if os.path.basename(key) == base}
+    return hits.pop() if len(hits) == 1 else None
+
+
+def print_per_drive(ok):
+    """Equal weight per physical drive (CV protocol, AGENTS.md section 5); sessions without a drive id
+    (demo clips, ambient) count as their own drive keyed by path."""
+    known = sum(1 for r in ok if r.get("drive_id"))
+    print(f"per-drive (equal weight per drive; drive id known for {known}/{len(ok)} sessions, others keyed by file):")
+    for lab in ("fault", "healthy", "ambient"):
+        by = {}
+        for r in ok:
+            if r["label"] == lab:
+                by.setdefault(r.get("drive_id") or "file:" + r["path"], []).append(r["verdict"])
+        if not by:
+            continue
+        frac = {v: float(np.mean([np.mean([x == v for x in vs]) for vs in by.values()])) for v in ("fault", "normal", "ambient")}
+        print(f"  {lab:8s} drives={len(by):4d}  -> fault {frac['fault']:6.1%}  normal {frac['normal']:6.1%}  ambient {frac['ambient']:6.1%}")
 
 
 if __name__ == "__main__":

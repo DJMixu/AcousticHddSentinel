@@ -21,14 +21,22 @@ H, W = 128, 259
 
 
 def make_files(root: Path, n: int):
+    """Losowe tensory channel-last (H, W, 3): transpozycja, odbicie lub zamiana kanałów zmienia zawartość."""
+    rng = np.random.default_rng(1234)
     files, labels = [], []
     for i in range(n):
-        x = np.full((H, W, 3), float(i + 1), dtype=np.float32)  # wartość = numer próbki, łatwo rozpoznać
+        x = rng.standard_normal((H, W, 3)).astype(np.float32) + float(i + 1)
         p = root / f"rec{i}_chunk000.npy"
         np.save(p, x)
         files.append(p)
         labels.append(i % 4)
     return files, labels
+
+
+def p_edge_masked(max_len: int, size: int, n_masks: int) -> float:
+    """P(ostatni / pierwszy indeks w paśmie) przy długości ~ U{0..max_len} i starcie ~ U{0..size-len}."""
+    p1 = sum(1.0 / (max_len + 1) / (size - L + 1) for L in range(1, max_len + 1) if L < size)
+    return 1.0 - (1.0 - p1) ** n_masks
 
 
 def mask_stats(x: torch.Tensor):
@@ -74,10 +82,19 @@ class TestGpuResidentLoader(unittest.TestCase):
 
     def test_same_sample_order_as_dataloader(self):
         for weighted in (True, False):
-            ref = [(x[:, 0, 0, 0].tolist(), y.tolist()) for x, y in self._loader(weighted=weighted)]
-            res = [(x[:, 0, 0, 0].tolist(), y.tolist())
-                   for x, y in GpuResidentLoader(self._loader(weighted=weighted), "cpu", seed=1)]
-            self.assertEqual(ref, res, f"weighted={weighted}")
+            ref = list(self._loader(weighted=weighted))
+            res = list(GpuResidentLoader(self._loader(weighted=weighted), "cpu", seed=1))
+            self.assertEqual(len(ref), len(res))
+            for (xr, yr), (xg, yg) in zip(ref, res):
+                # Pełne tensory, nie tylko [0, 0, 0]: łapie transpozycję, odbicie i zamianę kanałów.
+                self.assertTrue(torch.equal(xr, xg), f"weighted={weighted}")
+                self.assertTrue(torch.equal(yr, yg), f"weighted={weighted}")
+
+    def test_loaded_tensor_is_channel_first_of_file(self):
+        gl = GpuResidentLoader(self._loader(weighted=False), "cpu", seed=1)
+        for i, p in enumerate(self.files):
+            expected = torch.from_numpy(np.transpose(np.load(p), (2, 0, 1)).copy())
+            self.assertTrue(torch.equal(gl.x[i], expected), str(p))
 
     def test_len_and_drop_last(self):
         for drop_last in (False, True):
@@ -88,19 +105,35 @@ class TestGpuResidentLoader(unittest.TestCase):
             self.assertEqual([x.shape[0] for x, _ in gl], [x.shape[0] for x, _ in dl])
 
     def test_no_augment_returns_exact_tensors(self):
+        ref = list(self._loader(augment=False))
         gl = GpuResidentLoader(self._loader(augment=False), "cpu", seed=1)
-        for x, y in gl:
-            vals = x[:, 0, 0, 0]
-            self.assertTrue(torch.equal(x, vals[:, None, None, None].expand_as(x)))
+        for (xr, _), (xg, _) in zip(ref, gl):
+            self.assertTrue(torch.equal(xr, xg))
 
     def test_augment_flag_read_at_iteration(self):
         """Kalibracja OOD przełącza dataset.augment; loader ma to uszanować bez przebudowy."""
+        ref_x, _ = next(iter(self._loader(augment=False)))
         loader = self._loader(augment=True)
         gl = GpuResidentLoader(loader, "cpu", seed=1)
         loader.dataset.augment = False
         x, _ = next(iter(gl))
-        vals = x[:, 0, 0, 0]
-        self.assertTrue(torch.equal(x, vals[:, None, None, None].expand_as(x)))
+        self.assertTrue(torch.equal(x, ref_x))
+
+    def test_augmentation_changes_data(self):
+        """Przy augment=True batch różni się od surowych tensorów (maski, szum, gain), a etykiety nie."""
+        ref = list(self._loader(augment=False))
+        gl = GpuResidentLoader(self._loader(augment=True), "cpu", seed=1)
+        n_batches = 0
+        for (xr, yr), (xa, ya) in zip(ref, gl):
+            n_batches += 1
+            self.assertEqual(xa.shape, xr.shape)
+            self.assertTrue(torch.equal(ya, yr))
+            diff = (xa - xr).abs()
+            # Szum dotyka każdej próbki; gain/maski zmieniają wartości wyraźnie.
+            for i in range(xa.shape[0]):
+                self.assertGreater(diff[i].mean().item(), 1e-3)
+            self.assertGreater(diff.max().item(), 0.5)
+        self.assertEqual(n_batches, len(ref))
 
     def test_attributes_like_dataloader(self):
         loader = self._loader()
@@ -154,6 +187,37 @@ class TestSpecAugmentBatch(unittest.TestCase):
         # Brak maski (długość 0 w obu losowaniach) w podobnym odsetku próbek.
         self.assertAlmostEqual((r_ref == 0).float().mean().item(), (r_new == 0).float().mean().item(), delta=0.02)
 
+    def test_mask_covers_edges_per_position(self):
+        """Częstość maskowania per pozycja: pierwszy i ostatni wiersz/kolumna osiągalne jak w rozkładzie analitycznym."""
+        n = 4000
+        g = torch.Generator().manual_seed(11)
+        out = spec_augment_batch(torch.ones((n, 1, H, W)), **self.P, noise_std=0.0, gain_range=None, generator=g)
+        zero = out[:, 0] == 0
+        row_freq = zero.all(dim=2).float().mean(dim=0)  # (H,)
+        col_freq = zero.all(dim=1).float().mean(dim=0)  # (W,)
+        p_row = p_edge_masked(12, H, 2)
+        p_col = p_edge_masked(24, W, 2)
+        for name, freq, p in (("row", row_freq, p_row), ("col", col_freq, p_col)):
+            for idx in (0, -1):
+                self.assertAlmostEqual(freq[idx].item(), p, delta=0.45 * p, msg=f"{name}[{idx}]")
+            # Symetria: krawędzie maskowane podobnie często.
+            self.assertAlmostEqual(freq[0].item(), freq[-1].item(), delta=0.6 * p, msg=name)
+            # Każda pozycja może zostać zamaskowana.
+            self.assertTrue(bool((freq > 0).all()), f"{name}: pozycje nigdy nie maskowane")
+
+    def test_noise_applied_after_mask(self):
+        """Szum po masce: zamaskowane pasma mają szum o std ~ noise_std, a nie dokładne zera."""
+        g = torch.Generator().manual_seed(4)
+        x = torch.full((300, 3, H, W), 5.0)
+        out = spec_augment_batch(x, max_freq_mask=12, max_time_mask=0, num_freq_masks=2, num_time_masks=0,
+                                 noise_std=0.015, gain_range=None, generator=g)
+        masked_rows = (out[:, 0].abs() < 1.0).all(dim=2)  # (B, H)
+        self.assertGreater(int(masked_rows.sum()), 100)
+        vals = out[:, 0][masked_rows]  # (N, W)
+        self.assertFalse(bool((vals == 0).all()), "maskowanie po szumie: pasma są dokładnie zerowe")
+        self.assertAlmostEqual(vals.std().item(), 0.015, delta=0.001)
+        self.assertAlmostEqual(vals.mean().item(), 0.0, delta=0.001)
+
     def test_noise_and_gain(self):
         g = torch.Generator().manual_seed(0)
         x = torch.zeros((2000, 3, 8, 8))
@@ -188,11 +252,13 @@ class TestOnGpu(unittest.TestCase):
                                           generator=torch.Generator().manual_seed(9))
                 return DataLoader(ds, batch_size=4, sampler=s)
 
-            ref = [x[:, 0, 0, 0].tolist() for x, _ in loader()]
+            ref = [x for x, _ in loader()]
             gl = make_gpu_resident(loader(), "cuda:0", seed=1)
             self.assertIsInstance(gl, GpuResidentLoader)
-            res = [x[:, 0, 0, 0].cpu().tolist() for x, _ in gl]
-            self.assertEqual(ref, res)
+            res = [x.cpu() for x, _ in gl]
+            self.assertEqual(len(ref), len(res))
+            for a, b in zip(ref, res):
+                self.assertTrue(torch.equal(a, b))
             xb, _ = next(iter(gl))
             self.assertEqual(xb.device.type, "cuda")
 

@@ -19,6 +19,7 @@ import time
 import math
 import random
 import argparse
+import subprocess
 from pathlib import Path
 from typing import Dict, List, Tuple, Optional
 
@@ -40,7 +41,13 @@ if str(current_dir) not in sys.path:
     sys.path.insert(0, str(current_dir))
 
 from model_cnn import build_hdd_cnn_model, AcousticHddSentinelCNN, INPUT_SHAPE
-from dataset_pytorch import resolve_dataset_dir, create_pytorch_dataloaders, calibrate_open_set_prototypes, make_gpu_resident
+from dataset_pytorch import (
+    resolve_dataset_dir,
+    create_pytorch_dataloaders,
+    calibrate_open_set_prototypes,
+    make_gpu_resident,
+    extract_recording_key_from_npy,
+)
 from hdd_audio_encoder import SPLIT_MANIFEST_NAME, split_manifest_sha256
 from torch.utils.data import DataLoader
 
@@ -437,6 +444,131 @@ def seed_everything(seed: int) -> None:
         torch.backends.cudnn.benchmark = False
 
 
+def get_git_provenance(repo_dir: Optional[Path] = None) -> Dict[str, object]:
+    """
+    Commit i stan drzewa roboczego git dla proweniencji checkpointu. Brak gita, brak repozytorium
+    albo błąd wywołania dają {"git_commit": None, "git_dirty": None} zamiast wyjątku.
+    """
+    cwd = str(repo_dir or PROJECT_ROOT)
+    try:
+        commit = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=cwd, capture_output=True, text=True, timeout=10, check=True
+        ).stdout.strip()
+        status = subprocess.run(
+            ["git", "status", "--porcelain", "--untracked-files=no"],
+            cwd=cwd, capture_output=True, text=True, timeout=30, check=True,
+        ).stdout
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return {"git_commit": None, "git_dirty": None}
+    return {"git_commit": commit or None, "git_dirty": bool(status.strip())}
+
+
+def enable_deterministic_mode(seed: int) -> None:
+    """
+    Opcjonalny tryb deterministyczny (--deterministic): ziarna RNG + torch.use_deterministic_algorithms
+    z warn_only=True (operacje bez deterministycznej implementacji ostrzegają zamiast przerywać trening).
+    """
+    os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+    seed_everything(seed)
+    torch.use_deterministic_algorithms(True, warn_only=True)
+
+
+def split_decay_params(named_params) -> Tuple[List[torch.nn.Parameter], List[torch.nn.Parameter]]:
+    """
+    Podział parametrów na (z weight decay, bez weight decay). Bez decay: parametry 1-D i skalarne
+    (biasy, wagi BatchNorm/LayerNorm). Pomija parametry z requires_grad=False.
+    """
+    decay, no_decay = [], []
+    for _name, p in named_params:
+        if not p.requires_grad:
+            continue
+        (no_decay if p.ndim <= 1 else decay).append(p)
+    return decay, no_decay
+
+
+def build_optimizer(
+    model: nn.Module,
+    lr: float,
+    weight_decay: float,
+    use_smpc: bool,
+    smpc_proto_lr_mult: float = 0.5,
+    no_decay_norm_bias: bool = False,
+) -> torch.optim.Optimizer:
+    """
+    AdamW zgodny z dotychczasowym przepisem. no_decay_norm_bias=True (flaga --no-decay-norm-bias)
+    zdejmuje weight decay z biasów i wag BatchNorm; domyślnie False, więc przepis v5 się nie zmienia.
+    """
+    if use_smpc:
+        backbone_named = [
+            (name, p) for name, p in model.named_parameters()
+            if p.requires_grad and name != "smpc_prototypes"
+        ]
+        proto_group = {"params": [model.smpc_prototypes], "lr": lr * smpc_proto_lr_mult, "weight_decay": 0.0}
+        if no_decay_norm_bias:
+            decay, no_decay = split_decay_params(backbone_named)
+            groups = [{"params": decay, "lr": lr, "weight_decay": weight_decay}]
+            if no_decay:
+                groups.append({"params": no_decay, "lr": lr, "weight_decay": 0.0})
+            return torch.optim.AdamW(groups + [proto_group])
+        return torch.optim.AdamW([
+            {"params": [p for _, p in backbone_named], "lr": lr, "weight_decay": weight_decay},
+            proto_group,
+        ])
+    if no_decay_norm_bias:
+        decay, no_decay = split_decay_params(model.named_parameters())
+        groups = [{"params": decay, "weight_decay": weight_decay}]
+        if no_decay:
+            groups.append({"params": no_decay, "weight_decay": 0.0})
+        return torch.optim.AdamW(groups, lr=lr)
+    return torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+
+
+def _jsonable_hparam(value):
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, dict):
+        return {str(k): _jsonable_hparam(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_jsonable_hparam(v) for v in value]
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    return str(value)
+
+
+def hparams_from_call_args(call_args: Dict[str, object]) -> Dict[str, object]:
+    """hparams z faktycznych argumentów run_training (gdy wywołano z kodu, np. train_ensemble)."""
+    return {k: _jsonable_hparam(v) for k, v in call_args.items() if k != "hparams"}
+
+
+def check_bias_calibration_feasible(
+    val_dataset,
+    classes: List[str],
+    target_val_fpr: float,
+    min_bias_recordings: int,
+) -> Optional[int]:
+    """
+    Fail-fast przed epoką 1: kalibracja biasu 'normal' (krok 5.5/6) wymaga co najmniej
+    min_bias_recordings nagrań 'normal' w validate. Liczy nagrania tą samą funkcją grupującą
+    (extract_recording_key_from_npy) co calibrate_normal_logit_bias. Zwraca liczbę nagrań albo None,
+    gdy kalibracja biasu jest wyłączona; przy zbyt małej liczbie rzuca ValueError.
+    """
+    if target_val_fpr is None or target_val_fpr <= 0 or min_bias_recordings <= 0 or "normal" not in classes:
+        return None
+    normal_idx = classes.index("normal")
+    n_rec = len({
+        extract_recording_key_from_npy(Path(p))
+        for p, y in zip(val_dataset.file_paths, val_dataset.labels) if int(y) == normal_idx
+    })
+    if n_rec < min_bias_recordings:
+        raise ValueError(
+            f"Za mało nagrań 'normal' w validate do kalibracji biasu: {n_rec} < --min-bias-recordings "
+            f"{min_bias_recordings} (przy --target-val-fpr {target_val_fpr}). Trening przerwany przed epoką 1. "
+            f"Uruchom z --target-val-fpr 0 (bez kalibracji biasu na validate) albo użyj kalibracji "
+            f"out-of-fold (scripts/cross_validate.py)."
+        )
+    return n_rec
+
+
 def run_training(
     dataset_dir: Path,
     output_dir: Path,
@@ -472,7 +604,14 @@ def run_training(
     min_bias_recordings: int = 0,
     save_test_logits: bool = False,
     gpu_resident: bool = True,
+    deterministic: bool = False,
+    no_decay_norm_bias: bool = False,
 ):
+    # Snapshot argumentów wywołania przed utworzeniem innych zmiennych lokalnych.
+    call_args = dict(locals())
+    if not hparams:
+        hparams = hparams_from_call_args(call_args)
+    provenance = get_git_provenance()
     # Audyt M2: odmowa nadpisania istniejącego modelu (np. produkcyjnego v5) jeszcze przed epoką 1.
     best_model_path = Path(output_dir) / "best_hdd_cnn_model.pt"
     if best_model_path.exists() and not overwrite:
@@ -480,6 +619,9 @@ def run_training(
             f"{best_model_path} już istnieje. Wybierz inny --output-dir albo podaj --overwrite."
         )
     seed_everything(seed)
+    if deterministic:
+        enable_deterministic_mode(seed)
+        print("      Tryb deterministyczny: torch.use_deterministic_algorithms(True, warn_only=True)")
 
     print("=" * 70)
     print("TRENING MODELU 2D CNN W PYTORCH (ACOUSTIC HDD SENTINEL)")
@@ -520,6 +662,8 @@ def run_training(
     )
     num_classes = len(classes)
     label_ids = list(range(num_classes))
+    # Bramka biasu z kroku 5.5/6 sprawdzana przed epoką 1, żeby nie trenować na próżno.
+    check_bias_calibration_feasible(val_loader.dataset, classes, target_val_fpr, min_bias_recordings)
     if balance_by_recording and isinstance(train_loader.sampler, torch.utils.data.WeightedRandomSampler):
         assert torch.allclose(class_weights, torch.ones_like(class_weights)), (
             "Wykryto próbę podwójnego ważenia klas: przy WeightedRandomSampler wagi straty muszą być jednostkowe."
@@ -552,17 +696,12 @@ def run_training(
             class_weights=weights_tensor,
             label_smoothing=label_smoothing
         )
-        backbone_params = [
-            p for name, p in model.named_parameters()
-            if p.requires_grad and name != "smpc_prototypes"
-        ]
-        optimizer = torch.optim.AdamW([
-            {"params": backbone_params, "lr": lr, "weight_decay": weight_decay},
-            {"params": [model.smpc_prototypes], "lr": lr * smpc_proto_lr_mult, "weight_decay": 0.0}
-        ])
     else:
         criterion = nn.CrossEntropyLoss(weight=weights_tensor, label_smoothing=label_smoothing)
-        optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+    optimizer = build_optimizer(
+        model, lr=lr, weight_decay=weight_decay, use_smpc=use_smpc,
+        smpc_proto_lr_mult=smpc_proto_lr_mult, no_decay_norm_bias=no_decay_norm_bias,
+    )
 
     scheduler = CosineAnnealingLR(optimizer, T_max=max(1, epochs), eta_min=lr * 0.02)
 
@@ -665,6 +804,8 @@ def run_training(
                 "dropout_rate": float(dropout_rate),
                 "hparams": dict(hparams or {}),
                 "split_manifest_sha256": manifest_sha,
+                "git_commit": provenance["git_commit"],
+                "git_dirty": provenance["git_dirty"],
             }
             if use_smpc:
                 checkpoint["smpc_prototypes"] = model.smpc_prototypes.data.cpu()
@@ -767,6 +908,8 @@ def run_training(
         "normal_logit_bias": float(model.normal_logit_bias.item()),
         "split_manifest_sha256": manifest_sha,
         "hparams": dict(hparams or {}),
+        "git_commit": provenance["git_commit"],
+        "git_dirty": provenance["git_dirty"],
         "detailed_metrics": report,
         "classes": classes,
         "total_test_samples": int(len(y_true))
@@ -841,6 +984,10 @@ def main():
                              "Tak trenowano v5, v6 i CV z 2026-12-17.")
     parser.add_argument("--save-test-logits", action="store_true", default=False,
                         help="Zapisz logity okien testowych bez biasu (test_window_logits.csv) do kalibracji out-of-fold")
+    parser.add_argument("--deterministic", action="store_true", default=False,
+                        help="torch.use_deterministic_algorithms(True, warn_only=True) + ziarna RNG (wolniej)")
+    parser.add_argument("--no-decay-norm-bias", action="store_true", default=False,
+                        help="Bez weight decay dla biasów i wag BatchNorm (parametry 1-D); domyślnie wyłączone")
     args = parser.parse_args()
 
     ds_dir = resolve_dataset_dir(args.dataset_dir)
@@ -882,6 +1029,8 @@ def main():
         min_bias_recordings=args.min_bias_recordings,
         save_test_logits=args.save_test_logits,
         gpu_resident=not args.no_gpu_resident,
+        deterministic=args.deterministic,
+        no_decay_norm_bias=args.no_decay_norm_bias,
     )
 
 

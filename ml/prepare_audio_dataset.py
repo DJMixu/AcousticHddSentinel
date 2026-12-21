@@ -109,14 +109,45 @@ SPEECH_CUTS: Dict[str, List[Tuple[float, float]]] = {
 }
 
 
-def apply_segment_cuts(y: np.ndarray, cuts: List[Tuple[float, float]], sr: int = TARGET_SR) -> np.ndarray:
-    """Usuwa przedziały [start, end) w sekundach i skleja resztę. Przedziały poza sygnałem są przycinane."""
+def apply_segment_cuts(
+    y: np.ndarray,
+    cuts: List[Tuple[float, float]],
+    sr: int = TARGET_SR,
+    crossfade_ms: float = 15.0,
+) -> np.ndarray:
+    """
+    Usuwa przedziały [start, end) w sekundach i skleja resztę. Przedziały poza sygnałem są przycinane.
+
+    Każde sklejenie (miejsce, gdzie przed i za wyciętym fragmentem zostaje sygnał) dostaje crossfade
+    equal-power (cos/sin) o długości ``crossfade_ms`` (domyślnie 15 ms, 0 = twarde sklejenie): twarde
+    cięcie daje skok próbki podobny do kliknięcia, a klikanie jest klasą awarii. Fade jest skracany do
+    długości krótszego z łączonych kawałków. Długość wyniku = suma zachowanych próbek - suma długości
+    fade'ów. Cięcie na początku lub końcu sygnału nie tworzy sklejenia. Typ danych jest zachowany.
+    """
     keep = np.ones(len(y), dtype=bool)
     for start, end in cuts:
         a, b = max(0, int(round(start * sr))), min(len(y), int(round(end * sr)))
         if b > a:
             keep[a:b] = False
-    return y[keep]
+    if keep.all():
+        return y.copy()
+    # Ciągłe zachowane kawałki: granice przejść keep False<->True.
+    edges = np.flatnonzero(np.diff(np.concatenate(([0], keep.astype(np.int8), [0]))))
+    segments = [y[s:e] for s, e in zip(edges[0::2], edges[1::2])]
+    fade_n = max(0, int(round(crossfade_ms * sr / 1000.0)))
+    if not segments:
+        return y[:0].copy()
+    out = segments[0].astype(np.float64)
+    for seg in segments[1:]:
+        seg64 = seg.astype(np.float64)
+        n = min(fade_n, len(out), len(seg64))
+        if n > 0:
+            t = (np.arange(n, dtype=np.float64) + 0.5) / n
+            mixed = out[-n:] * np.cos(0.5 * np.pi * t) + seg64[:n] * np.sin(0.5 * np.pi * t)
+            out = np.concatenate((out[:-n], mixed, seg64[n:]))
+        else:
+            out = np.concatenate((out, seg64))
+    return out.astype(y.dtype, copy=False)
 
 
 DUP_SR = 8000

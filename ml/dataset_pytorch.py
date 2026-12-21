@@ -346,7 +346,21 @@ def compute_recording_shares(
     groups: Dict[str, Dict[str, float]] = {}
     for r, m in recording_masses.items():
         groups.setdefault(normal_subgroup(r), {})[r] = m
-    present = {g: comp.get(g, 0.0) for g in groups}
+    missing = sorted(g for g in groups if g not in comp)
+    if missing:
+        # TODO 26: brakująca podgrupa była po cichu zerowana (jej nagrania znikały z samplera).
+        raise ValueError(
+            f"normal_composition nie zawiera podgrup obecnych w klasie 'normal': {missing} "
+            f"(podano: {sorted(comp)}). Podaj je jawnie (udział 0 wyłącza podgrupę)."
+        )
+    zeroed = sorted(g for g in groups if float(comp[g]) <= 0.0)
+    if zeroed:
+        warnings.warn(
+            f"normal_composition: podgrupy {zeroed} mają udział 0, ich nagrania 'normal' nie trafią do samplera.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+    present = {g: float(comp[g]) for g in groups}
     comp_total = sum(present.values())
     if comp_total <= 0.0:
         return {r: m / total for r, m in recording_masses.items()}
@@ -905,15 +919,20 @@ def calibrate_normal_logit_bias(
     normal_idx: int = 2,
     fault_prob_threshold: float = 0.70,
     target_val_fpr: float = 0.09,
-    max_bias: float = 3.0,
+    max_bias: float = 8.0,
     step: float = 0.1,
     device: Optional[Union[str, torch.device]] = None,
     min_normal_recordings: int = 0,
+    min_bias: float = -4.0,
 ) -> Dict[str, float]:
     """
     Kalibruje skalarny priorytet logitów klasy 'normal' (normal_logit_bias)
     wyłącznie na czystym zbiorze walidacyjnym (zero dostępu do test/holdout).
-    Wybiera najmniejszy bias >= 0 spełniający val_fpr(P(fault) >= threshold) <= target_val_fpr.
+    Wybiera najmniejszy bias z siatki [min_bias, max_bias] spełniający
+    val_fpr(P(fault) >= threshold) <= target_val_fpr. Ujemny bias jest dozwolony (TODO 14): gdy model już
+    spełnia cel FPR, ujemny bias odzyskuje czułość zamiast zatrzymywać się na 0.
+    Gdy żaden bias nie spełnia celu, zwraca bias o najniższym val_fpr, ale z jawną flagą
+    target_met=False (oraz at_grid_edge, gdy to krawędź siatki) i RuntimeWarning; przy sukcesie target_met=True.
     Audyt H1: przy mniej niż min_normal_recordings nagraniach 'normal' w validate rzuca ValueError
     (bias v6 dopasowany do 6 nagrań nie przeniósł się na test).
     """
@@ -991,7 +1010,9 @@ def calibrate_normal_logit_bias(
     best_satisfying: Optional[Dict[str, float]] = None
     best_fallback: Optional[Dict[str, float]] = None
 
-    grid = np.round(np.arange(0.0, float(max_bias) + 1e-9, float(step)), 4)
+    if float(step) <= 0.0 or float(min_bias) > float(max_bias):
+        raise ValueError(f"Zła siatka biasu: min_bias={min_bias}, max_bias={max_bias}, step={step}")
+    grid = np.round(np.arange(float(min_bias), float(max_bias) + 1e-9, float(step)), 4)
     for b_val in grid:
         b = float(b_val)
         adj = logits_np.copy()
@@ -1023,8 +1044,21 @@ def calibrate_normal_logit_bias(
             best_satisfying = metrics
             break
 
-    chosen = best_satisfying if best_satisfying is not None else best_fallback
-    assert chosen is not None
+    chosen = dict(best_satisfying if best_satisfying is not None else best_fallback)
+    chosen["target_met"] = best_satisfying is not None
+    chosen["at_grid_edge"] = bool(
+        abs(chosen["normal_logit_bias"] - float(grid[0])) < 1e-9
+        or abs(chosen["normal_logit_bias"] - float(grid[-1])) < 1e-9
+    )
+    if not chosen["target_met"]:
+        warnings.warn(
+            f"calibrate_normal_logit_bias: żaden bias w [{float(grid[0]):.2f}, {float(grid[-1]):.2f}] nie spełnia "
+            f"val_fpr <= {float(target_val_fpr):.2%}; zwracam bias={chosen['normal_logit_bias']:.2f} "
+            f"o najniższym val_fpr={chosen['val_fpr']:.2%} (target_met=False"
+            f"{', krawędź siatki' if chosen['at_grid_edge'] else ''}).",
+            RuntimeWarning,
+            stacklevel=2,
+        )
 
     if hasattr(model, "normal_logit_bias"):
         model.normal_logit_bias.fill_(float(chosen["normal_logit_bias"]))

@@ -194,11 +194,21 @@ class TestRpmAuditEdgeCases(unittest.TestCase):
         """L1: dla f0 poza (85.5, 94.5) raportowane f0 musi pochodzić z binów okna (± pół binu interpolacji)."""
         lo = 85.5 - 0.5 * self.BIN_WIDTH_8192
         hi = 94.5 + 0.5 * self.BIN_WIDTH_8192
+        checked_in_window = 0
         for f0 in (83.5, 96.9):
             res = analyze_frequency_peaks(self._motor(f0), sr=self.sr)
             if res["detected_rpm"] == "5400_rpm":
                 f_found = res["rpm_details"]["f0_found"]
                 self.assertTrue(lo <= f_found <= hi, f"f0={f0}: f0_found={f_found:.2f} poza oknem [{lo:.2f}, {hi:.2f}]")
+                # Raportowane f0 nie może być prawdziwym f0 spoza okna (np. 83.5 Hz przepisane wprost).
+                self.assertGreater(abs(f_found - f0), 0.5 * self.BIN_WIDTH_8192, f"f0={f0}: f0_found={f_found:.2f}")
+                checked_in_window += 1
+            else:
+                self.assertIsNone(res["detected_rpm"], f"f0={f0}: nieoczekiwana klasa {res['detected_rpm']}")
+                self.assertFalse(res["rpm_details"], f"f0={f0}: rpm_details przy braku detekcji")
+        # Bez tego warunek powyżej mógłby nigdy się nie wykonać (test pusty). 83.5 Hz przecieka
+        # widmowo do binu 86.13 Hz w oknie 5400 RPM, więc gałąź z detekcją musi zostać sprawdzona.
+        self.assertGreaterEqual(checked_in_window, 1, "żaden przypadek nie sprawdził f0_found w oknie")
 
     def test_stall_beep_band_edge_1049_vs_1051(self):
         """L3: ton 1049 Hz nie jest pikiem stall beep (pasmo >= 1050 Hz), ton 1051 Hz jest."""

@@ -30,6 +30,7 @@ import os
 import sys
 import json
 import time
+import hashlib
 from pathlib import Path
 from typing import Dict, List, Tuple, Any
 
@@ -58,6 +59,41 @@ from ml.app_parity import diagnose_chunk_app_parity, onnx_predictor
 
 CLASSES = ["beeping", "clicking", "normal", "scratching"]
 CHUNK_SAMPLES = int(CHUNK_DURATION * TARGET_SR)  # 66150 próbek
+
+# Rozszerzenia czytane przez soundfile (libsndfile >= 1.1 czyta też mp3).
+AUDIO_EXTENSIONS = (".wav", ".ogg", ".flac", ".mp3")
+
+
+def file_md5(path: Path) -> str:
+    h = hashlib.md5()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def glob_audio(directory: Path, stem_pattern: str = "*") -> List[Path]:
+    """Pliki audio o wszystkich obsługiwanych rozszerzeniach (nie tylko *.wav), posortowane."""
+    directory = Path(directory)
+    if not directory.is_dir():
+        return []
+    return sorted(p for p in directory.glob(stem_pattern)
+                  if p.is_file() and p.suffix.lower() in AUDIO_EXTENSIONS)
+
+
+def exclude_training_duplicates(holdout_files: List[Path],
+                                training_files: List[Path]) -> Tuple[List[Path], List[Path]]:
+    """
+    Holdout nie może zawierać nagrań identycznych bajtowo (MD5) z plikami treningowymi
+    (np. data/raw/outliers_oe/oe_pc_fan_turbulent_* == dataset_categorized/normal/oe_pc_fan_turbulent_*).
+    Zwraca (pozostawione, wykluczone).
+    """
+    train_hashes = {file_md5(Path(p)) for p in training_files if Path(p).is_file()}
+    kept: List[Path] = []
+    excluded: List[Path] = []
+    for p in holdout_files:
+        (excluded if file_md5(p) in train_hashes else kept).append(p)
+    return kept, excluded
 
 
 class AppPipelineTester:
@@ -176,6 +212,7 @@ def run_full_evaluation(encoded_dir: Path = ENCODED_DIR, allow_legacy_split: boo
         dsp_corrections_count = 0  # Błędy surowego modelu poprawione przez DSP
 
         total_chunks = 0
+        failed_files: List[Dict[str, str]] = []
 
         for path, true_cls in selected_files:
             try:
@@ -233,6 +270,11 @@ def run_full_evaluation(encoded_dir: Path = ENCODED_DIR, allow_legacy_split: boo
 
             except Exception as e:
                 print(f"  [Błąd pliku] {path.name}: {e}")
+                failed_files.append({"file": path.name, "error": f"{type(e).__name__}: {e}"})
+
+        if failed_files:
+            print(f"  [WARN] {split_name}: pominięto {len(failed_files)} plików z powodu błędów "
+                  f"(okna sprzed błędu mogły zostać policzone): {[f['file'] for f in failed_files]}")
 
         # Obliczenie metryk wieloklasowych
         raw_acc = float(np.mean(np.array(y_raw_pred_all) == np.array(y_true_all)))
@@ -307,7 +349,9 @@ def run_full_evaluation(encoded_dir: Path = ENCODED_DIR, allow_legacy_split: boo
             "dsp_bin_recall": dsp_bin_recall,
             "dsp_corrections": dsp_corrections_count,
             "rpm_detection_rate": rpm_detection_rate,
-            "per_class_f1_dsp": {c: float(dsp_per_class[2][i]) for i, c in enumerate(CLASSES)}
+            "per_class_f1_dsp": {c: float(dsp_per_class[2][i]) for i, c in enumerate(CLASSES)},
+            "file_errors": len(failed_files),
+            "failed_files": failed_files,
         }
 
     # =========================================================================
@@ -359,9 +403,17 @@ def run_full_evaluation(encoded_dir: Path = ENCODED_DIR, allow_legacy_split: boo
     print("\n" + "=" * 80)
     print("EWALUACJA SPECJALNA: ODPORNOŚĆ NA SZUMY WENTYLATORÓW I TŁA PC (~45 dB SPL)")
     print("=" * 80)
-    ambient_files = []
-    ambient_files.extend(sorted(list((PROJECT_ROOT / "data" / "raw" / "outliers_oe").glob("oe_pc_fan*.wav"))))
-    ambient_files.extend(sorted(list((PROJECT_ROOT / "data" / "raw" / "computer_ambient").glob("*.wav"))))
+    ambient_candidates = []
+    ambient_candidates.extend(glob_audio(PROJECT_ROOT / "data" / "raw" / "outliers_oe", "oe_pc_fan*"))
+    ambient_candidates.extend(glob_audio(PROJECT_ROOT / "data" / "raw" / "computer_ambient"))
+    # Pliki identyczne (MD5) z nagraniami treningowymi to nie holdout (oe_pc_fan_turbulent_* są w train).
+    ambient_files, ambient_excluded = exclude_training_duplicates(
+        ambient_candidates, [p for p, _ in splits["train"]])
+    if ambient_excluded:
+        print(f"  [INFO] Wykluczono {len(ambient_excluded)} plików tła identycznych (MD5) z nagraniami "
+              f"treningowymi: {[p.name for p in ambient_excluded]}")
+    print(f"  Pliki tła w holdoucie: {len(ambient_files)}")
+    amb_failed_files: List[Dict[str, str]] = []
 
     amb_raw_false_alarms = 0
     amb_dsp_false_alarms = 0
@@ -388,6 +440,10 @@ def run_full_evaluation(encoded_dir: Path = ENCODED_DIR, allow_legacy_split: boo
                     amb_dsp_false_alarms += 1
         except Exception as e:
             print(f"  [WARN] Błąd odczytu pliku tła {af.name}: {e}")
+            amb_failed_files.append({"file": af.name, "error": f"{type(e).__name__}: {e}"})
+    if amb_failed_files:
+        print(f"  [WARN] Tło PC: pominięto {len(amb_failed_files)} plików z powodu błędów "
+              f"(okna sprzed błędu mogły zostać policzone): {[f['file'] for f in amb_failed_files]}")
 
     amb_raw_fpr = (amb_raw_false_alarms / amb_total * 100.0) if amb_total > 0 else 0.0
     amb_dsp_fpr = (amb_dsp_false_alarms / amb_total * 100.0) if amb_total > 0 else 0.0
@@ -414,7 +470,12 @@ def run_full_evaluation(encoded_dir: Path = ENCODED_DIR, allow_legacy_split: boo
     results_summary["ambient_noise_study"] = {
         "total_windows": amb_total,
         "raw_fpr": amb_raw_fpr,
-        "dsp_fpr": amb_dsp_fpr
+        "dsp_fpr": amb_dsp_fpr,
+        "files_used": [p.name for p in ambient_files],
+        "excluded_training_duplicates": len(ambient_excluded),
+        "excluded_files": [p.name for p in ambient_excluded],
+        "file_errors": len(amb_failed_files),
+        "failed_files": amb_failed_files,
     }
     with open(report_file, "w", encoding="utf-8") as f:
         json.dump(results_summary, f, indent=2)

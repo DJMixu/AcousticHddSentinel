@@ -388,11 +388,27 @@ def resolve_group_key(path: Path, cls: str, drive_map: Optional[Dict[Tuple[str, 
     return extract_recording_group_key(Path(path))
 
 
+TRAIN_ONLY_PREFIXES = ("synth_", "oe_", "github_hdds_")
+
+
+def find_unmapped_files(input_dir: Path, drive_map: Dict[Tuple[str, str], str]) -> List[str]:
+    """Pliki audio spoza train-only (klasa/nazwa) bez wpisu (klasa, stem) w mapie nagranie -> dysk."""
+    out: List[str] = []
+    for cls_dir in sorted(d for d in Path(input_dir).iterdir() if d.is_dir()):
+        for f in sorted(p for p in cls_dir.rglob("*") if p.is_file() and p.suffix.lower() in AUDIO_EXTENSIONS):
+            if f.name.lower().startswith(TRAIN_ONLY_PREFIXES):
+                continue
+            if (cls_dir.name, f.stem.lower()) not in drive_map:
+                out.append(f"{cls_dir.name}/{f.relative_to(cls_dir)}")
+    return out
+
+
 def split_files(
     input_dir: Path,
     ratios: Tuple[float, float, float] = SPLIT_RATIOS,
     seed: int = RANDOM_SEED,
     drive_map: Optional[Dict[Tuple[str, str], str]] = None,
+    allow_unmapped: bool = False,
 ) -> Dict[str, List[Tuple[Path, str]]]:
     """
     Dzieli zbiór na poziomie grup fizycznych nagrań źródłowych (Group Split — Zero Data Leakage).
@@ -400,8 +416,19 @@ def split_files(
     po kluczu nagrania (tylko testy na danych syntetycznych).
     Pliki synth_* i oe_* (syntetyczne) oraz github_hdds_* (oryginalne nagrania HDDSynth) kieruje wyłącznie do train, utrzymując validate i test
     w 100% na autentycznych nagraniach. Gwarantuje globalną rozłączność kluczy grup.
+    Plik spoza train-only bez wpisu w niepustej mapie to błąd (ValueError z listą wszystkich takich plików):
+    klucz z nazwy pliku mógłby rozdzielić jeden fizyczny dysk między splity. allow_unmapped=True świadomie
+    przywraca grupowanie takich plików po extract_recording_group_key.
     """
     drive_map = load_drive_map() if drive_map is None else drive_map
+    if drive_map and not allow_unmapped:
+        unmapped = find_unmapped_files(input_dir, drive_map)
+        if unmapped:
+            listing = "\n  ".join(unmapped)
+            raise ValueError(
+                f"{len(unmapped)} plik(ów) spoza train-only nie ma drive_id w mapie nagranie -> dysk "
+                f"(dopisz je do {DRIVE_MAP_PATH.name} albo podaj allow_unmapped=True świadomie):\n  {listing}"
+            )
     if drive_map:
         print(f"[split_files] Grupowanie po fizycznym dysku: {len(drive_map)} wpisów mapy nagranie -> dysk")
     # Dysk nagrany w kilku klasach (np. 'Beeping' i 'Clicking') musi trafić do jednego splitu.
@@ -423,7 +450,7 @@ def split_files(
         real_groups: Dict[str, List[Path]] = {}
         train_only_files: List[Path] = []
         for f in files:
-            if f.name.lower().startswith(("synth_", "oe_", "github_hdds_")):
+            if f.name.lower().startswith(TRAIN_ONLY_PREFIXES):
                 train_only_files.append(f)
                 continue
             gkey = resolve_group_key(f, cls, drive_map)

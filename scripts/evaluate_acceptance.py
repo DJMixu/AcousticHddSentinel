@@ -6,7 +6,8 @@ Odtwarza geometrię sesji aplikacji Android na surowych nagraniach z wybranego s
   - sesja = 9 s audio, do 5 okien 3.0 s z krokiem 1.5 s (AudioRecorder: step = windowSize / 2),
   - okno z zero-mean RMS < 0.002 (surowy sygnał, przed wzmocnieniem) -> P(fault) = 0 (bramka ciszy),
   - P(fault) = P(beeping) + P(clicking) + P(scratching), okno awaryjne przy P(fault) >= 0.70,
-  - werdykt sesji „awaria” przy >= 2 oknach awaryjnych (>= 1, gdy sesja ma tylko 1 okno),
+  - werdykt sesji „awaria” przy >= 2 oknach awaryjnych z wczesnym zatrzymaniem jak w aplikacji
+    (ml/app_parity.session_verdict; krótsze sesje bez reguły 1-z-1),
   - nagranie dzielone na kolejne, nienakładające się sesje 9 s.
 
 To ocena samego CNN (bez strażnika DSP i fuzji) — ablacja z fuzją to osobny krok.
@@ -40,6 +41,7 @@ from ml.hdd_audio_encoder import (  # noqa: E402
     CHUNK_DURATION, RMS_SILENCE_THRESHOLD, TARGET_SR, encode_audio_chunk,
     OUTPUT_DIR, loop_pad_with_crossfade, load_split_manifest,
 )
+from ml.app_parity import session_verdict  # noqa: E402
 from ml.model_cnn import AcousticHddSentinelCNN  # noqa: E402
 
 WIN = int(CHUNK_DURATION * TARGET_SR)
@@ -146,8 +148,7 @@ def main() -> None:
                 probs = model(torch.from_numpy(np.stack(tensors)).to(device)).cpu().numpy()
             p_fault = 1.0 - probs[:, normal_idx]
             p_fault[np.asarray(gated)] = 0.0
-            n_fault = int((p_fault >= args.threshold).sum())
-            verdicts.append(n_fault >= (1 if len(wins) == 1 else 2))
+            verdicts.append(session_verdict(p_fault, threshold=args.threshold))
         per_drive[(is_fault, drive)].extend(verdicts)
         per_recording.append({"file": f"{cls}/{path.name}", "drive": drive, "sessions": len(verdicts),
                               "flagged": int(sum(verdicts))})

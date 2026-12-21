@@ -4,7 +4,8 @@ Single Source of Truth: ADR-001, AGENTS.md oraz specyfikacja Qwen 3.8.
 
 Wykrywa i neutralizuje specyficzne wzorce Out-Of-Distribution:
 1. GPU Coil Whine: wąskopasmowe harmoniczne PWM mylone z tarciem głowic (scratching).
-2. Syntetyczny metronom: idealnie regularne impulsy zegarowe mylone z Click of Death (clicking).
+Reguła "periodyczny metronom" usunięta (audyt 2026-12-21): odpalała na ~0% okien normal i 0.7-0.9%
+okien awarii, czyli wetowała wyłącznie prawdziwe awarie (kliki retry głowic są regularne z natury).
 """
 
 import numpy as np
@@ -42,8 +43,7 @@ class DSPAdversarialGuard:
     w układzie (128, 259, 3) lub (B, 3, 128, 259) oraz opcjonalnie surowy waveform.
     Chroni system przed fałszywymi predykcjami (OOD):
     1. GPU Coil Whine (wąskopasmowy pisk PWM -> fałszywy scratching)
-    2. Periodyczny metronom (impulsy zegarowe -> fałszywy clicking/beeping)
-    3. Aerodynamiczny szum wentylatorów PC / turbin serwerowych / odkurzaczy (niska kurtoza, spadek 1/f -> fałszywy clicking/scratching)
+    2. Aerodynamiczny szum wentylatorów PC / turbin serwerowych / odkurzaczy (niska kurtoza, spadek 1/f -> fałszywy clicking/scratching)
     """
 
     def __init__(self, eps: float = 1e-8):
@@ -257,23 +257,6 @@ class DSPAdversarialGuard:
 
         if is_narrowband and is_temporally_stable and low_transients:
             reason = f"Narrowband PWM tone (narrowband={feats['narrowband_ratio']:.2f}, stability={feats['temporal_stability']:.2f}, transients={feats['transient_density']:.3f})"
-            return True, reason
-        return False, ""
-
-    def is_periodic_metronome(
-        self,
-        tensor: Union[np.ndarray, torch.Tensor],
-        _feats: Optional[Dict[str, float]] = None
-    ) -> Tuple[bool, str]:
-        """
-        Zwraca True, jeśli sygnał to idealnie regularny syntetyczny metronom (CV < 0.005, spójność widmowa > 0.96).
-        """
-        feats = _feats if _feats is not None else self.compute_features(tensor)
-        has_regular_clicks = (feats["num_events"] >= 3) and (feats["inter_event_cv"] < 0.005)
-        has_spectral_consistency = feats["event_spectral_consistency"] > 0.96
-
-        if has_regular_clicks and has_spectral_consistency:
-            reason = f"Periodic synthetic metronome (CV={feats['inter_event_cv']:.4f}, consistency={feats['event_spectral_consistency']:.3f})"
             return True, reason
         return False, ""
 
@@ -531,7 +514,6 @@ class DSPAdversarialGuard:
 
         feats = self.compute_features(tensor)
         is_cw, reason_cw = self.is_coil_whine(tensor, _feats=feats)
-        is_metro, reason_metro = self.is_periodic_metronome(tensor, _feats=feats)
         is_fan, reason_fan = self.is_aerodynamic_fan(
             tensor, waveform=chunk_zm, sr=sr, _feats=feats, _bands=bands, _transient_count=transient_count
         )
@@ -575,19 +557,18 @@ class DSPAdversarialGuard:
             veto_clicking_cond = (
                 (not has_clicking_transients)
                 or is_fan
-                or is_metro
                 or effective_clipping_veto
                 or city_click_false_alarm
             )
         else:
-            veto_clicking_cond = is_fan or is_metro
+            veto_clicking_cond = is_fan
 
         if veto_clicking_cond and new_p[clicking_idx] > 0.05:
             triggered = True
             stolen = new_p[clicking_idx] - 0.01
             new_p[clicking_idx] = 0.01
             new_p[normal_idx] += stolen
-            detail = reason_fan if is_fan else (reason_metro if is_metro else (reason_clip if effective_clipping_veto else (reason_city if is_city else f"CF={crest_factor:.2f}, transients={transient_count}")))
+            detail = reason_fan if is_fan else (reason_clip if effective_clipping_veto else (reason_city if is_city else f"CF={crest_factor:.2f}, transients={transient_count}"))
             reasons.append(f"Odrzucono klikanie ({detail})")
 
         # WETO 2: SCRATCHING (parytet z DspPhysicalGuard.java)
@@ -610,7 +591,6 @@ class DSPAdversarialGuard:
         veto_beeping_cond = (
             has_normal_rotation
             or ((not has_stall_tone) and is_fan)
-            or is_metro
             or ((not is_strong_stall_tone) and effective_clipping_veto)
             or ((not has_stall_tone) and is_city)
         )
@@ -619,7 +599,7 @@ class DSPAdversarialGuard:
             stolen = new_p[beeping_idx] - 0.01
             new_p[beeping_idx] = 0.01
             new_p[normal_idx] += stolen
-            detail = "Potwierdzona rotacja RPM" if has_normal_rotation else (reason_fan if is_fan else (reason_metro if is_metro else (reason_clip if effective_clipping_veto else reason_city)))
+            detail = "Potwierdzona rotacja RPM" if has_normal_rotation else (reason_fan if is_fan else (reason_clip if effective_clipping_veto else reason_city))
             reasons.append(f"Odrzucono pisk stojana ({detail})")
 
         if not triggered:

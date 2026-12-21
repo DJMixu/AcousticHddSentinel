@@ -336,7 +336,7 @@ class TestSpeechCuts(unittest.TestCase):
     def test_apply_segment_cuts_removes_ranges_and_clamps(self):
         sr = 100
         y = np.arange(1000, dtype=np.float32)  # 10 s
-        out = apply_segment_cuts(y, [(0.0, 1.0), (5.0, 6.0), (9.5, 20.0)], sr=sr)
+        out = apply_segment_cuts(y, [(0.0, 1.0), (5.0, 6.0), (9.5, 20.0)], sr=sr, crossfade_ms=0.0)
         self.assertEqual(len(out), 1000 - 100 - 100 - 50)
         self.assertEqual(out[0], 100.0)
         self.assertNotIn(550.0, out)

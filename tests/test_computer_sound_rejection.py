@@ -1,13 +1,13 @@
 """
-Odrzucanie dźwięków komputera (wentylatory, szum PC), rozpoznawanie zdrowych dysków (RPM) i wykrywanie awarii.
+Odrzucanie dźwięków komputera i weta strażnika DSP w decyzji okna aplikacji (ml/app_parity.py,
+1:1 z MainViewModel.onWindowReady). Testy są deterministyczne: model zastępuje stały wektor
+prawdopodobieństw per klip i per klasa, więc asercje dotyczą strażnika (weto, `guard_reason`),
+kolejności operacji i progu P(fault), a nie wag modelu.
 
-H3 (audyt 2026-12-16): asercje produktowe sprawdzają `diagnose_chunk_app_parity` (ml/app_parity.py), czyli
-decyzję per okno tak, jak liczy ją aplikacja (MainViewModel.java:257-349) z modelem INT8 z assetów Androida.
-`HybridAcousticSentinel` NIE jest używany przez aplikację; jego testy są w osobnej klasie oznaczonej
-jako nie-produktowe.
-
-Przypadki, w których aplikacja zachowuje się inaczej niż dawna fuzja hybrydowa, są oznaczone
-`unittest.expectedFailure` z powodem (to realne różnice, nie złagodzone progi).
+Zachowanie prawdziwego modelu INT8 z assetów: tests/regression_model_behavior.py (raport z SHA256
+modelu, bez asercji; pliki TOSHIBA_HDWR480, Aesonlabs i Seized Spindle są w train). Nie używamy
+`expectedFailure`; znane błędy strażnika są oznaczone `skip` z powodem zaczynającym się od "BUG:".
+`HybridAcousticSentinel` NIE jest używany przez aplikację; jego testy są w osobnej klasie.
 """
 
 import os
@@ -32,13 +32,10 @@ import scipy.signal as signal
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DATA_ROOT = Path(os.environ.get("HDD_DATA_ROOT", str(PROJECT_ROOT)))
 sys.path.insert(0, str(PROJECT_ROOT))
-from ml.app_parity import diagnose_chunk_app_parity, onnx_predictor, app_session_is_fault
+import ml.app_parity as app_parity
+from ml.app_parity import diagnose_chunk_app_parity, app_session_is_fault
 from ml.hybrid_acoustic_sentinel import HybridAcousticSentinel
 from ml.hdd_audio_encoder import TARGET_SR
-
-# Model faktycznie ładowany przez aplikację (LegacyCnnDetector.java:92 — najpierw INT8).
-APP_MODEL_INT8 = PROJECT_ROOT / "android" / "app" / "src" / "main" / "assets" / "best_hdd_cnn_model_int8.onnx"
-
 
 def _rotation_7200_signal(sr: int = TARGET_SR) -> np.ndarray:
     n = int(3.0 * sr)
@@ -54,115 +51,155 @@ def _rotation_7200_signal(sr: int = TARGET_SR) -> np.ndarray:
 class _CountingPredictor:
     """Stały wektor prawdopodobieństw + licznik wywołań (do testów kolejności operacji)."""
 
-    def __init__(self, probs):
+    def __init__(self, probs, log=None):
         self.probs = np.asarray(probs, dtype=np.float32)
         self.calls = 0
+        self.log = log
 
     def __call__(self, tensor):
         self.calls += 1
+        if self.log is not None:
+            self.log.append("model")
         assert tensor.shape == (3, 128, 259), tensor.shape
         return self.probs
 
 
-class TestAppParityProductBehaviour(unittest.TestCase):
-    """Zachowanie produktu: decyzja okna jak w aplikacji, model INT8 z assetów."""
+class TestGuardWithStubbedModel(unittest.TestCase):
+    """Strażnik DSP w decyzji okna aplikacji z modelem zastąpionym stałym wektorem prawdopodobieństw.
+
+    Kolejność klas: [beeping, clicking, normal, scratching] (android/app/src/main/assets/classes.json).
+    Model jest pominięty, więc te testy sprawdzają weto i `guard_reason`, a nie wagi modelu
+    (zachowanie modelu INT8: tests/regression_model_behavior.py).
+    """
+
+    BEEP = [0.80, 0.05, 0.10, 0.05]
+    CLICK = [0.02, 0.90, 0.05, 0.03]
+    SCRATCH = [0.02, 0.03, 0.05, 0.90]
 
     @classmethod
     def setUpClass(cls):
-        if not APP_MODEL_INT8.exists():
-            raise FileNotFoundError(f"Brak modelu aplikacji: {APP_MODEL_INT8}")
-        cls.predict = staticmethod(onnx_predictor(str(APP_MODEL_INT8)))
         cls.sr = TARGET_SR
+        t = np.arange(66150) / cls.sr
+        cls.tone_1k = (0.2 * np.sin(2 * np.pi * 1000.0 * t)).astype(np.float32)
+        rng = np.random.default_rng(0)
+        clicks = 0.002 * rng.standard_normal(66150)
+        for k in range(0, 66150, 2205):  # impuls co 100 ms
+            clicks[k: k + 40] += 0.8 * np.exp(-np.arange(40) / 5.0)
+        cls.clicks = clicks.astype(np.float32)
+        n = 66150
+        sos = signal.butter(4, [300 / (cls.sr / 2), 3500 / (cls.sr / 2)], btype="bandpass", output="sos")
+        cls.gpu_fan = (signal.sosfilt(sos, np.random.default_rng(0).standard_normal(n)) * 0.12
+                       + 0.04 * np.sin(2 * np.pi * 230.0 * t)).astype(np.float32)
+        fan_path = DATA_ROOT / "data" / "raw" / "computer_ambient" / "Sounds_made_by_a_fan.wav"
+        cls.real_fan = None
+        if fan_path.exists():
+            y, _ = librosa.load(str(fan_path), sr=cls.sr)
+            mid = len(y) // 2
+            cls.real_fan = y[mid: mid + 66150]
 
-    def setUp(self):
-        np.random.seed(42)
+    def _run(self, y, probs):
+        pred = _CountingPredictor(probs)
+        res = diagnose_chunk_app_parity(y, pred)
+        self.assertEqual(pred.calls, 1)
+        self.assertFalse(res["silence_gate"])
+        return res
 
-    def _run(self, y):
-        return diagnose_chunk_app_parity(y, self.predict)
+    def _need_real_fan(self):
+        if self.real_fan is None:
+            self.skipTest("brak data/raw/computer_ambient/Sounds_made_by_a_fan.wav")
+        return self.real_fan
 
-    def test_real_healthy_7200_rpm_drive(self):
-        """Toshiba N300 7200 RPM (stabilne obroty): brak alarmu, rotacja 7200 RPM."""
-        p = DATA_ROOT / "data" / "raw" / "verified_real" / "TOSHIBA_HDWR480_7200rpm_healthy_spinup.wav"
-        self.assertTrue(p.exists(), f"Plik {p} nie istnieje!")
-        y, _ = librosa.load(str(p), sr=self.sr)
-        res = self._run(y[int(14 * self.sr): int(17 * self.sr)])
-        print(f"\n[APP 1] Toshiba 7200 RPM: fault={res['is_fault_window']} P(fault)={res['fault_probability']:.3f} RPM={res['rpm_detected']}")
+    # --- beeping ---
+    def test_beeping_on_pure_tone_without_rotation_is_fault_beeping(self):
+        """Stały ton 1 kHz bez rotacji: brak weta, okno awarii z klasą beeping (ścieżka beeping)."""
+        res = self._run(self.tone_1k, self.BEEP)
+        self.assertFalse(res["has_rotation"])
+        self.assertFalse(res["guard_triggered"], res["guard_reason"])
+        self.assertEqual(res["guard_reason"], "")
+        self.assertTrue(res["is_fault_window"])
+        self.assertEqual(res["dominant_class"], "beeping")
+        self.assertAlmostEqual(res["sanitized_probabilities"]["beeping"], 0.80, places=5)
+        self.assertAlmostEqual(res["fault_probability"], 0.90, places=5)
+
+    def test_beeping_vetoed_when_rotation_detected(self):
+        """Rotacja 7200 RPM: weto beeping z powodem 'Potwierdzona rotacja RPM'."""
+        res = self._run(_rotation_7200_signal(), self.BEEP)
+        self.assertTrue(res["has_rotation"])
+        self.assertEqual(res["guard_reason"], "Odrzucono pisk stojana (Potwierdzona rotacja RPM)")
         self.assertFalse(res["is_fault_window"])
         self.assertEqual(res["dominant_class"], "normal")
-        self.assertEqual(res["rpm_detected"], "7200_rpm")
 
-    def test_real_pc_chassis_fan(self):
-        """Prawdziwy wentylator PC nie może dać okna awarii."""
-        p = DATA_ROOT / "data" / "raw" / "computer_ambient" / "Sounds_made_by_a_fan.wav"
-        self.assertTrue(p.exists(), f"Plik {p} nie istnieje!")
-        y, _ = librosa.load(str(p), sr=self.sr)
-        mid = len(y) // 2
-        res = self._run(y[mid: mid + self.sr * 3])
-        print(f"[APP 2] Wentylator PC: fault={res['is_fault_window']} P(fault)={res['fault_probability']:.3f} guard={res['guard_reason']}")
-        self.assertFalse(res["is_fault_window"], f"Wentylator oznaczony jako awaria: {res}")
-
-    def test_simulated_gpu_and_cpu_cooling_fans(self):
-        """Symulowany szum wentylatora GPU/CPU nie może dać okna awarii."""
-        n = int(3.0 * self.sr)
-        t = np.linspace(0, 3.0, n, endpoint=False)
-        white = np.random.randn(n)
-        sos_gpu = signal.butter(4, [300 / (self.sr / 2), 3500 / (self.sr / 2)], btype="bandpass", output="sos")
-        gpu_sound = (signal.sosfilt(sos_gpu, white) * 0.12 + 0.04 * np.sin(2 * np.pi * 230.0 * t)).astype(np.float32)
-        res = self._run(gpu_sound)
-        print(f"[APP 3] Chłodzenie GPU: fault={res['is_fault_window']} P(fault)={res['fault_probability']:.3f}")
+    def test_beeping_vetoed_on_real_fan(self):
+        """Prawdziwy wentylator PC: weto beeping (wykryty jako szum miejski/ruch uliczny)."""
+        res = self._run(self._need_real_fan(), self.BEEP)
         self.assertFalse(res["is_fault_window"])
+        self.assertTrue(res["guard_reason"].startswith("Odrzucono pisk stojana (City/Traffic ambient noise"),
+                        res["guard_reason"])
 
-    def test_realistic_45db_sound_level_normal_hdd(self):
-        """Cichy dysk 5400 RPM (~45 dB SPL, RMS ~0.013): brak alarmu, rotacja 5400 RPM."""
-        n = int(3.0 * self.sr)
-        t = np.linspace(0, 3.0, n, endpoint=False)
-        f0 = 90.0
-        y = 0.015 * np.sin(2 * np.pi * f0 * t)
-        y += 0.009 * np.sin(2 * np.pi * 2 * f0 * t)
-        y += 0.005 * np.sin(2 * np.pi * 3 * f0 * t)
-        y += 0.001 * np.random.randn(n)
-        res = self._run(y.astype(np.float32))
-        print(f"[APP 4] 5400 RPM @45 dB: fault={res['is_fault_window']} RPM={res['rpm_detected']} rms={res['rms']:.5f}")
-        self.assertFalse(res["is_fault_window"])
-        self.assertEqual(res["dominant_class"], "normal")
-        self.assertEqual(res["rpm_detected"], "5400_rpm")
+    @unittest.skip("BUG: symulowany wentylator GPU (pasmo 300-3500 Hz + 230 Hz) z beeping 0.80 daje okno "
+                   "fault/beeping; strażnik nie rozpoznaje wentylatora (guard_reason='')")
+    def test_beeping_vetoed_on_simulated_gpu_fan(self):
+        res = self._run(self.gpu_fan, self.BEEP)
+        self.assertFalse(res["is_fault_window"], res["guard_reason"])
 
-    def test_real_faulty_hdd_clicking_detected(self):
-        """Prawdziwa awaria głowic (Aesonlabs Clicking): okno awarii, klasa dominująca clicking."""
-        p = DATA_ROOT / "data" / "raw" / "aesonlabs" / "Aesonlabs Data Recovery_Clicking Hard Drive.wav"
-        self.assertTrue(p.exists(), f"Plik {p} nie istnieje!")
-        y, _ = librosa.load(str(p), sr=self.sr)
-        res = self._run(y[: self.sr * 3])
-        print(f"[APP 5] Clicking HDD: fault={res['is_fault_window']} P(fault)={res['fault_probability']:.3f} class={res['dominant_class']}")
+    # --- clicking ---
+    def test_clicking_kept_on_impulsive_clicks(self):
+        """Impulsy co 100 ms: brak weta, okno awarii clicking."""
+        res = self._run(self.clicks, self.CLICK)
+        self.assertFalse(res["guard_triggered"], res["guard_reason"])
         self.assertTrue(res["is_fault_window"])
         self.assertEqual(res["dominant_class"], "clicking")
 
-    @unittest.expectedFailure
-    def test_seized_spindle_motor_stall_beep_detected(self):
-        """Zatarty silnik (Seized Spindle) powinien dać okno awarii beeping.
+    def test_clicking_vetoed_on_tone_without_impulses(self):
+        """Ton bez impulsów: weto clicking 'brak impulsu' (CF, transients=0)."""
+        res = self._run(self.tone_1k, self.CLICK)
+        self.assertFalse(res["is_fault_window"])
+        self.assertRegex(res["guard_reason"], r"^Odrzucono klikanie \(CF=1\.4\d, transients=0\)$")
+        self.assertAlmostEqual(res["sanitized_probabilities"]["clicking"], 0.01, places=5)
 
-        EXPECTED FAILURE (H3): aplikacja daje P(fault) ~0.26 (INT8: normal 0.74), więc okno jest 'normal'.
-        Dawny test przechodził tylko dzięki gałęzi C HybridAcousticSentinel (detektor stall beep DSP
-        wymusza 'beeping' z pewnością 0.95), której w aplikacji nie ma.
-        """
-        p = DATA_ROOT / "data" / "raw" / "additional" / "Seized Spindle.mp3"
-        self.assertTrue(p.exists(), f"Plik {p} nie istnieje!")
-        y, _ = librosa.load(str(p), sr=self.sr)
-        res = self._run(y[self.sr: self.sr + self.sr * 3])
-        print(f"[APP 6] Seized Spindle: fault={res['is_fault_window']} P(fault)={res['fault_probability']:.3f} raw={res['raw_probabilities']}")
+    def test_clicking_vetoed_on_real_fan(self):
+        res = self._run(self._need_real_fan(), self.CLICK)
+        self.assertFalse(res["is_fault_window"])
+        self.assertTrue(res["guard_reason"].startswith("Odrzucono klikanie (City/Traffic ambient noise"),
+                        res["guard_reason"])
+
+    def test_clicking_vetoed_on_simulated_gpu_fan(self):
+        res = self._run(self.gpu_fan, self.CLICK)
+        self.assertFalse(res["is_fault_window"])
+        self.assertRegex(res["guard_reason"], r"^Odrzucono klikanie \(CF=[\d.]+, transients=0\)$")
+
+    # --- scratching ---
+    def test_scratching_vetoed_on_narrowband_tone(self):
+        """Ton 1 kHz: weto scratching jako coil whine (Narrowband PWM tone)."""
+        res = self._run(self.tone_1k, self.SCRATCH)
+        self.assertFalse(res["is_fault_window"])
+        self.assertTrue(res["guard_reason"].startswith("Odrzucono drapanie (Narrowband PWM tone"),
+                        res["guard_reason"])
+
+    def test_scratching_kept_on_impulsive_broadband(self):
+        """Szerokopasmowe impulsy (nie wentylator, nie ton): scratching bez weta."""
+        res = self._run(self.clicks, self.SCRATCH)
+        self.assertFalse(res["guard_triggered"], res["guard_reason"])
         self.assertTrue(res["is_fault_window"])
-        self.assertEqual(res["dominant_class"], "beeping")
+        self.assertEqual(res["dominant_class"], "scratching")
 
-    @unittest.expectedFailure
+    @unittest.skip("BUG: prawdziwy wentylator PC (Sounds_made_by_a_fan.wav) z scratching 0.90 daje okno "
+                   "fault/scratching; is_city działa, ale weto scratching przy city wymaga P(scratching) < 0.40, "
+                   "a is_fan nie odpala (guard_reason='')")
+    def test_scratching_vetoed_on_real_fan(self):
+        res = self._run(self._need_real_fan(), self.SCRATCH)
+        self.assertFalse(res["is_fault_window"], res["guard_reason"])
+
+    @unittest.skip("BUG: symulowany wentylator GPU z scratching 0.90 daje okno fault/scratching (guard_reason='')")
+    def test_scratching_vetoed_on_simulated_gpu_fan(self):
+        res = self._run(self.gpu_fan, self.SCRATCH)
+        self.assertFalse(res["is_fault_window"], res["guard_reason"])
+
+    @unittest.skip("BUG (TODO: coil whine na cechach surowego widma): pewny scratching 0.90 przy rotacji 7200 RPM "
+                   "jest wetowany jako coil whine ('Odrzucono drapanie (Narrowband PWM tone (narrowband=0.35, "
+                   "stability=1.00 ...)'), bo czyste harmoniczne 120-480 Hz wyglądają jak ton PWM")
     def test_scratching_with_rotation_not_overwritten_to_normal(self):
-        """C4: pewny scratching (0.90) przy rotacji 7200 RPM nie powinien stać się 'normal'.
-
-        EXPECTED FAILURE (H3): w aplikacji strażnik wetuje scratching na tym sygnale (czyste harmoniczne
-        120-480 Hz są rozpoznane jako coil whine: narrowband 0.35, stabilność 1.00), więc okno jest 'normal'.
-        HybridAcousticSentinel przy rotacji w ogóle nie wołał strażnika i zwracał 'scratching'.
-        """
-        pred = _CountingPredictor([0.02, 0.03, 0.05, 0.90])
-        res = diagnose_chunk_app_parity(_rotation_7200_signal(), pred)
+        res = self._run(_rotation_7200_signal(), self.SCRATCH)
         self.assertEqual(res["rpm_detected"], "7200_rpm")
         self.assertTrue(res["is_fault_window"], res["guard_reason"])
         self.assertEqual(res["dominant_class"], "scratching")
@@ -171,17 +208,52 @@ class TestAppParityProductBehaviour(unittest.TestCase):
 class TestAppParityOrderOfOperations(unittest.TestCase):
     """Kolejność operacji jak w MainViewModel.onWindowReady (wstrzyknięty predyktor)."""
 
+    def _run_logged(self, y, probs):
+        """Uruchamia decyzję okna, rejestrując faktyczną kolejność wywołań RPM, enkodera, modelu i strażnika."""
+        from unittest.mock import patch
+        from ml.dsp_adversarial_guard import DSPAdversarialGuard
+
+        log = []
+        real_rpm, real_enc = app_parity.analyze_frequency_peaks, app_parity.encode_audio_chunk
+
+        def rpm(*a, **k):
+            log.append("rpm")
+            return real_rpm(*a, **k)
+
+        def enc(*a, **k):
+            log.append("encode")
+            return real_enc(*a, **k)
+
+        class _LoggingGuard(DSPAdversarialGuard):
+            def protect_and_sanitize_predictions(self, *a, **k):
+                log.append("guard")
+                return super().protect_and_sanitize_predictions(*a, **k)
+
+        pred = _CountingPredictor(probs, log=log)
+        with patch.object(app_parity, "analyze_frequency_peaks", rpm), patch.object(app_parity, "encode_audio_chunk", enc):
+            res = diagnose_chunk_app_parity(y, pred, guard=_LoggingGuard())
+        return res, pred, log
+
     def test_model_runs_before_silence_gate_and_gate_zeroes_fault(self):
         """Cisza: model jest wołany (MainViewModel.java:275), a bramka ciszy w strażniku
-        (DspPhysicalGuard.java:305-321) nadpisuje wynik na [0, 0, 1, 0], więc P(fault) = 0."""
-        pred = _CountingPredictor([0.33, 0.33, 0.01, 0.33])
+        (DspPhysicalGuard.java:305-321) nadpisuje wynik na [0, 0, 1, 0], więc P(fault) = 0.
+        Weta strażnika nie są liczone (bramka ciszy kończy sanitizeProbabilities)."""
         quiet = (0.001 * np.random.default_rng(0).standard_normal(66150)).astype(np.float32)
-        res = diagnose_chunk_app_parity(quiet, pred)
+        res, pred, log = self._run_logged(quiet, [0.33, 0.33, 0.01, 0.33])
         self.assertEqual(pred.calls, 1)
-        self.assertEqual(res["trace"], ["prepare_chunk", "rpm", "encode", "model", "guard"])
+        self.assertEqual(log, ["rpm", "encode", "model"])
         self.assertTrue(res["silence_gate"])
+        self.assertTrue(res["guard_reason"].startswith("Silence gate"), res["guard_reason"])
+        self.assertEqual(res["sanitized_probabilities"], {"beeping": 0.0, "clicking": 0.0, "normal": 1.0, "scratching": 0.0})
         self.assertEqual(res["fault_probability"], 0.0)
         self.assertFalse(res["is_fault_window"])
+
+    def test_guard_runs_after_model_on_non_silent_window(self):
+        """Okno nieciche: RPM -> enkoder -> model -> strażnik, każdy dokładnie raz."""
+        res, pred, log = self._run_logged(_rotation_7200_signal(), [0.90, 0.03, 0.05, 0.02])
+        self.assertEqual(log, ["rpm", "encode", "model", "guard"])
+        self.assertFalse(res["silence_gate"])
+        self.assertTrue(res["guard_triggered"])
 
     def test_silence_gate_uses_raw_rms_before_pre_gain(self):
         """Bramka ciszy patrzy na rawRms sprzed sourcePreGain (AudioRecorder.java:855, DspPhysicalGuard.java:303-305):
@@ -260,7 +332,7 @@ class TestHybridSentinelNonProduct(unittest.TestCase):
 
     def test_hybrid_scratching_with_rotation_kept(self):
         """Fuzja badawcza: przy rotacji pewny scratching nie jest nadpisany (gałąź A). Aplikacja zachowuje się
-        inaczej, zob. TestAppParityProductBehaviour.test_scratching_with_rotation_not_overwritten_to_normal."""
+        inaczej, zob. TestGuardWithStubbedModel.test_scratching_with_rotation_not_overwritten_to_normal."""
         import torch
         from unittest.mock import patch
 

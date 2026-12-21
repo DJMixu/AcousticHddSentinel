@@ -50,7 +50,12 @@ from ml.hdd_audio_encoder import (
     FMIN,
     FMAX,
     CHUNK_DURATION,
+    SPLIT_MANIFEST_NAME,
+    split_manifest_sha256,
 )
+
+# Próg werdyktu aplikacji: P(fault) = 1 - P(normal) >= 0.70 (MainViewModel.java, ml/app_parity.py).
+APP_FAULT_THRESHOLD = 0.70
 
 
 def _find_git_common_root() -> Optional[Path]:
@@ -285,6 +290,87 @@ def collect_eval_files(eval_dir: Optional[Path]) -> List[Path]:
     return files
 
 
+def find_split_manifest_dir(data_dir: Path) -> Optional[Path]:
+    """Katalog z split_manifest.json: sam data_dir albo jego rodzic (dataset_encoded/train -> dataset_encoded)."""
+    for d in (Path(data_dir), Path(data_dir).parent):
+        if (d / SPLIT_MANIFEST_NAME).is_file():
+            return d
+    return None
+
+
+def check_split_manifest_provenance(expected_sha: Optional[str], data_dirs: Dict[str, Path]) -> Dict[str, Any]:
+    """
+    TODO L23-24: split_manifest.json katalogów kalibracji/ewaluacji musi zgadzać się z proweniencją checkpointu.
+    Rozbieżność albo brak manifestu przy znanym hashu to błąd. Checkpoint bez pola: ostrzeżenie.
+    Zwraca {nazwa: {"dir", "manifest", "sha256"}} z pełnymi ścieżkami.
+    """
+    info: Dict[str, Any] = {}
+    for name, d in data_dirs.items():
+        mdir = find_split_manifest_dir(d)
+        info[name] = {
+            "dir": str(Path(d).resolve()),
+            "manifest": str((mdir / SPLIT_MANIFEST_NAME).resolve()) if mdir else None,
+            "sha256": split_manifest_sha256(mdir) if mdir else None,
+        }
+    if not expected_sha:
+        print("  [Ostrzeżenie] Checkpoint nie zawiera split_manifest_sha256: nie można sprawdzić, "
+              "czy katalogi kalibracji/ewaluacji pochodzą z podziału użytego w treningu.")
+        return info
+    for name, rec in info.items():
+        if rec["sha256"] is None:
+            raise ValueError(
+                f"Brak {SPLIT_MANIFEST_NAME} dla {name}={rec['dir']} (szukano w katalogu i jego rodzicu), "
+                f"a checkpoint wymaga split_manifest_sha256={expected_sha}."
+            )
+        if rec["sha256"] != expected_sha:
+            raise ValueError(
+                f"Niezgodny split_manifest_sha256 dla {name}={rec['dir']}: manifest {rec['manifest']} ma "
+                f"{rec['sha256']}, checkpoint ma {expected_sha}. Katalog pochodzi z innego podziału danych."
+            )
+    return info
+
+
+def int8_verdict_parity(
+    fp32_probs: np.ndarray,
+    int8_probs: np.ndarray,
+    normal_idx: int,
+    threshold: float = APP_FAULT_THRESHOLD,
+) -> Dict[str, Any]:
+    """
+    Porównanie werdyktu aplikacji FP32 vs INT8: P(fault) = 1 - P(normal) >= threshold.
+    Wejścia: (N, C) prawdopodobieństwa. Zwraca liczbę i odsetek zmienionych werdyktów oraz max |dP(fault)|.
+    """
+    fp32_probs = np.asarray(fp32_probs, dtype=np.float64).reshape(-1, np.shape(fp32_probs)[-1])
+    int8_probs = np.asarray(int8_probs, dtype=np.float64).reshape(-1, np.shape(int8_probs)[-1])
+    if fp32_probs.shape != int8_probs.shape or fp32_probs.shape[0] == 0:
+        raise ValueError(f"Niezgodne/puste kształty FP32 {fp32_probs.shape} vs INT8 {int8_probs.shape}")
+    pf_fp32 = 1.0 - fp32_probs[:, normal_idx]
+    pf_int8 = 1.0 - int8_probs[:, normal_idx]
+    flips = int(np.sum((pf_fp32 >= threshold) != (pf_int8 >= threshold)))
+    n = int(fp32_probs.shape[0])
+    return {
+        "n": n,
+        "verdict_flips": flips,
+        "verdict_flip_rate": flips / n,
+        "max_abs_pfault_diff": float(np.max(np.abs(pf_fp32 - pf_int8))),
+        "threshold": float(threshold),
+    }
+
+
+def check_int8_verdict_gates(parity: Dict[str, Any], max_verdict_flip_rate: float, max_int8_prob_diff: float) -> None:
+    """Rzuca RuntimeError, gdy zmiana werdyktu lub max |dP(fault)| INT8 vs FP32 przekracza bramki."""
+    if parity["verdict_flip_rate"] > max_verdict_flip_rate:
+        raise RuntimeError(
+            f"INT8 zmienia werdykt aplikacji (P(fault) >= {parity['threshold']:.2f}) na "
+            f"{parity['verdict_flips']}/{parity['n']} oknach ({parity['verdict_flip_rate'] * 100:.2f}%), "
+            f"dozwolone <= {max_verdict_flip_rate * 100:.2f}%"
+        )
+    if parity["max_abs_pfault_diff"] > max_int8_prob_diff:
+        raise RuntimeError(
+            f"Max |P_INT8(fault) - P_FP32(fault)| = {parity['max_abs_pfault_diff']:.4f} > {max_int8_prob_diff:.4f}"
+        )
+
+
 def _evenly_spaced(items: List[Path], n: int) -> List[Path]:
     if len(items) <= n:
         return list(items)
@@ -301,7 +387,8 @@ def export_pipeline(
     max_calib_samples: int = 128,
     min_argmax_agreement: float = 0.95,
     max_fp32_prob_diff: float = 1e-4,
-    max_int8_prob_diff: Optional[float] = None,
+    max_int8_prob_diff: float = 0.1,
+    max_verdict_flip_rate: float = 0.01,
     max_parity_samples: int = 32,
     sync_android: bool = False,
 ) -> Dict[str, Any]:
@@ -345,6 +432,11 @@ def export_pipeline(
     else:
         state_dict = checkpoint
     split_manifest_sha = checkpoint.get("split_manifest_sha256") if isinstance(checkpoint, dict) else None
+    data_provenance = check_split_manifest_provenance(
+        split_manifest_sha, {"calibration_dir": resolved_calib, "eval_dir": resolved_eval}
+    )
+    if "normal" not in class_names:
+        raise ValueError(f"Brak klasy 'normal' w {class_names}: nie można policzyć P(fault) = 1 - P(normal).")
 
     use_smpc = bool(checkpoint.get("use_smpc", False)) if isinstance(checkpoint, dict) else False
     if isinstance(state_dict, dict) and "use_smpc_head" in state_dict:
@@ -389,8 +481,10 @@ def export_pipeline(
             min_argmax_agreement=min_argmax_agreement,
             max_fp32_prob_diff=max_fp32_prob_diff,
             max_int8_prob_diff=max_int8_prob_diff,
+            max_verdict_flip_rate=max_verdict_flip_rate,
             max_parity_samples=max_parity_samples,
             split_manifest_sha=split_manifest_sha,
+            data_provenance=data_provenance,
         )
         # Publikacja dopiero po pełnej weryfikacji; model_card.json jako ostatni (znacznik kompletnego zestawu).
         staged = sorted(p.name for p in staging.iterdir() if p.is_file())
@@ -438,9 +532,11 @@ def _export_and_verify(
     max_calib_samples: int,
     min_argmax_agreement: float,
     max_fp32_prob_diff: float,
-    max_int8_prob_diff: Optional[float],
+    max_int8_prob_diff: float,
+    max_verdict_flip_rate: float,
     max_parity_samples: int,
     split_manifest_sha: Optional[str],
+    data_provenance: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Zapisuje wszystkie artefakty do `staging` i weryfikuje je; każdy nieudany test rzuca wyjątek."""
     # 3. Przykładowy tensor wejściowy (1, 3, 128, 259) do eksportu/trace
@@ -598,6 +694,8 @@ def _export_and_verify(
     total_eval = 0
     max_prob_diffs: List[float] = []
     mean_prob_diffs: List[float] = []
+    fp32_all: List[np.ndarray] = []
+    int8_all: List[np.ndarray] = []
     for p in eval_files:
         sample = {"input_audio_tensor": _load_npy_as_nchw(p)}
         fp32_out = ort_session_fp32.run(None, sample)[0]
@@ -609,6 +707,8 @@ def _export_and_verify(
         diff = np.abs(fp32_out - int8_out)
         max_prob_diffs.append(float(np.max(diff)))
         mean_prob_diffs.append(float(np.mean(diff)))
+        fp32_all.append(fp32_out)
+        int8_all.append(int8_out)
 
         if int(np.argmax(fp32_out, axis=1)[0]) == int(np.argmax(int8_out, axis=1)[0]):
             argmax_matches += 1
@@ -623,16 +723,22 @@ def _export_and_verify(
         f"Zgodność argmax: {argmax_matches}/{total_eval} ({argmax_agreement * 100:.2f}%) | "
         f"Mean Abs Diff: {overall_mean_diff:.6f} | P99 Max Diff: {p99_max_diff:.6f} | Max Abs Diff: {overall_max_diff:.6f}"
     )
+    verdict_parity = int8_verdict_parity(
+        np.concatenate(fp32_all, axis=0), np.concatenate(int8_all, axis=0), class_names.index("normal")
+    )
+    print(
+        f"  [INT8 QDQ vs FP32] Werdykt P(fault) >= {verdict_parity['threshold']:.2f}: zmiany "
+        f"{verdict_parity['verdict_flips']}/{verdict_parity['n']} ({verdict_parity['verdict_flip_rate'] * 100:.2f}%, "
+        f"bramka <= {max_verdict_flip_rate * 100:.2f}%) | Max |dP(fault)|: {verdict_parity['max_abs_pfault_diff']:.4f} "
+        f"(bramka <= {max_int8_prob_diff:.4f})"
+    )
 
     if argmax_agreement < min_argmax_agreement:
         raise RuntimeError(
             f"Zgodność argmax INT8 QDQ vs FP32 zbyt niska: {argmax_agreement * 100:.2f}% "
             f"(wymagane >= {min_argmax_agreement * 100:.1f}%)"
         )
-    if max_int8_prob_diff is not None and overall_max_diff > max_int8_prob_diff:
-        raise RuntimeError(
-            f"Maksymalna różnica prawdopodobieństw INT8 vs FP32 {overall_max_diff:.4f} > {max_int8_prob_diff:.4f}"
-        )
+    check_int8_verdict_gates(verdict_parity, max_verdict_flip_rate, max_int8_prob_diff)
     print("  ✅ Weryfikacja ONNX FP32 / TorchScript / INT8 QDQ zakończona SUKCESEM!")
 
     # 8. Zapis metadanych i model card
@@ -680,16 +786,21 @@ def _export_and_verify(
             "format": "QDQ",
             "activation_type": "QUInt8",
             "weight_type": "QInt8",
-            "calibration_dir": str(resolved_calib.name),
+            "calibration_dir": str(resolved_calib.resolve()),
             "calibration_samples": len(calibration_reader.samples),
-            "eval_dir": str(resolved_eval),
+            "eval_dir": str(resolved_eval.resolve()),
             "eval_samples": total_eval,
             "argmax_agreement_vs_fp32": round(argmax_agreement, 4),
             "mean_abs_prob_diff_vs_fp32": round(overall_mean_diff, 6),
             "max_abs_prob_diff_vs_fp32": round(overall_max_diff, 6),
             "p99_max_abs_prob_diff_vs_fp32": round(p99_max_diff, 6),
             "min_argmax_agreement_gate": min_argmax_agreement,
-            "max_abs_prob_diff_gate": max_int8_prob_diff,
+            "verdict_threshold_pfault": verdict_parity["threshold"],
+            "verdict_flips_vs_fp32": verdict_parity["verdict_flips"],
+            "verdict_flip_rate_vs_fp32": round(verdict_parity["verdict_flip_rate"], 6),
+            "max_abs_pfault_diff_vs_fp32": round(verdict_parity["max_abs_pfault_diff"], 6),
+            "max_verdict_flip_rate_gate": max_verdict_flip_rate,
+            "max_abs_pfault_diff_gate": max_int8_prob_diff,
         },
         "verification": {
             "parity_samples_real": len(parity_files),
@@ -699,6 +810,8 @@ def _export_and_verify(
             "onnx_ir_version_max": MAX_ONNX_IR_VERSION,
         },
         "source_weights": str(resolved_weights.name),
+        "source_weights_path": str(resolved_weights.resolve()),
+        "data_provenance": data_provenance,
         "source_weights_sha256": _sha256_file(resolved_weights),
         "split_manifest_sha256": split_manifest_sha,
         "parameters_count": active_params,
@@ -865,7 +978,8 @@ if __name__ == "__main__":
     parser.add_argument("--eval-dir", default="dataset_encoded/validate", help="Katalog rozłącznych tensorów walidacyjnych .npy")
     parser.add_argument("--max-calib-samples", type=int, default=128, help="Maksymalna liczba próbek kalibracyjnych QDQ")
     parser.add_argument("--min-argmax-agreement", type=float, default=0.95, help="Bramka zgodności argmax INT8 vs FP32")
-    parser.add_argument("--max-int8-prob-diff", type=float, default=None, help="Opcjonalna bramka max |P_INT8 - P_FP32|")
+    parser.add_argument("--max-int8-prob-diff", type=float, default=0.1, help="Bramka max |P_INT8(fault) - P_FP32(fault)|, P(fault) = 1 - P(normal)")
+    parser.add_argument("--max-verdict-flip-rate", type=float, default=0.01, help="Bramka odsetka okien, w których INT8 zmienia werdykt P(fault) >= 0.70 względem FP32")
     parser.add_argument("--sync-android", action="store_true", default=False, help="Atomowo zsynchronizuj artefakty z android/app/src/main/assets/")
     args = parser.parse_args()
 
@@ -878,5 +992,6 @@ if __name__ == "__main__":
         max_calib_samples=args.max_calib_samples,
         min_argmax_agreement=args.min_argmax_agreement,
         max_int8_prob_diff=args.max_int8_prob_diff,
+        max_verdict_flip_rate=args.max_verdict_flip_rate,
         sync_android=args.sync_android,
     )

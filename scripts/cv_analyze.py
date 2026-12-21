@@ -9,7 +9,8 @@ Dla każdego wariantu (A/B/C) i foldu k:
   2. Ocena dysków testowych foldu k z tym biasem. Komitet (B): średnia prawdopodobieństw modeli, bias dodawany do
      logitu 'normal' każdego modelu.
 Reguła sesji jak w aplikacji i scripts/evaluate_acceptance.py: okno awaryjne przy P(fault) >= 0.70, sesja
-„awaria” przy >= 2 oknach (>= 1, gdy sesja ma 1 okno), okna z RMS < 0.002 mają P(fault) = 0.
+„awaria” przy >= 2 oknach wśród okien ocenionych przed wczesnym zatrzymaniem (ml/app_parity.session_verdict; brak
+reguły 1 z 1 — sesja 1-oknowa nigdy nie jest awarią), okna z RMS < 0.002 mają P(fault) = 0.
 Metryki: FPR i czułość z równą wagą dysków, 95% CI z bootstrapu po dyskach (179 dysków, każdy oceniany raz).
 
 Ablacja --with-dsp: przed regułą sesji prawdopodobieństwa przechodzą przez DSPAdversarialGuard (ml/), tak jak
@@ -34,11 +35,16 @@ for _p in (str(PROJECT_ROOT), str(PROJECT_ROOT / "ml"), str(PROJECT_ROOT / "scri
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+from ml.app_parity import session_verdict  # noqa: E402
+
 RUNS = PROJECT_ROOT / "cv_runs"
 CLASSES = ["beeping", "clicking", "normal", "scratching"]
 NORMAL = CLASSES.index("normal")
 FAULT_THRESHOLD = 0.70
-BIAS_GRID = np.round(np.arange(0.0, 8.0 + 1e-9, 0.05), 4)
+# Jedna siatka biasu dla CNN i ablacji DSP (ta sama rozdzielczość); bias < 0 dopuszczalny.
+BIAS_STEP = 0.05
+BIAS_MIN, BIAS_MAX = -2.0, 8.0
+BIAS_GRID = np.round(np.arange(BIAS_MIN, BIAS_MAX + 1e-9, BIAS_STEP), 4)
 
 
 def load_run(csv_path: Path):
@@ -67,11 +73,11 @@ def drive_scores(meta, p_fault):
     """Wynik dysku = odsetek sesji oznaczonych jako awaria. Zwraca {(is_fault, drive, class): score}."""
     sess = defaultdict(list)
     for (f, cls, drive, s, w, n, g), pf in zip(meta, p_fault):
-        sess[(f, cls, drive, s, n)].append(0.0 if g else pf)
+        sess[(f, cls, drive, s, n)].append((w, 0.0 if g else float(pf)))  # okno wyciszone = nie-awaria
     per_drive = defaultdict(list)
-    for (f, cls, drive, s, n), pfs in sess.items():
-        need = 1 if n == 1 else 2
-        per_drive[(cls != "normal", drive)].append(sum(p >= FAULT_THRESHOLD for p in pfs) >= need)
+    for (f, cls, drive, s, n), wins in sess.items():
+        pfs = [pf for _, pf in sorted(wins)]  # kolejność okien ma znaczenie dla wczesnego zatrzymania
+        per_drive[(cls != "normal", drive)].append(session_verdict(pfs, threshold=FAULT_THRESHOLD))
     return {k: float(np.mean(v)) for k, v in per_drive.items()}
 
 
@@ -79,6 +85,24 @@ def fpr_sens(scores):
     n = [v for (f, _), v in scores.items() if not f]
     a = [v for (f, _), v in scores.items() if f]
     return (float(np.mean(n)) if n else float("nan")), (float(np.mean(a)) if a else float("nan")), len(n), len(a)
+
+
+def select_bias(grid, curves, pool, target_fpr, min_normal_drives):
+    """Najmniejszy bias z FPR(puli) <= target_fpr. Zwraca (indeks, met). Gdy żaden bias nie spełnia celu:
+    indeks o najniższym FPR (przy remisie najmniejszy bias) i met=False — wywołujący musi to zapisać."""
+    best_bi, best_fpr = None, float("inf")
+    for bi in range(len(grid)):
+        merged = {}
+        for k in pool:
+            merged.update(curves[k][bi])
+        fpr, _, n_norm, _ = fpr_sens(merged)
+        if n_norm < min_normal_drives:
+            raise SystemExit(f"Za mało zdrowych dysków w puli kalibracyjnej: {n_norm}")
+        if fpr <= target_fpr:
+            return bi, True
+        if fpr < best_fpr:
+            best_bi, best_fpr = bi, fpr
+    return (best_bi if best_bi is not None else len(grid) - 1), False
 
 
 def bootstrap(values, n_boot, rng):
@@ -159,22 +183,14 @@ def test_scores_for_variant(vdir: Path, args, dsp: DspCache | None):
         return drive_scores(meta, 1.0 - p[:, NORMAL])
 
     def first_ok(grid, curves, pool):
-        for bi in range(len(grid)):
-            merged = {}
-            for k in pool:
-                merged.update(curves[k][bi])
-            fpr, _, n_norm, _ = fpr_sens(merged)
-            if n_norm < args.min_normal_drives:
-                raise SystemExit(f"Za mało zdrowych dysków w puli kalibracyjnej: {n_norm}")
-            if fpr <= args.target_fpr:
-                return bi
-        return len(grid) - 1
+        return select_bias(grid, curves, pool, args.target_fpr, args.min_normal_drives)
 
     out = {}
     for with_dsp in [False] + ([True] if dsp is not None else []):
-        # Strażnik DSP kosztuje ~16 ms na okno: w trybie DSP siatka ma krok 0.25, wejścia strażnika liczone są
-        # raz, a pary (fold, bias) idą równolegle (fork dziedziczy pamięć podręczną).
-        grid = BIAS_GRID[::5] if with_dsp else BIAS_GRID
+        # Ta sama siatka co CNN (różna rozdzielczość zmieniała wynik o rząd efektu DSP). Strażnik DSP kosztuje
+        # ~16 ms na okno: wejścia strażnika liczone są raz, a pary (fold, bias) idą równolegle (fork dziedziczy
+        # pamięć podręczną).
+        grid = BIAS_GRID
         if with_dsp:
             for fold in folds:
                 for f in sorted({m[0] for m in data[fold][0]}):
@@ -190,13 +206,22 @@ def test_scores_for_variant(vdir: Path, args, dsp: DspCache | None):
                 curves[fold].append(sc)
         else:
             curves = {fold: [fold_scores(fold, b, False) for b in grid] for fold in folds}
-        scores, biases = {}, {}
+        scores, biases, unmet = {}, {}, []
+        mode = "cnn+dsp" if with_dsp else "cnn"
         for fold in folds:
-            bi = first_ok(grid, curves, [k for k in folds if k != fold])
+            bi, met = first_ok(grid, curves, [k for k in folds if k != fold])
             biases[fold] = float(grid[bi])
+            if not met:
+                unmet.append(fold)
             scores.update(curves[fold][bi])
-        pooled_bias = float(grid[first_ok(grid, curves, folds)])
-        out["cnn+dsp" if with_dsp else "cnn"] = (scores, biases, pooled_bias)
+        pbi, pooled_met = first_ok(grid, curves, folds)
+        pooled_bias = float(grid[pbi])
+        if not pooled_met:
+            unmet.append("pooled_oof")
+        if unmet:
+            print(f"UWAGA {vdir.name} {mode}: cel FPR {args.target_fpr} nieosiągalny na siatce "
+                  f"[{BIAS_MIN}, {BIAS_MAX}] dla {unmet}; użyto biasu o najniższym FPR", file=sys.stderr)
+        out[mode] = (scores, biases, pooled_bias, unmet)
     return out, drive_classes
 
 
@@ -233,6 +258,28 @@ def paired_diff(sa, sb, args):
     return res
 
 
+def paired_diff_by_repeat(per_rep_a, per_rep_b, args):
+    """B − A parowane w obrębie tego samego powtórzenia (B rep_k vs A rep_k, tylko wspólne powtórzenia).
+    Różnica dysku = średnia (B_k − A_k) po wspólnych powtórzeniach; bootstrap par po dyskach."""
+    common = sorted(set(per_rep_a) & set(per_rep_b))
+    res = {"n_pairs": len(common), "repeats": common, "per_repeat": {}}
+    if not common:
+        res.update({"fpr": [float("nan")] * 3, "sensitivity": [float("nan")] * 3})
+        return res
+    deltas = defaultdict(list)
+    for r in common:
+        sa, sb = per_rep_a[r], per_rep_b[r]
+        res["per_repeat"][str(r)] = paired_diff(sa, sb, args)
+        for k in sa:
+            if k in sb:
+                deltas[k].append(sb[k] - sa[k])
+    rng = np.random.default_rng(args.seed + 1)
+    for name, is_fault in (("fpr", False), ("sensitivity", True)):
+        d = [float(np.mean(v)) for k, v in sorted(deltas.items()) if k[0] == is_fault]
+        res[name] = bootstrap(d, args.bootstrap, rng) if d else [float("nan")] * 3
+    return res
+
+
 def fmt(r):
     return (f"FPR {r['fpr']*100:5.1f}% (CI {r['fpr_ci95'][0]*100:4.1f}–{r['fpr_ci95'][1]*100:4.1f}) | "
             f"czułość {r['sensitivity']*100:5.1f}% (CI {r['sensitivity_ci95'][0]*100:4.1f}–{r['sensitivity_ci95'][1]*100:4.1f}) | "
@@ -264,6 +311,7 @@ def main():
              f"Cel FPR przy doborze biasu (cross-fit): {args.target_fpr:.0%}. Kryteria: FPR ≤ 5%, czułość ≥ 85% "
              f"(sesja 9 s, ≥2 okna z P(fault) ≥ 0.70, równa waga dysków, 95% CI bootstrap po dyskach).", ""]
     all_scores = defaultdict(lambda: defaultdict(list))  # (variant, mode) -> drive key -> [score per repeat]
+    rep_scores = defaultdict(dict)  # (variant, mode) -> repeat -> {drive key: score}
     drive_classes = defaultdict(set)
     for r in repeats:
         root = RUNS if r == 0 else RUNS / f"rep{r}"
@@ -277,13 +325,16 @@ def main():
             modes, dc = test_scores_for_variant(vdir, args, dsp)
             for d, cs in dc.items():
                 drive_classes[d] |= cs
-            for mode, (scores, biases, pooled_bias) in modes.items():
-                res = summarize(scores, dc, args, {"bias_per_fold": biases, "bias_pooled_oof": pooled_bias})
+            for mode, (scores, biases, pooled_bias, unmet) in modes.items():
+                res = summarize(scores, dc, args, {"bias_per_fold": biases, "bias_pooled_oof": pooled_bias,
+                                                   "bias_target_unmet": unmet})
                 report["per_repeat"].setdefault(str(r), {}).setdefault(v, {})[mode] = res
+                rep_scores[(v, mode)][r] = scores
                 for k, val in scores.items():
                     all_scores[(v, mode)][k].append(val)
+                warn = f" | UWAGA: cel FPR nieosiągnięty dla {unmet}" if unmet else ""
                 lines.append(f"- powt. {r}, {v} {mode}: {fmt(res)} | bias cross-fit {sorted(set(biases.values()))}, "
-                             f"bias całej puli {pooled_bias}")
+                             f"bias całej puli {pooled_bias}{warn}")
     lines += ["", "## Łącznie (średnia ocena dysku z powtórzeń)", ""]
     combined = {}
     for (v, mode), per_drive in sorted(all_scores.items()):
@@ -294,13 +345,16 @@ def main():
         report["combined"].setdefault(v, {})[mode] = res
         ok = all(res["criteria"].values())
         lines.append(f"- **{v} {mode}** ({n_rep} powt.): {fmt(res)} | kryteria z CI: {'TAK' if ok else 'NIE'}")
-    lines += ["", "## Różnica względem A (ten sam dysk, bootstrap par)", ""]
-    for (v, mode), sc in sorted(combined.items()):
+    lines += ["", "## Różnica względem A (ten sam dysk i to samo powtórzenie, bootstrap par)", ""]
+    for (v, mode) in sorted(combined):
         if v == "A" or ("A", mode) not in combined:
             continue
-        d = paired_diff(combined[("A", mode)], sc, args)
+        d = paired_diff_by_repeat(rep_scores[("A", mode)], rep_scores[(v, mode)], args)
         report["paired_vs_A"].setdefault(v, {})[mode] = d
-        lines.append(f"- {v} − A ({mode}): ΔFPR {d['fpr'][0]*100:+.1f} pp (CI {d['fpr'][1]*100:+.1f}…{d['fpr'][2]*100:+.1f}), "
+        if not d["n_pairs"]:
+            lines.append(f"- {v} − A ({mode}): brak wspólnych powtórzeń, pominięto")
+            continue
+        lines.append(f"- {v} − A ({mode}, par powtórzeń: {d['n_pairs']}, powt. {d['repeats']}): ΔFPR {d['fpr'][0]*100:+.1f} pp (CI {d['fpr'][1]*100:+.1f}…{d['fpr'][2]*100:+.1f}), "
                      f"Δczułość {d['sensitivity'][0]*100:+.1f} pp (CI {d['sensitivity'][1]*100:+.1f}…{d['sensitivity'][2]*100:+.1f})")
     for v in variants:
         if ("%s" % v, "cnn") in combined and (v, "cnn+dsp") in combined:

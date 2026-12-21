@@ -243,13 +243,29 @@ class TestEncoder(unittest.TestCase):
         out_cl = normalize_tensor_zscore(np.moveaxis(cf, 0, -1).copy(), channel_axis=-1)
         self.assertTrue(np.array_equal(out_cf, np.moveaxis(out_cl, -1, 0)))
         self.assertTrue(out_cf.flags.c_contiguous)
-        batch = (rng.standard_normal((2, 3, 8, 10)) * 4).astype(np.float32)
+        # Kanał 0: std ~4 (> min_std 1.0); kanał 1: std ~0.03 (< 0.15); kanał 2: std ~0.03 (< 0.08):
+        # progi min_std kanałów 1 i 2 muszą zadziałać.
+        batch = rng.standard_normal((2, 3, 8, 10)).astype(np.float32)
+        batch[:, 0] *= 4.0
+        batch[:, 1] = batch[:, 1] * 0.03 + 0.5
+        batch[:, 2] = batch[:, 2] * 0.03 - 0.2
         out_b = normalize_tensor_zscore(batch, channel_axis=1)
         self.assertEqual(out_b.shape, batch.shape)
-        for c, min_std in enumerate((1.0, 0.15, 0.08)):
+        # 4D (B, C, H, W) z osią kanału 1 == produkcyjna funkcja na każdej próbce sklejonej w jeden tensor CF.
+        joined_cf = np.ascontiguousarray(np.moveaxis(batch, 1, 0))  # (C, B, H, W)
+        np.testing.assert_array_equal(
+            out_b, np.moveaxis(normalize_tensor_zscore(joined_cf, channel_axis=0), 0, 1))
+        for c in (1, 2):
             ch = batch[:, c]
-            expected = (ch - ch.mean()) / max(float(ch.std()), min_std)
-            np.testing.assert_allclose(out_b[:, c], expected, rtol=1e-5, atol=1e-5)
+            self.assertLess(float(ch.std()), (0.15, 0.08)[c - 1])
+            # Próg min_std działa: wynik ma std < 1 (nie jest rozciągnięty do jednostkowego odchylenia).
+            self.assertLess(float(out_b[:, c].std()), 0.5)
+            self.assertAlmostEqual(float(out_b[:, c].mean()), 0.0, delta=1e-5)
+        # Kanał 0 (std > min_std): zwykły z-score, std ~1.
+        self.assertAlmostEqual(float(out_b[:, 0].std()), 1.0, delta=1e-4)
+        # Konkretne wartości progów: std(out) = std(ch) / min_std.
+        for c, min_std in ((1, 0.15), (2, 0.08)):
+            self.assertAlmostEqual(float(out_b[:, c].std()), float(batch[:, c].std()) / min_std, delta=1e-4)
 
     def test_zscore_non_finite_like_java(self):
         rng = np.random.default_rng(2)
@@ -280,7 +296,8 @@ class TestEncoder(unittest.TestCase):
             inp = Path(tmp) / "categorized"
             out = Path(tmp) / "encoded"
             (inp / "clicking").mkdir(parents=True)
-            for name in ("dup.wav", "dup.flac"):
+            # Prefiks train-only: kontrola mapy dysków ich nie dotyczy, test sprawdza tylko kolizje nazw.
+            for name in ("synth_dup.wav", "synth_dup.flac"):
                 (inp / "clicking" / name).write_bytes(b"")
             out.mkdir()
             sentinel = out / "keep.txt"

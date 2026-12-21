@@ -191,7 +191,8 @@ class TestExportSafety(unittest.TestCase):
         cls._tmp = tempfile.TemporaryDirectory()
         cls.tmp = Path(cls._tmp.name)
         cls.ds = _make_encoded_dataset(cls.tmp / "enc", per_class=1)
-        cls.weights = _make_checkpoint(cls.tmp / "model.pt", 0.3, "c" * 64, with_stale=False)
+        cls.manifest_sha = split_manifest_sha256(cls.ds)
+        cls.weights = _make_checkpoint(cls.tmp / "model.pt", 0.3, cls.manifest_sha, with_stale=False)
         cls.classes_json = cls.tmp / "classes.json"
         cls.classes_json.write_text(json.dumps({str(i): c for i, c in enumerate(CLASSES)}), encoding="utf-8")
 
@@ -247,18 +248,41 @@ class TestExportSafety(unittest.TestCase):
     def test_successful_export_constraints(self):
         import onnx
         out = self._out_dir_with_sentinel("out_ok")
-        meta = self._export(out, min_argmax_agreement=0.0)
+        # Bramki domyślne (argmax 0.95, zmiana werdyktu <= 1%, max |dP(fault)| <= 0.1): realny parytet INT8.
+        meta = self._export(out)
         for name in ("best_hdd_cnn_model.onnx", "best_hdd_cnn_model_int8.onnx"):
             g = onnx.load(str(out / name))
             self.assertLessEqual(g.ir_version, export_model.MAX_ONNX_IR_VERSION, name)
             self.assertNotIn("ai.onnx.ml", {o.domain for o in g.opset_import}, name)
         self.assertEqual(meta["classes"], CLASSES)
-        self.assertEqual(meta["split_manifest_sha256"], "c" * 64)
+        self.assertEqual(meta["split_manifest_sha256"], self.manifest_sha)
+        q = meta["quantization"]
+        self.assertGreaterEqual(q["argmax_agreement_vs_fp32"], 0.95)
+        self.assertEqual(q["verdict_flips_vs_fp32"], 0)
+        self.assertLessEqual(q["max_abs_pfault_diff_vs_fp32"], 0.1)
+        self.assertEqual(q["calibration_dir"], str((self.ds / "train").resolve()))
+        self.assertEqual(q["eval_dir"], str((self.ds / "validate").resolve()))
+        prov = meta["data_provenance"]
+        self.assertEqual(prov["eval_dir"]["manifest"], str((self.ds / "split_manifest.json").resolve()))
+        self.assertEqual(prov["calibration_dir"]["sha256"], self.manifest_sha)
         self.assertLess(max(meta["verification"]["max_abs_prob_diff_vs_pytorch"].values()), 1e-4)
         self.assertEqual(meta["quantization"]["eval_samples"], 4)
         card = json.loads((out / "model_card.json").read_text(encoding="utf-8"))
         self.assertEqual(card["artifact_sha256"]["onnx_fp32"], _sha(out / "best_hdd_cnn_model.onnx"))
         self.assertEqual([p.name for p in out.parent.iterdir() if ".staging_" in p.name], [])
+
+    def test_manifest_mismatch_raises_before_export(self):
+        out = self._out_dir_with_sentinel("out_manifest")
+        snap = _dir_snapshot(out)
+        other = _make_encoded_dataset(self.tmp / "enc_other", per_class=1, seed=1)
+        manifest = json.loads((other / SPLIT_MANIFEST_NAME).read_text(encoding="utf-8"))
+        manifest["seed"] = 7  # inny podział -> inny hash
+        (other / SPLIT_MANIFEST_NAME).write_text(json.dumps(manifest), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "split_manifest_sha256"):
+            self._export(out, eval_dir=str(other / "validate"))
+        with self.assertRaisesRegex(ValueError, "split_manifest_sha256"):
+            self._export(out, calibration_dir=str(other / "train"))
+        self._assert_unchanged(out, snap)
 
     def test_sync_android_missing_file_raises(self):
         src = self.tmp / "sync_src"
@@ -270,6 +294,97 @@ class TestExportSafety(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             export_model.sync_android_assets(src, dst)
         self.assertEqual(list(dst.iterdir()), [], "Częściowa synchronizacja przed błędem")
+
+
+class TestInt8VerdictGates(unittest.TestCase):
+    """TODO L23: bramka zmiany werdyktu P(fault) = 1 - P(normal) >= 0.70 i max |dP(fault)| INT8 vs FP32."""
+
+    NORMAL = CLASSES.index("normal")
+
+    @staticmethod
+    def _probs(p_normal):
+        p_normal = np.asarray(p_normal, dtype=np.float32)
+        rest = (1.0 - p_normal) / 3.0
+        out = np.stack([rest, rest, p_normal, rest], axis=1)
+        return out
+
+    def test_identical_outputs_pass(self):
+        p = self._probs([0.1, 0.5, 0.9])
+        par = export_model.int8_verdict_parity(p, p, self.NORMAL)
+        self.assertEqual(par["verdict_flips"], 0)
+        self.assertEqual(par["max_abs_pfault_diff"], 0.0)
+        export_model.check_int8_verdict_gates(par, 0.01, 0.1)
+
+    def test_verdict_flip_detected_even_when_argmax_same(self):
+        # P(normal) 0.31 -> 0.29: P(fault) 0.69 -> 0.71, werdykt się zmienia, argmax (normal) bez zmian.
+        fp32 = self._probs([0.31] + [0.9] * 99)
+        int8 = self._probs([0.29] + [0.9] * 99)
+        self.assertTrue(np.array_equal(fp32.argmax(1), int8.argmax(1)))
+        par = export_model.int8_verdict_parity(fp32, int8, self.NORMAL)
+        self.assertEqual(par["verdict_flips"], 1)
+        self.assertAlmostEqual(par["verdict_flip_rate"], 0.01)
+        self.assertAlmostEqual(par["max_abs_pfault_diff"], 0.02, places=5)
+        export_model.check_int8_verdict_gates(par, 0.01, 0.1)  # 1% == bramka: przechodzi
+        with self.assertRaisesRegex(RuntimeError, "zmienia werdykt"):
+            export_model.check_int8_verdict_gates(par, 0.005, 0.1)
+
+    def test_threshold_boundary_is_inclusive(self):
+        # P(fault) = 0.70 dokładnie to awaria (>=), jak w aplikacji.
+        fp32 = np.array([[0.1, 0.1, 0.3, 0.5]], dtype=np.float64)
+        int8 = np.array([[0.1, 0.1, 0.3, 0.5]], dtype=np.float64)
+        self.assertEqual(export_model.int8_verdict_parity(fp32, int8, self.NORMAL)["verdict_flips"], 0)
+        int8b = np.array([[0.1, 0.1, 0.30001, 0.49999]], dtype=np.float64)
+        self.assertEqual(export_model.int8_verdict_parity(fp32, int8b, self.NORMAL)["verdict_flips"], 1)
+
+    def test_large_pfault_diff_without_flip_fails(self):
+        fp32 = self._probs([0.05, 0.9])
+        int8 = self._probs([0.25, 0.9])  # P(fault) 0.95 -> 0.75: bez zmiany werdyktu, ale |dP| = 0.2
+        par = export_model.int8_verdict_parity(fp32, int8, self.NORMAL)
+        self.assertEqual(par["verdict_flips"], 0)
+        with self.assertRaisesRegex(RuntimeError, "P_INT8\\(fault\\)"):
+            export_model.check_int8_verdict_gates(par, 0.01, 0.1)
+        export_model.check_int8_verdict_gates(par, 0.01, 0.25)
+
+    def test_shape_mismatch_raises(self):
+        with self.assertRaises(ValueError):
+            export_model.int8_verdict_parity(self._probs([0.1]), self._probs([0.1, 0.2]), self.NORMAL)
+
+
+class TestManifestProvenance(unittest.TestCase):
+    """TODO L24: split_manifest_sha256 katalogów kalibracji/ewaluacji vs checkpoint."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.ds = _make_encoded_dataset(Path(self._tmp.name) / "enc", per_class=1)
+        self.sha = split_manifest_sha256(self.ds)
+        self.dirs = {"calibration_dir": self.ds / "train", "eval_dir": self.ds / "validate"}
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_match_returns_resolved_paths(self):
+        info = export_model.check_split_manifest_provenance(self.sha, self.dirs)
+        self.assertEqual(info["eval_dir"]["dir"], str((self.ds / "validate").resolve()))
+        self.assertEqual(info["calibration_dir"]["sha256"], self.sha)
+
+    def test_mismatch_raises(self):
+        with self.assertRaisesRegex(ValueError, "Niezgodny split_manifest_sha256"):
+            export_model.check_split_manifest_provenance("0" * 64, self.dirs)
+
+    def test_missing_manifest_with_expected_sha_raises(self):
+        lone = Path(self._tmp.name) / "lone" / "validate"
+        lone.mkdir(parents=True)
+        with self.assertRaisesRegex(ValueError, "Brak split_manifest.json"):
+            export_model.check_split_manifest_provenance(self.sha, {"eval_dir": lone})
+
+    def test_legacy_checkpoint_warns(self):
+        import contextlib
+        import io
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            info = export_model.check_split_manifest_provenance(None, self.dirs)
+        self.assertIn("Ostrzeżenie", buf.getvalue())
+        self.assertEqual(info["eval_dir"]["sha256"], self.sha)
 
 
 if __name__ == "__main__":

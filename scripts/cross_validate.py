@@ -43,6 +43,7 @@ from hdd_audio_encoder import (  # noqa: E402
     AUDIO_EXTENSIONS, CHUNK_DURATION, RMS_SILENCE_THRESHOLD, TARGET_SR, encode_audio_chunk, encode_file_to_dir,
     load_drive_map, loop_pad_with_crossfade, resolve_group_key, write_split_manifest,
 )
+from ml.app_parity import session_verdict  # noqa: E402
 
 CATEGORIZED = PROJECT_ROOT / "dataset_categorized"
 CACHE = PROJECT_ROOT / "cv_cache"
@@ -177,7 +178,11 @@ def cmd_prepare(args):
 
 # ----------------------------------------------------------------------------- train
 def session_windows(y: np.ndarray):
-    """Sesje 9 s, okna 3 s z krokiem 1.5 s (jak AudioRecorder w aplikacji); krótkie nagranie -> 1 okno z loop-pad."""
+    """Sesje 9 s, okna 3 s z krokiem 1.5 s (jak AudioRecorder w aplikacji); krótkie nagranie -> 1 okno z loop-pad.
+
+    Ten skrypt zapisuje tylko logity okien; werdykt sesji liczy wyłącznie ml/app_parity.session_verdict
+    (>= 2 okna, wczesne zatrzymanie jak MainViewModel, ogony < 5 okien bez reguły 1-z-1), zob. session_is_fault.
+    """
     if len(y) < WIN:
         return [[loop_pad_with_crossfade(y, WIN)]]
     out = []
@@ -187,6 +192,11 @@ def session_windows(y: np.ndarray):
         if wins:
             out.append(wins)
     return out
+
+
+def session_is_fault(window_pfaults, threshold: float = 0.70) -> bool:
+    """Werdykt sesji z P(fault) okien (okna wyciszone: P(fault) = 0) — jedyna reguła: app_parity.session_verdict."""
+    return session_verdict(window_pfaults, threshold=threshold)
 
 
 def session_logits(weights: Path, fold_dir: Path, out_csv: Path, device: str):

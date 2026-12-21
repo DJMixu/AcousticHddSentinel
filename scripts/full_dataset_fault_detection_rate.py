@@ -103,6 +103,7 @@ def run_full_dataset_test(encoded_dir: Path = ENCODED_DIR, allow_legacy_split: b
     }
 
     start_time = time.time()
+    total_failed_files: List[Dict[str, str]] = []
 
     for split in splits:
         is_train = (split == "train")
@@ -117,6 +118,7 @@ def run_full_dataset_test(encoded_dir: Path = ENCODED_DIR, allow_legacy_split: b
         split_dsp_det_50 = 0
         split_raw_fp_70 = 0
         split_dsp_fp_70 = 0
+        split_failed: List[Dict[str, str]] = []
 
         for fpath, cls in file_tuples:
             if cls not in class_stats:
@@ -126,6 +128,7 @@ def run_full_dataset_test(encoded_dir: Path = ENCODED_DIR, allow_legacy_split: b
                 y, _ = librosa.load(str(fpath), sr=TARGET_SR, mono=True)
             except Exception as e:
                 print(f"  [WARN] Błąd odczytu {fpath.name}: {e}")
+                split_failed.append({"file": fpath.name, "error": f"{type(e).__name__}: {e}"})
                 continue
 
             chunks = slice_waveform(y, sr=TARGET_SR, is_train=is_train)
@@ -191,6 +194,11 @@ def run_full_dataset_test(encoded_dir: Path = ENCODED_DIR, allow_legacy_split: b
                     if dsp_fault_prob >= 0.70:
                         split_dsp_fp_70 += 1
 
+        if split_failed:
+            print(f"  [WARN] {split}: pominięto {len(split_failed)} plików z powodu błędów odczytu: "
+                  f"{[f['file'] for f in split_failed]}")
+            total_failed_files.extend({"split": split, **f} for f in split_failed)
+
         raw_rec_70 = (split_raw_det_70 / split_faults * 100.0) if split_faults > 0 else 0.0
         dsp_rec_70 = (split_dsp_det_70 / split_faults * 100.0) if split_faults > 0 else 0.0
         raw_rec_50 = (split_raw_det_50 / split_faults * 100.0) if split_faults > 0 else 0.0
@@ -214,7 +222,9 @@ def run_full_dataset_test(encoded_dir: Path = ENCODED_DIR, allow_legacy_split: b
             "raw_rec_50": raw_rec_50,
             "dsp_rec_50": dsp_rec_50,
             "raw_fpr_70": raw_fpr_70,
-            "dsp_fpr_70": dsp_fpr_70
+            "dsp_fpr_70": dsp_fpr_70,
+            "file_errors": len(split_failed),
+            "failed_files": split_failed,
         }
 
     elapsed = time.time() - start_time
@@ -258,6 +268,10 @@ def run_full_dataset_test(encoded_dir: Path = ENCODED_DIR, allow_legacy_split: b
         pct = (det / tot * 100.0) if tot > 0 else 0.0
         print(f"{c:<25} | {tot:<15} | {det:<15} | {pct:>13.2f}%")
 
+    if total_failed_files:
+        print(f"\n[WARN] Pominięto łącznie {len(total_failed_files)} plików z powodu błędów odczytu "
+              f"(liczby wyżej ich nie obejmują).")
+
     # Zapis do JSON
     report_file = PROJECT_ROOT / "training_output" / "full_dataset_fault_detection_summary.json"
     report_file.parent.mkdir(parents=True, exist_ok=True)
@@ -268,6 +282,8 @@ def run_full_dataset_test(encoded_dir: Path = ENCODED_DIR, allow_legacy_split: b
         "overall_dsp_recall_70": overall_dsp_rec_70,
         "overall_dsp_recall_50": overall_dsp_rec_50,
         "overall_dsp_recall_argmax": overall_dsp_rec_argmax,
+        "file_errors": len(total_failed_files),
+        "failed_files": total_failed_files,
         "splits": overall_stats,
         "class_breakdown": {
             c: {

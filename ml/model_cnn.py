@@ -238,6 +238,30 @@ class AcousticHddSentinelCNN(nn.Module):
                     state_dict[full_key] = getattr(self, opt_name).detach().clone()
 
         super()._load_from_state_dict(state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs)
+        msg = self._normal_bias_inconsistency_message()
+        if msg is not None:
+            error_msgs.append(msg)
+
+    def _normal_bias_inconsistency_message(self) -> Optional[str]:
+        """
+        Spójność biasu (TODO 2026-12-21): forward() dodaje normal_logit_bias wyłącznie w gałęzi Open-Set (eval).
+        Niezerowy bias przy use_open_set=False byłby po cichu ignorowany, więc to stan niespójny.
+        Zwraca komunikat błędu albo None, gdy stan jest spójny.
+        """
+        bias = float(self.normal_logit_bias.item())
+        if bias != 0.0 and not bool(self.use_open_set.item()):
+            return (
+                f"normal_logit_bias={bias:.4f} != 0 przy use_open_set=False: forward() stosuje bias tylko "
+                "w gałęzi Open-Set, więc zostałby po cichu zignorowany. Włącz Open-Set (set_fault_prototypes) "
+                "albo wyzeruj normal_logit_bias."
+            )
+        return None
+
+    def check_normal_bias_consistency(self) -> None:
+        """Rzuca ValueError, jeśli normal_logit_bias != 0 przy wyłączonym Open-Set."""
+        msg = self._normal_bias_inconsistency_message()
+        if msg is not None:
+            raise ValueError(msg)
 
     @staticmethod
     def _normalize_input_layout(x: torch.Tensor) -> torch.Tensor:
@@ -378,6 +402,9 @@ class AcousticHddSentinelCNN(nn.Module):
                 if 0 <= norm_idx < self.num_classes:
                     full_suppression[:, norm_idx] = full_suppression[:, norm_idx] + self.normal_logit_bias
             logits = logits + full_suppression
+        elif not self.training:
+            # Bias bez Open-Set nie jest stosowany: zamiast cicho go pominąć, zgłoś niespójność.
+            self.check_normal_bias_consistency()
 
         if return_logits:
             return logits

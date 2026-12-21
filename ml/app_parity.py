@@ -214,7 +214,139 @@ def diagnose_chunk_app_parity(
     }
 
 
+OOD_VETO_MASS_EPS = 1e-6
+
+
+def ambient_ood_window(guard_ood_flag: bool, silence_gate: bool,
+                       raw_probs: Sequence[float], sanitized_probs: Sequence[float],
+                       eps: float = OOD_VETO_MASS_EPS) -> bool:
+    """Whether a window counts as ambient/OOD (mirror of MainViewModel.isAmbientOodWindow).
+
+    The silence gate always counts. A guard OOD flag (fan, city traffic, coil whine, metronome)
+    counts only if the veto actually moved probability mass to ``normal``
+    (P_san(normal) - P_raw(normal) > eps). Probabilities are in CLASSES order
+    (beeping, clicking, normal, scratching).
+    """
+    if silence_gate:
+        return True
+    if not guard_ood_flag or raw_probs is None or sanitized_probs is None:
+        return False
+    if len(raw_probs) < 3 or len(sanitized_probs) < 3:
+        return False
+    moved = float(np.float32(sanitized_probs[2]) - np.float32(raw_probs[2]))
+    return moved > eps
+
+
 def app_session_is_fault(window_results: Sequence[Dict[str, Any]]) -> bool:
     """Fault part of MainViewModel.computeFinalVerdict (:583-598): >= 2 fault windows, or 1 if single window."""
     n_fault = sum(1 for r in window_results if r["is_fault_window"])
     return n_fault >= 2 or (len(window_results) == 1 and n_fault >= 1)
+
+
+# ----------------------------------------------------------------------------- session rules
+# Single shared implementation of the session rules (CV scripts, acceptance, simulation).
+SESSION_MAX_WINDOWS = 5  # MainViewModel: windows 0..4 (9 s, 3 s windows, step 1.5 s)
+FAULT_WINDOW_THRESHOLD = 0.70
+HEALTHY_ROTATION_CONFIDENCE = 0.80
+HEALTHY_CONSENSUS_CONFIDENCE = 0.70
+
+EARLY_STOP_NONE = "none"
+EARLY_STOP_FAULT_CONFIRMED = "fault_confirmed"
+EARLY_STOP_HEALTHY_WITH_ROTATION = "healthy_with_rotation"
+EARLY_STOP_HEALTHY_CONSENSUS = "healthy_consensus"
+
+
+def early_stop_reason(fault_window_count: int, is_fault_window: bool, has_rotation: bool, confidence: float,
+                      window_count: int, prev1_anomaly: bool, prev2_anomaly: bool) -> str:
+    """1:1 port of MainViewModel.evaluateEarlyStop (called from onWindowReady after each window).
+
+    1. fault_window_count >= 2 (current window included): fault confirmed.
+    2. "Healthy" rules (healthy window + rotation + P(normal) >= 0.80; 3 consecutive healthy windows with
+       P(normal) >= 0.70) apply ONLY when fault_window_count == 0, so a single fault window can still be
+       confirmed by later windows. This is the corrected rule (older app versions and the old Python copies
+       also stopped "healthy" after one fault window).
+
+    ``confidence`` is the app's per-window confidence: for a non-fault window it is P(normal).
+    """
+    if fault_window_count >= 2:
+        return EARLY_STOP_FAULT_CONFIRMED
+    if fault_window_count != 0 or is_fault_window:
+        return EARLY_STOP_NONE
+    conf = np.float32(confidence)  # Java compares float with 0.80f / 0.70f
+    if has_rotation and conf >= np.float32(HEALTHY_ROTATION_CONFIDENCE):
+        return EARLY_STOP_HEALTHY_WITH_ROTATION
+    if (window_count >= 3 and not prev1_anomaly and not prev2_anomaly
+            and conf >= np.float32(HEALTHY_CONSENSUS_CONFIDENCE)):
+        return EARLY_STOP_HEALTHY_CONSENSUS
+    return EARLY_STOP_NONE
+
+
+def _per_window(values: Optional[Sequence[Any]], n: int, default: Any, name: str) -> List[Any]:
+    if values is None:
+        return [default] * n
+    values = list(values)
+    if len(values) != n:
+        raise ValueError(f"{name}: expected {n} values, got {len(values)}")
+    return values
+
+
+def early_stop_index(window_pfaults: Sequence[float], threshold: float = FAULT_WINDOW_THRESHOLD,
+                     has_rotation: Optional[Sequence[bool]] = None,
+                     normal_conf: Optional[Sequence[float]] = None,
+                     min_fault_windows: int = 2) -> Optional[int]:
+    """Index of the window after which the app stops the scan (inclusive), or None if it never stops early.
+
+    Replays MainViewModel.onWindowReady over the windows in order (see ``early_stop_reason``).
+    A window is a fault window when P(fault) >= threshold. ``has_rotation`` (per window, from the RPM analyzer)
+    defaults to False: callers without RPM data (CV on logits) only get the fault and consensus rules, so they
+    stop early no more often than the app. ``normal_conf`` (per window P(normal)) defaults to 1 - P(fault), which
+    equals the app's sanitized P(normal) because P(fault) = P(beeping) + P(clicking) + P(scratching).
+    Only the first SESSION_MAX_WINDOWS windows are considered. Comparisons are done in float32 like the Java
+    code (``faultProbability >= 0.70f``). The "fault confirmed" stop fires at ``min_fault_windows`` (app: 2).
+    """
+    pf = [np.float32(p) for p in window_pfaults][:SESSION_MAX_WINDOWS]
+    thr = np.float32(threshold)
+    n = len(pf)
+    rot = _per_window(None if has_rotation is None else list(has_rotation)[:SESSION_MAX_WINDOWS], n, False,
+                      "has_rotation")
+    conf = _per_window(None if normal_conf is None else list(normal_conf)[:SESSION_MAX_WINDOWS], n, None,
+                       "normal_conf")
+    flags: List[bool] = []
+    n_fault = 0
+    for i, p in enumerate(pf):
+        is_fault = bool(p >= thr)
+        flags.append(is_fault)
+        n_fault += int(is_fault)
+        c = (np.float32(1.0) - p) if conf[i] is None else np.float32(conf[i])
+        reason = early_stop_reason(n_fault, is_fault, bool(rot[i]), c, i + 1,
+                                   i >= 1 and flags[i - 1], i >= 2 and flags[i - 2])
+        if reason == EARLY_STOP_FAULT_CONFIRMED and n_fault < min_fault_windows:
+            continue
+        if n_fault >= min_fault_windows and n_fault >= 1:
+            return i
+        if reason != EARLY_STOP_NONE:
+            return i
+    return None
+
+
+def session_verdict(window_pfaults: Sequence[float], threshold: float = FAULT_WINDOW_THRESHOLD,
+                    min_fault_windows: int = 2, has_rotation: Optional[Sequence[bool]] = None,
+                    normal_conf: Optional[Sequence[float]] = None, early_stop: bool = True) -> bool:
+    """Session verdict "fault": at least ``min_fault_windows`` windows with P(fault) >= threshold among the
+    windows the app would have evaluated (after early stopping, see ``early_stop_index``; max 5 windows).
+
+    Short sessions (< 5 windows, e.g. recording tails or recordings < 9 s): the missing windows are treated as
+    silence (the app's silence gate makes them non-fault windows), i.e. the same >= 2 rule applies to the
+    windows that exist. A 1-window session therefore can never be a fault; there is NO 1-of-1 rule (that rule
+    exists in the app only for a manually aborted scan, see ``app_session_is_fault``). Padding with silence
+    cannot trigger a different early stop before the real windows end, so it is not materialized.
+
+    ``early_stop=False`` counts all given windows (for callers that already replayed early stopping).
+    """
+    pf = [np.float32(p) for p in window_pfaults][:SESSION_MAX_WINDOWS]
+    if early_stop:
+        idx = early_stop_index(pf, threshold, has_rotation, normal_conf, min_fault_windows)
+        if idx is not None:
+            pf = pf[:idx + 1]
+    thr = np.float32(threshold)
+    return int(sum(bool(p >= thr) for p in pf)) >= min_fault_windows

@@ -2,6 +2,7 @@
 """
 Testy składu klasy 'normal' w samplerze oraz podziału po fizycznym dysku (decyzje z 2026-12-16).
 """
+import os
 import sys
 import tempfile
 import unittest
@@ -10,11 +11,18 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
+# Bez GPU: sampler i loadery mają działać na CPU, szybko.
+os.environ["CUDA_VISIBLE_DEVICES"] = ""
+os.environ["HIP_VISIBLE_DEVICES"] = ""
+os.environ["ROCR_VISIBLE_DEVICES"] = ""
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 sys.path.insert(0, str(PROJECT_ROOT / "ml"))
 
-from ml.dataset_pytorch import _cap_shares, compute_recording_shares, normal_subgroup  # noqa: E402
+from ml.dataset_pytorch import (  # noqa: E402
+    _cap_shares, compute_recording_shares, create_pytorch_dataloaders, normal_subgroup,
+)
 from ml.hdd_audio_encoder import load_drive_map, split_files  # noqa: E402
 
 
@@ -97,23 +105,148 @@ class TestDriveSplit(unittest.TestCase):
             with self.assertRaises(ValueError):
                 load_drive_map(map_path)
 
+    @staticmethod
+    def _write_tree(root: Path, names: dict, drive_of=lambda cls, stem: f"{cls}_{stem}") -> dict:
+        """Zapisuje pliki WAV i zwraca mapę dysków per plik (klucz jak w load_drive_map)."""
+        y = np.zeros(22050, dtype=np.float32)
+        dmap = {}
+        for cls, files in names.items():
+            (root / cls).mkdir(parents=True, exist_ok=True)
+            for n in files:
+                sf.write(str(root / cls / n), y, 22050)
+                stem = Path(n).stem.lower()
+                dmap[(cls, stem)] = f"drive:{drive_of(cls, stem)}"
+        return dmap
+
     def test_adding_group_in_one_class_keeps_other_class_split(self):
-        # Audyt M4: RNG per klasa.
+        # Audyt M4: RNG per klasa. Mapa dysków per plik, żeby było 10 różnych grup na klasę
+        # (bez niej wszystkie 'clicking_<i>' zwijają się do jednej grupy 'clicking' i test jest pusty).
+        import ml.hdd_audio_encoder as enc
+        from ml.hdd_audio_encoder import resolve_group_key
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "cat"
-            y = np.zeros(22050, dtype=np.float32)
-            for cls in ("beeping", "clicking"):
-                (root / cls).mkdir(parents=True)
-                for i in range(10):
-                    sf.write(str(root / cls / f"{cls}_{i}.wav"), y, 22050)
+            names = {cls: [f"{cls}_{i}.wav" for i in range(10)] for cls in ("beeping", "clicking")}
+            dmap = self._write_tree(root, names)
+            groups = [resolve_group_key(root / "clicking" / n, "clicking", dmap) for n in names["clicking"]]
+            self.assertEqual(len(set(groups)), 10)
 
-            def clicking_split():
-                sp = split_files(root, seed=42, drive_map={})
+            def clicking_split(drive_map):
+                sp = split_files(root, seed=42, drive_map=drive_map)
                 return {name: sorted(p.name for p, c in items if c == "clicking") for name, items in sp.items()}
 
-            before = clicking_split()
-            sf.write(str(root / "beeping" / "beeping_extra.wav"), y, 22050)
-            self.assertEqual(before, clicking_split())
+            before = clicking_split(dmap)
+            self.assertTrue(all(before[k] for k in ("train", "validate", "test")), before)
+            # Trzy nowe dyski w 'beeping': przy 1-2 nowych grupach wspólny RNG przypadkiem daje ten sam split.
+            extra = [f"beeping_extra{i}.wav" for i in range(3)]
+            dmap.update(self._write_tree(root, {"beeping": extra}))
+            self.assertEqual(before, clicking_split(dmap))
+
+            # Kontrola czułości: przy wspólnym RNG dla klas ten sam scenariusz musi zmienić split 'clicking'.
+            orig_random = enc.random.Random
+            shared = {}
+
+            class SharedRandom:
+                def __new__(cls, seed=None):
+                    if "rng" not in shared:
+                        shared["rng"] = orig_random(seed)
+                    return shared["rng"]
+
+            dmap_small = {k: v for k, v in dmap.items() if not k[1].startswith("beeping_extra")}
+            for n in extra:
+                (root / "beeping" / n).unlink()
+            try:
+                enc.random.Random = SharedRandom
+                shared.clear()
+                mut_before = clicking_split(dmap_small)
+                dmap.update(self._write_tree(root, {"beeping": extra}))
+                shared.clear()
+                mut_after = clicking_split(dmap)
+            finally:
+                enc.random.Random = orig_random
+            self.assertNotEqual(mut_before, mut_after, "scenariusz nie wykrywa wspólnego RNG dla klas")
+
+    def test_several_files_of_one_drive_in_one_class_stay_together(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "cat"
+            names = {"clicking": [f"c{i}.wav" for i in range(10)] + [f"wd_blue_take{i}.wav" for i in range(4)]}
+            dmap = self._write_tree(
+                root, names, drive_of=lambda cls, stem: "wd_blue" if stem.startswith("wd_blue") else f"{cls}_{stem}")
+            for seed in range(20):
+                splits = split_files(root, seed=seed, drive_map=dmap)
+                where = {sp for sp, items in splits.items() for p, _ in items if p.name.startswith("wd_blue")}
+                self.assertEqual(len(where), 1, f"seed={seed}: dysk w splitach {where}")
+                n = sum(1 for items in splits.values() for p, _ in items if p.name.startswith("wd_blue"))
+                self.assertEqual(n, 4)
+
+    def test_github_hdds_always_in_train(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "cat"
+            names = {cls: [f"r{i}.wav" for i in range(10)] + [f"github_hdds_{cls}_{i}.wav" for i in range(5)]
+                     for cls in ("normal", "clicking")}
+            # Każde nagranie github_hdds_* na osobnym dysku, żeby trafiło do puli grup, gdyby nie reguła train.
+            dmap = self._write_tree(root, names)
+            for seed in range(20):
+                splits = split_files(root, seed=seed, drive_map=dmap)
+                for sp in ("validate", "test"):
+                    bad = [p.name for p, _ in splits[sp] if p.name.startswith("github_hdds_")]
+                    self.assertEqual(bad, [], f"seed={seed}: {sp} zawiera {bad}")
+                    self.assertTrue(splits[sp], f"seed={seed}: pusty {sp}")
+                n_train = sum(1 for p, _ in splits["train"] if p.name.startswith("github_hdds_"))
+                self.assertEqual(n_train, 10)
+
+
+class TestRecordingBalancedSampler(unittest.TestCase):
+    """Sampler create_pytorch_dataloaders(balance_by_recording=True) na małym zbiorze .npy (CPU)."""
+
+    # klasa -> {nagranie: liczba okien}
+    LAYOUT = {
+        "beeping": {"bp_a": 3},
+        "clicking": {"clk_a": 1, "clk_b": 4},
+        "normal": {"nrm_a": 2, "nrm_b": 5, "nrm_c": 1},
+    }
+
+    def _weights(self, **kw):
+        with tempfile.TemporaryDirectory() as tmp:
+            x = np.zeros((128, 259, 3), dtype=np.float32)
+            for cls, recs in self.LAYOUT.items():
+                d = Path(tmp) / "train" / cls
+                d.mkdir(parents=True)
+                for rec, n in recs.items():
+                    for i in range(n):
+                        np.save(d / f"{rec}_chunk{i}.npy", x)
+            train_loader, _, _, classes, _ = create_pytorch_dataloaders(
+                tmp, batch_size=4, num_workers=0, augment_train=False, preload=False,
+                balance_by_recording=True, seed=0, normal_composition={"real": 1.0},
+                normal_drive_cap=None, **kw)
+            ds = train_loader.dataset
+            files = list(getattr(ds, "file_paths", None) or getattr(ds, "files", None) or [])
+            labels = list(getattr(ds, "labels", None) or [])
+            weights = train_loader.sampler.weights.double().numpy()
+        self.assertEqual(len(files), len(weights))
+        recs = [Path(f).stem.rsplit("_chunk", 1)[0] for f in files]
+        cls_of = [classes[l] for l in labels]
+        return weights / weights.sum(), recs, cls_of
+
+    def test_normal_mass_share_matches_target(self):
+        for target in (0.52, 0.30, 0.80):
+            w, _, cls_of = self._weights(normal_target_share=target, recording_power=1.0)
+            normal = sum(wi for wi, c in zip(w, cls_of) if c == "normal")
+            self.assertAlmostEqual(normal, target, places=9)
+            for c in ("beeping", "clicking"):
+                self.assertAlmostEqual(sum(wi for wi, cc in zip(w, cls_of) if cc == c), (1 - target) / 2, places=9)
+
+    def test_equal_mass_per_recording_within_class(self):
+        # recording_power=1.0: masa nagrania n_win^0 = 1, więc waga okna = udział nagrania / n_win.
+        w, recs, cls_of = self._weights(normal_target_share=0.52, recording_power=1.0)
+        for cls, layout in self.LAYOUT.items():
+            per_rec = {r: sum(wi for wi, rr in zip(w, recs) if rr == r) for r in layout}
+            vals = list(per_rec.values())
+            for v in vals:
+                self.assertAlmostEqual(v, vals[0], places=9, msg=f"{cls}: {per_rec}")
+            for r, n in layout.items():
+                win = [wi for wi, rr in zip(w, recs) if rr == r]
+                self.assertEqual(len(win), n)
+                self.assertTrue(np.allclose(win, win[0]), f"{r}: nierówne wagi okien {win}")
 
 
 class TestSafeOutputDir(unittest.TestCase):

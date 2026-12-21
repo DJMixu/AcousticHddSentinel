@@ -13,6 +13,7 @@ Weryfikuje:
 7. Hybrydową walidację cech w Gałęzi D HybridAcousticSentinel (scratching recall vs odrzucanie wentylatorów).
 """
 
+import math
 import os
 import sys
 import subprocess
@@ -131,45 +132,95 @@ class TestSmpcArchitecture(unittest.TestCase):
         self.assertTrue(torch.allclose(out_cl.sum(dim=-1), torch.ones(2), atol=1e-5))
 
     def test_smpc_option_a_mathematical_equivalence(self):
-        """Weryfikuje, że Option A (MatMul + view + ReduceMax) jest bitowo zgodna z definicją max_m (z · W_m)."""
-        B, K, M, D = 4, 3, 3, 128
-        z = F.normalize(torch.randn(B, D), p=2, dim=-1)
-        w = F.normalize(torch.randn(K, M, D), p=2, dim=-1)
+        """Produkcyjne Option A (ml/model_cnn.py) == niezależna pętla max_m (z_norm · W_norm_m)."""
+        B, K, M, D = 4, 4, 3, 128
+        torch.manual_seed(7)
+        smpc_model = build_hdd_cnn_model(
+            num_classes=K, dropout_rate=0.2, use_smpc_head=True, smpc_subcenters=M
+        ).to(self.device)
+        # Celowo nieznormalizowane wejścia: produkcja musi sama normalizować z i prototypy.
+        z = 3.0 * torch.randn(B, D)
+        w = 2.5 * torch.randn(K, M, D)
+        with torch.no_grad():
+            smpc_model.smpc_prototypes.data.copy_(w)
 
-        # 1. Definicja referencyjna (pętla)
-        ref_sims = torch.zeros(B, K)
-        for b in range(B):
-            for k in range(K):
-                dots = [torch.dot(z[b], w[k, m]).item() for m in range(M)]
-                ref_sims[b, k] = max(dots)
+        def reference(z_in, w_in):
+            out = torch.zeros(z_in.shape[0], w_in.shape[0], dtype=torch.float64)
+            for b in range(z_in.shape[0]):
+                zb = z_in[b].double()
+                zb = zb / zb.norm()
+                for k in range(w_in.shape[0]):
+                    dots = []
+                    for m in range(w_in.shape[1]):
+                        wm = w_in[k, m].double()
+                        dots.append(float(torch.dot(zb, wm / wm.norm())))
+                    out[b, k] = max(dots)
+            return out
 
-        # 2. Option A (ONNX-friendly: MatMul + view + ReduceMax bez einsum)
-        w_flat = w.view(K * M, D)
-        sims_flat = torch.matmul(z, w_flat.t())
-        sims = sims_flat.view(B, K, M)
-        option_a_sims, _ = torch.max(sims, dim=2)
+        ref_sims = reference(z, w)
+        with torch.no_grad():
+            prod_sims = smpc_model.compute_smpc_class_similarities(z).double()
+        self.assertEqual(tuple(prod_sims.shape), (B, K))
+        max_diff = torch.max(torch.abs(ref_sims - prod_sims)).item()
+        self.assertLess(max_diff, 1e-5, f"compute_smpc_class_similarities vs referencja: {max_diff}")
 
-        max_diff = torch.max(torch.abs(ref_sims - option_a_sims)).item()
-        self.assertLess(max_diff, 1e-6, f"Różnica Option A względem definicji referencyjnej: {max_diff}")
+        # Ścieżka OOD (fault_prototypes 3D) w produkcji: ta sama definicja dla klas uszkodzeń.
+        w_fault = 1.7 * torch.randn(3, M, D)
+        smpc_model.set_fault_prototypes(w_fault, torch.tensor([0.4, 0.4, 0.4]), gamma=12.0)
+        with torch.no_grad():
+            prod_fault = smpc_model.compute_smpc_cosine_similarities(z).double()
+        fault_diff = torch.max(torch.abs(reference(z, smpc_model.fault_prototypes.detach()) - prod_fault)).item()
+        self.assertLess(fault_diff, 1e-5, f"compute_smpc_cosine_similarities vs referencja: {fault_diff}")
+
+        # forward(return_cosines=True) musi zwracać dokładnie wynik głowicy na cechach backbone'u.
+        smpc_model.eval()
+        x = torch.randn(2, 3, 128, 259)
+        with torch.no_grad():
+            cos_fwd = smpc_model(x, return_cosines=True).double()
+            feats = smpc_model.extract_features(x)
+        fwd_diff = torch.max(torch.abs(cos_fwd - reference(feats, smpc_model.smpc_prototypes.detach()))).item()
+        self.assertLess(fwd_diff, 1e-5, f"forward(return_cosines) vs referencja: {fwd_diff}")
 
     def test_subcenter_arc_margin_loss_and_gradients(self):
-        """Weryfikuje funkcję straty SubCenterArcMarginLoss i propagację gradientów."""
-        loss_fn = SubCenterArcMarginLoss(scale=16.0, margin=0.25, label_smoothing=0.03)
+        """SubCenterArcMarginLoss: wartość liczbowa vs ręcznie policzona ArcFace CE oraz gradienty."""
+        # 1. Wartość ręczna: 2 klasy, scale=2, margin=0.5, bez wygładzania.
+        s, m = 2.0, 0.5
+        loss_fn = SubCenterArcMarginLoss(scale=s, margin=m, label_smoothing=0.0)
+        cos_sims = torch.tensor([[0.6, 0.0], [-0.95, 0.3]], dtype=torch.float64, requires_grad=True)
+        targets = torch.tensor([0, 0], dtype=torch.long)
+        # Wiersz 0: cos=0.6 > cos(pi-m) -> phi = cos*cos(m) - sin*sin(m), sin = 0.8.
+        phi0 = 0.6 * math.cos(m) - 0.8 * math.sin(m)
+        # Wiersz 1: cos=-0.95 <= cos(pi-m) = -0.8776 -> phi = cos - sin(pi-m)*m.
+        phi1 = -0.95 - math.sin(math.pi - m) * m
 
-        # Przykładowe wektory podobieństw cosinusowych w zakresie [-1, 1]
-        cos_sims = torch.tensor([
-            [0.85, 0.10, 0.05, 0.15],
-            [0.10, 0.90, 0.05, 0.20]
-        ], requires_grad=True)
-        targets = torch.tensor([0, 1], dtype=torch.long)
+        def ce(target_logit, other_logit):
+            return -target_logit + math.log(math.exp(target_logit) + math.exp(other_logit))
 
+        expected = 0.5 * (ce(s * phi0, s * 0.0) + ce(s * phi1, s * 0.3))
         loss = loss_fn(cos_sims, targets)
-        self.assertTrue(torch.isfinite(loss))
-        self.assertGreater(loss.item(), 0.0)
+        self.assertAlmostEqual(loss.item(), expected, places=5)
 
+        # 2. Wygładzanie etykiet (ls=0.1, C=2): (1-ls)*CE + ls*mean_j(-log p_j).
+        ls = 0.1
+        loss_ls = SubCenterArcMarginLoss(scale=s, margin=m, label_smoothing=ls)(cos_sims, targets)
+
+        def smoothed(t, o):
+            lse = math.log(math.exp(t) + math.exp(o))
+            return (1 - ls) * (lse - t) + ls * 0.5 * ((lse - t) + (lse - o))
+
+        expected_ls = 0.5 * (smoothed(s * phi0, 0.0) + smoothed(s * phi1, s * 0.3))
+        self.assertAlmostEqual(loss_ls.item(), expected_ls, places=5)
+
+        # 3. Margines musi zwiększać stratę względem zwykłej CE na tych samych cosinusach.
+        plain = F.cross_entropy(s * cos_sims.detach(), targets).item()
+        self.assertGreater(loss.item(), plain)
+
+        # 4. Gradienty: skończone, a dla klasy docelowej (wiersz 0) ujemne (strata maleje, gdy cos rośnie).
         loss.backward()
         self.assertIsNotNone(cos_sims.grad)
-        self.assertFalse(torch.isnan(cos_sims.grad).any())
+        self.assertTrue(torch.isfinite(cos_sims.grad).all())
+        self.assertLess(cos_sims.grad[0, 0].item(), 0.0)
+        self.assertGreater(cos_sims.grad[0, 1].item(), 0.0)
 
     def test_compute_orthogonality_loss(self):
         """Weryfikuje regularyzację ortogonalności sub-centrów (domyślne reduction='sum' jak w smpc_v5, M=2,3,4 i 'mean')."""
@@ -197,7 +248,7 @@ class TestSmpcArchitecture(unittest.TestCase):
             # Domyślna redukcja musi pozostać 'sum' (skala, pod którą dobrano smpc_ortho_lambda)
             self.assertAlmostEqual(loss_default.item(), loss_sum.item(), places=5)
 
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "Nieobsługiwana redukcja"):
             compute_orthogonality_loss(w_ortho, threshold=0.30, reduction="invalid")
 
     def test_spherical_kmeans_clustering(self):
@@ -295,7 +346,10 @@ class TestSmpcArchitecture(unittest.TestCase):
         loader = DataLoader(TensorDataset(x, y), batch_size=4, shuffle=False)
         loss, acc = train_one_epoch(smpc_model, loader, criterion, optimizer, self.device)
         self.assertTrue(np.isfinite(loss))
+        # acc to ułamek trafień w jednym batchu 4 próbek: musi być wielokrotnością 1/4 w [0, 1].
         self.assertGreaterEqual(acc, 0.0)
+        self.assertLessEqual(acc, 1.0)
+        self.assertAlmostEqual(acc * 4, round(acc * 4), places=6, msg=f"acc={acc} nie jest k/4")
         self.assertFalse(torch.allclose(before_protos, smpc_model.smpc_prototypes.detach()))
         self.assertIsNone(smpc_model.predictions.weight.grad)
 
@@ -495,7 +549,7 @@ class TestSmpcArchitecture(unittest.TestCase):
             # Domyślna redukcja musi pozostać 'sum' (skala, pod którą dobrano smpc_inter_lambda)
             self.assertAlmostEqual(float(sep_default.item()), float(sep_sum.item()), places=4)
 
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "Nieobsługiwana redukcja"):
             compute_inter_class_separation_loss(smpc_model.smpc_prototypes, threshold=0.10, reduction="invalid")
 
     def test_normal_logit_bias_buffer_and_calibration(self):
@@ -542,7 +596,9 @@ class TestSmpcArchitecture(unittest.TestCase):
             step=0.2,
             device=self.device,
         )
-        self.assertGreaterEqual(stats["normal_logit_bias"], 0.0)
+        # Ujemny bias jest dozwolony (TODO l.14): zakres siatki [min_bias=-4.0, max_bias=6.0].
+        self.assertGreaterEqual(stats["normal_logit_bias"], -4.0 - 1e-6)
+        self.assertLessEqual(stats["normal_logit_bias"], 6.0 + 1e-6)
         self.assertAlmostEqual(
             float(smpc_model.normal_logit_bias.item()), stats["normal_logit_bias"], places=5
         )
@@ -554,7 +610,7 @@ class TestSmpcArchitecture(unittest.TestCase):
 
         non_smpc_model = build_hdd_cnn_model(num_classes=4, use_smpc_head=False).to(self.device)
         non_smpc_model.eval()
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "return_cosines=True wymaga"):
             non_smpc_model(x, return_cosines=True)
 
         smpc_model = build_hdd_cnn_model(

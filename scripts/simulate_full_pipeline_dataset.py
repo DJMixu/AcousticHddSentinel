@@ -21,8 +21,8 @@ Cel skryptu:
 4. Dwa poziomy ewaluacji:
    - Poziom A: Okienkowy (Window-level, 3.0s okna, krok 3.0s, N=2539 wycinków)
    - Poziom B: Sesyjny (Session-level, streaming adaptive listening z oknami co 1.5s,
-               z Early Stopping i konsensusem; reguły early stop są przybliżeniem MainViewModel.java:351-372,
-               poza zakresem app_parity; część „awaria” werdyktu = app_parity.app_session_is_fault)
+               z Early Stopping i konsensusem; reguły early stop = app_parity.early_stop_reason
+               (MainViewModel.evaluateEarlyStop); część „awaria” werdyktu = app_parity.session_verdict)
 5. Generowanie pełnych macierzy pomyłek (Confusion Matrix 4x4), raportów klasyfikacji,
    wskaźników wykrywalności usterek (Fault Detection Rate) oraz wykresów graficznych.
 """
@@ -59,7 +59,9 @@ from ml.hdd_audio_encoder import (
     OUTPUT_DIR as ENCODED_DIR,
 )
 from ml.dsp_adversarial_guard import DSPAdversarialGuard
-from ml.app_parity import app_session_is_fault, diagnose_chunk_app_parity, onnx_predictor
+from ml.app_parity import (
+    EARLY_STOP_NONE, diagnose_chunk_app_parity, early_stop_reason, onnx_predictor, session_verdict,
+)
 
 CLASSES = ["beeping", "clicking", "normal", "scratching"]
 CHUNK_SAMPLES = int(CHUNK_DURATION * TARGET_SR)  # 66150 próbek
@@ -119,7 +121,7 @@ class FullPipelineSimulator:
         detected_rpm = None
         best_anomaly_res = None
         stopped_early = False
-        early_stop_reason = ""
+        early_stop_reason_str = ""
 
         # Wyliczamy dostępne okna streamingowe
         n_windows = 0
@@ -139,28 +141,19 @@ class FullPipelineSimulator:
                 if best_anomaly_res is None or eval_res["dsp_probs"][CLASSES.index(eval_res["dsp_pred_class"])] > best_anomaly_res["dsp_probs"][CLASSES.index(best_anomaly_res["dsp_pred_class"])]:
                     best_anomaly_res = eval_res
 
-            # Logika Early Stopping z Android MainViewModel.java:
-            # 1. Zatrzymanie przy awarii po potwierdzeniu w co najmniej 2 oknach
-            if fault_windows_count >= 2:
-                stopped_early = True
-                early_stop_reason = f"Early Stopping: Potwierdzono awarię w >= 2 oknach (okno {n_windows})"
-                break
-
-            # 2. Potwierdzony dysk sprawny z wykrytą rotacją RPM (>= 80% pewności)
+            # Wczesne zatrzymanie: wspólna reguła ml/app_parity.early_stop_reason (= MainViewModel.evaluateEarlyStop;
+            # reguły „sprawny” tylko przy 0 oknach awarii).
             confidence = eval_res["dsp_probs"][2]
-            if not eval_res["dsp_is_fault"] and eval_res["rpm_res"].get("has_rotation", False) and confidence >= 0.80:
+            prev1 = n_windows >= 1 and window_results[n_windows - 1]["dsp_is_fault"]
+            prev2 = n_windows >= 2 and window_results[n_windows - 2]["dsp_is_fault"]
+            reason = early_stop_reason(
+                fault_windows_count, bool(eval_res["dsp_is_fault"]),
+                bool(eval_res["rpm_res"].get("has_rotation", False)), confidence, n_windows + 1, prev1, prev2,
+            )
+            if reason != EARLY_STOP_NONE:
                 stopped_early = True
-                early_stop_reason = f"Early Stopping: Dysk sprawny z potwierdzoną rotacją RPM ({confidence*100:.1f}%) w oknie {n_windows}"
+                early_stop_reason_str = f"Early Stopping: {reason} (okno {n_windows})"
                 break
-
-            # 3. Konsensus 3 kolejnych okien sprawnych (>= 70%)
-            if n_windows >= 2 and not eval_res["dsp_is_fault"]:
-                prev1 = window_results[n_windows - 1]
-                prev2 = window_results[n_windows - 2]
-                if not prev1["dsp_is_fault"] and not prev2["dsp_is_fault"] and confidence >= 0.70:
-                    stopped_early = True
-                    early_stop_reason = f"Early Stopping: Konsensus 3 okien sprawnych w oknie {n_windows}"
-                    break
 
             offset += step_samples
             n_windows += 1
@@ -181,9 +174,11 @@ class FullPipelineSimulator:
         avg_dsp_probs = np.mean([w["dsp_probs"] for w in window_results], axis=0)
         avg_raw_probs = np.mean([w["raw_probs"] for w in window_results], axis=0)
 
-        # Reguła aplikacji Android: Werdykt "AWARIA" wyłącznie po potwierdzeniu w min. 2 oknach
-        # (lub w jedynym oknie, jeśli nagranie było bardzo krótkie < 4.5s i miało 1 okno)
-        is_final_dsp_fault = app_session_is_fault(window_results) and best_anomaly_res is not None
+        # Wspólna reguła sesji (ml/app_parity.session_verdict): >= 2 okna awarii, bez reguły 1-z-1 dla krótkich
+        # nagrań (brakujące okna = cisza). Wczesne zatrzymanie już odtworzone w pętli powyżej.
+        is_final_dsp_fault = session_verdict(
+            [1.0 if w["dsp_is_fault"] else 0.0 for w in window_results], threshold=0.5, early_stop=False,
+        ) and best_anomaly_res is not None
 
         if is_final_dsp_fault:
             final_dsp_class = best_anomaly_res["dsp_pred_class"]
@@ -200,7 +195,7 @@ class FullPipelineSimulator:
         return {
             "num_windows": num_evaluated,
             "stopped_early": stopped_early,
-            "early_stop_reason": early_stop_reason,
+            "early_stop_reason": early_stop_reason_str,
             "detected_rpm": detected_rpm,
             "fault_windows_count": fault_windows_count,
             "final_dsp_class": final_dsp_class,

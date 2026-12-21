@@ -55,6 +55,23 @@ public class MainViewModelVerdictTest {
     }
 
     @Test
+    public void testInputClippingOnlyAnnotatesAndKeepsVerdict() {
+        ClassificationResult faultWindow = createResult("clicking", 0.03f, 0.90f, 0.05f, 0.02f, true, 40L);
+        List<ClassificationResult> windows = Arrays.asList(faultWindow, faultWindow);
+
+        MainViewModel.FinalVerdict clean = MainViewModel.computeFinalVerdict(
+                windows, faultWindow, null, 0, 0, 0.01f, false, 0, 0, 0.0f);
+        MainViewModel.FinalVerdict clipped = MainViewModel.computeFinalVerdict(
+                windows, faultWindow, null, 0, 0, 0.01f, false, 0, 0, 0.025f);
+
+        assertEquals(clean.isFinalFault, clipped.isFinalFault);
+        assertEquals(clean.finalDominantClass, clipped.finalDominantClass);
+        assertFalse(clean.customRecommendation.contains("przesterowanie"));
+        assertTrue(clipped.customRecommendation.contains(
+                String.format(java.util.Locale.US, MainViewModel.INPUT_CLIPPING_ANNOTATION_FORMAT, 2.5f)));
+    }
+
+    @Test
     public void testAudioGapDisablesSingleWindowRuleAndAnnotates() {
         ClassificationResult faultWindow = createResult("clicking", 0.03f, 0.90f, 0.05f, 0.02f, true, 40L);
         List<ClassificationResult> windows = Collections.singletonList(faultWindow);

@@ -197,6 +197,13 @@ public class AudioRecorder {
          */
         default void onAudioGap(int lostMs) {
         }
+
+        /**
+         * Przesterowanie wejścia przed decymacją (udział próbek |s| >= 32700 po rozbiegu HAL), wołane przed
+         * onStreamComplete, gdy udział >= {@link InputClippingMeter#WARNING_FRACTION}. Tylko ostrzeżenie jakości.
+         */
+        default void onInputClipping(float clippedFraction) {
+        }
     }
 
     interface RecordInitializer {
@@ -623,6 +630,8 @@ public class AudioRecorder {
                 // Luki w nagraniu: framePosition z getTimestamp() vs ramki odczytane (tolerancja 100 ms jittera HAL)
                 final AudioGapEstimator gapEstimator = new AudioGapEstimator(finalHardwareSr / 10L);
                 final AudioTimestamp audioTimestamp = new AudioTimestamp();
+                // Przesterowanie liczone na surowym PCM przed filtrem/decymacją (po nich wierzchołki są zaokrąglone)
+                final InputClippingMeter clippingMeter = new InputClippingMeter();
                 long framesRead = 0L;
                 try {
                 final ButterworthDecimator decimator = new ButterworthDecimator();
@@ -656,6 +665,9 @@ public class AudioRecorder {
                     }
 
                     framesRead += readShorts;
+                    if (warmupRemaining <= 0) {
+                        clippingMeter.accumulate(readBuffer, readShorts);
+                    }
                     if (localRecord.getTimestamp(audioTimestamp, AudioTimestamp.TIMEBASE_MONOTONIC) == AudioRecord.SUCCESS) {
                         gapEstimator.update(audioTimestamp.framePosition, framesRead);
                     }
@@ -742,6 +754,11 @@ public class AudioRecorder {
                 if (lostMs > 0) {
                     Log.w(TAG, "Wykryto lukę w nagraniu: ~" + lostMs + " ms utraconego audio (przepełnienie bufora AudioRecord).");
                     callback.onAudioGap(lostMs);
+                }
+                if (clippingMeter.isWarning()) {
+                    Log.w(TAG, "Przesterowanie wejścia: " + clippingMeter.getClippedSamples() + "/"
+                            + clippingMeter.getTotalSamples() + " próbek |s| >= " + InputClippingMeter.CLIP_LEVEL);
+                    callback.onInputClipping(clippingMeter.getClippedFraction());
                 }
 
                 double totalSum = 0.0;

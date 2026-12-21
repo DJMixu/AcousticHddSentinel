@@ -43,6 +43,8 @@ public class MainViewModel extends AndroidViewModel {
     static final String SHORT_SCAN_ANNOTATION =
             " (Pomiar skrócony przez użytkownika — dla pełnej pewności zalecany pełny skan 9 s).";
     /** Adnotacja o oknach utraconych przez błąd analizy (wyjątek, HAL, timeout). */
+    static final String INPUT_CLIPPING_ANNOTATION_FORMAT =
+            " (Uwaga: przesterowanie mikrofonu (%.1f%% próbek) — odsuń telefon od dysku lub ścisz źródło i powtórz pomiar).";
     static final String AUDIO_GAP_ANNOTATION_FORMAT =
             " (Uwaga: utracono ok. %d ms nagrania (przepełnienie bufora mikrofonu); sklejka może udawać klik — zalecany ponowny pomiar).";
     static final String ERROR_WINDOWS_ANNOTATION_FORMAT =
@@ -312,6 +314,7 @@ public class MainViewModel extends AndroidViewModel {
         final float[] sessionFlatTensor = new float[DspConstants.TENSOR_FLAT_SIZE];
         final int[] errorWindowCountContainer = new int[1];
         final int[] lostAudioMsContainer = new int[1];
+        final float[] inputClippingContainer = new float[1];
         // postValue (jak IDLE w cancelRecording): niedostarczony IDLE poprzedniej sesji zostaje zastąpiony, a nie odwrotnie.
         postIfCurrent(sessionId, DiagnosticUiState.recording(0, maxSeconds * 1000, 0.0f, "Słucham dźwięków dysku... Zbliż telefon do HDD"));
 
@@ -482,6 +485,11 @@ public class MainViewModel extends AndroidViewModel {
             }
 
             @Override
+            public void onInputClipping(float clippedFraction) {
+                inputClippingContainer[0] = clippedFraction;
+            }
+
+            @Override
             public void onStreamComplete(List<AudioChunk> evaluatedChunks, float overallRms, boolean stoppedEarly) {
                 if (isCleared.get() || !sessionGate.isCurrent(sessionId)) {
                     return;
@@ -513,7 +521,8 @@ public class MainViewModel extends AndroidViewModel {
                 finalizeDiagnostic(sessionId, effectiveHddName, windowResults, windowChunks, repChunkContainer[0],
                         hasAnomalyContainer[0], bestAnomalyContainer[0], detectedRpmContainer[0],
                         ambientOodWindowCountContainer[0], silenceWindowCountContainer[0], maxRawRmsContainer[0],
-                        manualStop, errorWindowCountContainer[0], lostAudioMsContainer[0]);
+                        manualStop, errorWindowCountContainer[0], lostAudioMsContainer[0],
+                        inputClippingContainer[0]);
             }
 
             @Override
@@ -542,7 +551,8 @@ public class MainViewModel extends AndroidViewModel {
                                     float maxRawRms,
                                     boolean userStoppedEarlyFlag,
                                     int errorWindowCount,
-                                    int lostAudioMs) {
+                                    int lostAudioMs,
+                                    float inputClippedFraction) {
         submitBackgroundTask(() -> {
             if (isCleared.get() || !sessionGate.isCurrent(sessionId)) {
                 return;
@@ -557,7 +567,7 @@ public class MainViewModel extends AndroidViewModel {
                 FinalVerdict verdict = computeFinalVerdict(
                         windowResults, bestAnomalyResult, detectedRpmOverall,
                         ambientOodWindowsCount, silenceWindowsCount, maxRawRms,
-                        userStoppedEarlyFlag, errorWindowCount, lostAudioMs
+                        userStoppedEarlyFlag, errorWindowCount, lostAudioMs, inputClippedFraction
                 );
 
                 if (isCleared.get() || !sessionGate.isCurrent(sessionId)) {
@@ -785,6 +795,24 @@ public class MainViewModel extends AndroidViewModel {
                                             boolean userStoppedEarly,
                                             int errorWindowCount,
                                             int lostAudioMs) {
+        return computeFinalVerdict(windowResults, bestAnomalyResult, detectedRpmOverall, ambientOodWindowsCount,
+                silenceWindowsCount, maxRawRms, userStoppedEarly, errorWindowCount, lostAudioMs, 0.0f);
+    }
+
+    /**
+     * Jak wyżej; {@code inputClippedFraction} > 0 (przesterowanie przed decymacją z {@code InputClippingMeter})
+     * dodaje wyłącznie adnotację {@link #INPUT_CLIPPING_ANNOTATION_FORMAT}; nie zmienia werdyktu.
+     */
+    static FinalVerdict computeFinalVerdict(List<ClassificationResult> windowResults,
+                                            ClassificationResult bestAnomalyResult,
+                                            String detectedRpmOverall,
+                                            int ambientOodWindowsCount,
+                                            int silenceWindowsCount,
+                                            float maxRawRms,
+                                            boolean userStoppedEarly,
+                                            int errorWindowCount,
+                                            int lostAudioMs,
+                                            float inputClippedFraction) {
         int numWindows = windowResults.size();
         Map<String, Float> avgProbs = new HashMap<>();
         long totalInfTime = 0L;
@@ -856,6 +884,10 @@ public class MainViewModel extends AndroidViewModel {
         if (lostAudioMs > 0) {
             customRecommendation = customRecommendation + String.format(java.util.Locale.US,
                     AUDIO_GAP_ANNOTATION_FORMAT, lostAudioMs);
+        }
+        if (inputClippedFraction > 0.0f) {
+            customRecommendation = customRecommendation + String.format(java.util.Locale.US,
+                    INPUT_CLIPPING_ANNOTATION_FORMAT, inputClippedFraction * 100.0f);
         }
 
         long avgInfTimeMs = numWindows > 0 ? (totalInfTime / numWindows) : 0L;

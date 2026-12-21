@@ -27,17 +27,6 @@ public class DspPhysicalGuard {
     private static final int STANDARD_TRANSIENT_FRAMES =
             (DspConstants.CHUNK_SAMPLES - TRANSIENT_FRAME_LEN) / TRANSIENT_HOP + 1; // 515
 
-    private static final ThreadLocal<float[]> STATIC_HANN_2048 = ThreadLocal.withInitial(() -> {
-        float[] w = new float[FFT_BAND_SIZE];
-        for (int i = 0; i < FFT_BAND_SIZE; i++) {
-            w[i] = 0.5f * (1.0f - (float) Math.cos(2.0 * Math.PI * i / FFT_BAND_SIZE));
-        }
-        return w;
-    });
-    private static final ThreadLocal<float[]> STATIC_REAL_2048 = ThreadLocal.withInitial(() -> new float[FFT_BAND_SIZE]);
-    private static final ThreadLocal<float[]> STATIC_IMAG_2048 = ThreadLocal.withInitial(() -> new float[FFT_BAND_SIZE]);
-    private static final ThreadLocal<double[]> STATIC_AVG_POWER_2048 = ThreadLocal.withInitial(() -> new double[FFT_BAND_SIZE / 2 + 1]);
-
     private final float[] hannWindow2048;
     private final float[] fftReal2048 = new float[FFT_BAND_SIZE];
     private final float[] fftImag2048 = new float[FFT_BAND_SIZE];
@@ -998,12 +987,6 @@ public class DspPhysicalGuard {
         return transientCount;
     }
 
-    public static boolean isAerodynamicFanOrPurifier(float[] zeroMeanSamples, float crestFactor, int transientCount, SpectralBands bands) {
-        float rms = (zeroMeanSamples != null && zeroMeanSamples.length > 0) ? computeRms(zeroMeanSamples) : 0.0f;
-        float kurtosis = computeKurtosis(zeroMeanSamples, rms);
-        return isAerodynamicFanOrPurifier(zeroMeanSamples, crestFactor, transientCount, kurtosis, bands);
-    }
-
     public static boolean isAerodynamicFanOrPurifier(
             float[] zeroMeanSamples,
             float crestFactor,
@@ -1030,34 +1013,6 @@ public class DspPhysicalGuard {
 
         return (bands.spectralSlope <= -1.80f)
                 || (lowMidRatio > 0.70f && highRatio < 0.04f && crestFactor < 4.0f);
-    }
-
-    public static boolean isAerodynamicFanOrPurifier(float[] zeroMeanSamples, float crestFactor, int transientCount) {
-        if (zeroMeanSamples == null || zeroMeanSamples.length < FFT_BAND_SIZE) return false;
-        if (crestFactor >= impulsiveCrestThreshold(zeroMeanSamples.length) || transientCount >= 1) return false;
-
-        float rms = computeRms(zeroMeanSamples);
-        float kurtosis = computeKurtosis(zeroMeanSamples, rms);
-        if (kurtosis >= 4.5f) return false;
-
-        float lowMidEnergy = computeBandEnergy(zeroMeanSamples, SR, 100.0f, 1500.0f);
-        float highEnergy = computeBandEnergy(zeroMeanSamples, SR, 4000.0f, 10000.0f);
-        float midHighEnergy = computeBandEnergy(zeroMeanSamples, SR, 1000.0f, 10000.0f);
-        float totalEnergy = computeBandEnergy(zeroMeanSamples, SR, 50.0f, 10000.0f);
-        if (totalEnergy < EPSILON) return false;
-
-        float highRatio = highEnergy / totalEnergy;
-        float lowMidRatio = lowMidEnergy / totalEnergy;
-        float midHighRatio = midHighEnergy / totalEnergy;
-        if (highRatio > 0.15f || midHighRatio > 0.50f) return false;
-
-        float slope = computeStaticSpectralSlope(zeroMeanSamples, SR);
-        return (slope <= -1.80f) || (lowMidRatio > 0.70f && highRatio < 0.04f && crestFactor < 4.0f);
-    }
-
-    public static boolean isMicrophoneClipped(float[] zeroMeanSamples, float peak, float crestFactor) {
-        float flatnessHigh = computeStaticHighFlatness(zeroMeanSamples, SR);
-        return isMicrophoneClipped(zeroMeanSamples, peak, crestFactor, flatnessHigh);
     }
 
     /**
@@ -1094,135 +1049,6 @@ public class DspPhysicalGuard {
         }
 
         return maxFlatRun >= 3 && (clipRatio > 0.02f || crestFactor < 2.5f) && flatnessHigh < 0.08f;
-    }
-
-    public static float computeHighFrequencyEnergyFraction(float[] samples, int sr, float cutoffHz) {
-        float highEnergy = computeBandEnergy(samples, sr, cutoffHz, 10000.0f);
-        float totalEnergy = computeBandEnergy(samples, sr, 50.0f, 10000.0f);
-        if (totalEnergy < EPSILON) return 0f;
-        return highEnergy / totalEnergy;
-    }
-
-    /**
-     * Oblicza przybliżoną energię w określonym paśmie częstotliwości za pomocą prealokowanych buforów ThreadLocal (Zero-GC).
-     */
-    public static float computeBandEnergy(float[] samples, int sr, float fLow, float fHigh) {
-        if (samples == null || samples.length < FFT_BAND_SIZE) return 0f;
-        int nFft = FFT_BAND_SIZE;
-        int step = nFft / 2;
-        int nSteps = (samples.length - nFft) / step + 1;
-        if (nSteps <= 0) return 0f;
-
-        double binWidth = (double) sr / nFft;
-        int binLow = Math.max(0, ceilBin(fLow, binWidth));
-        int binHigh = Math.min(nFft / 2, floorBin(fHigh, binWidth));
-
-        float[] window = STATIC_HANN_2048.get();
-        float[] real = STATIC_REAL_2048.get();
-        float[] imag = STATIC_IMAG_2048.get();
-        double totalBandPower = 0.0;
-
-        for (int s = 0; s < nSteps; s++) {
-            int offset = s * step;
-            for (int i = 0; i < nFft; i++) {
-                real[i] = samples[offset + i] * window[i];
-                imag[i] = 0f;
-            }
-
-            fftRadix2(real, imag, nFft);
-
-            for (int k = binLow; k <= binHigh; k++) {
-                totalBandPower += (double) real[k] * real[k] + (double) imag[k] * imag[k];
-            }
-        }
-
-        return (float) (totalBandPower / ((double) nSteps * nFft));
-    }
-
-    private static float computeStaticHighFlatness(float[] samples, int sr) {
-        if (samples == null || samples.length < FFT_BAND_SIZE) return 1.0f;
-        int nFft = FFT_BAND_SIZE;
-        int step = nFft / 2;
-        int nSteps = (samples.length - nFft) / step + 1;
-        if (nSteps <= 0) return 1.0f;
-
-        double binWidth = (double) sr / nFft;
-        int bin4000 = Math.max(1, ceilBin(4000.0, binWidth));
-        int bin10000 = Math.min(nFft / 2, floorBin(10000.0, binWidth));
-
-        float[] window = STATIC_HANN_2048.get();
-        float[] real = STATIC_REAL_2048.get();
-        float[] imag = STATIC_IMAG_2048.get();
-        double[] avgPow = STATIC_AVG_POWER_2048.get();
-        Arrays.fill(avgPow, 0.0);
-
-        for (int s = 0; s < nSteps; s++) {
-            int offset = s * step;
-            for (int i = 0; i < nFft; i++) {
-                real[i] = samples[offset + i] * window[i];
-                imag[i] = 0f;
-            }
-            fftRadix2(real, imag, nFft);
-            for (int k = bin4000; k <= bin10000; k++) {
-                avgPow[k] += (double) real[k] * real[k] + (double) imag[k] * imag[k];
-            }
-        }
-        double norm = (double) nSteps * nFft;
-        double sumLog = 0.0, sumArith = 0.0;
-        int count = 0;
-        for (int k = bin4000; k <= bin10000; k++) {
-            double p = (avgPow[k] / norm) + 1e-12;
-            sumLog += Math.log(p);
-            sumArith += p;
-            count++;
-        }
-        if (count == 0 || sumArith <= 0.0) return 1.0f;
-        return (float) Math.min(1.0, Math.max(0.0, Math.exp(sumLog / count) / (sumArith / count)));
-    }
-
-    private static float computeStaticSpectralSlope(float[] samples, int sr) {
-        if (samples == null || samples.length < FFT_BAND_SIZE) return 0f;
-        int nFft = FFT_BAND_SIZE;
-        int step = nFft / 2;
-        int nSteps = (samples.length - nFft) / step + 1;
-        if (nSteps <= 0) return 0f;
-
-        double binWidth = (double) sr / nFft;
-        int bin100 = Math.max(1, ceilBin(100.0, binWidth));
-        int bin4000 = Math.min(nFft / 2, floorBin(4000.0, binWidth));
-
-        float[] window = STATIC_HANN_2048.get();
-        float[] real = STATIC_REAL_2048.get();
-        float[] imag = STATIC_IMAG_2048.get();
-        double[] avgPow = STATIC_AVG_POWER_2048.get();
-        Arrays.fill(avgPow, 0.0);
-
-        for (int s = 0; s < nSteps; s++) {
-            int offset = s * step;
-            for (int i = 0; i < nFft; i++) {
-                real[i] = samples[offset + i] * window[i];
-                imag[i] = 0f;
-            }
-            fftRadix2(real, imag, nFft);
-            for (int k = bin100; k <= bin4000; k++) {
-                avgPow[k] += (double) real[k] * real[k] + (double) imag[k] * imag[k];
-            }
-        }
-        double norm = (double) nSteps * nFft;
-        double sumX = 0.0, sumY = 0.0, sumXX = 0.0, sumXY = 0.0;
-        int n = 0;
-        for (int k = bin100; k <= bin4000; k++) {
-            double x = Math.log(k * binWidth);
-            double y = Math.log((avgPow[k] / norm) + 1e-12);
-            sumX += x;
-            sumY += y;
-            sumXX += x * x;
-            sumXY += x * y;
-            n++;
-        }
-        if (n <= 8) return 0f;
-        double denom = n * sumXX - sumX * sumX;
-        return (Math.abs(denom) > 1e-12) ? (float) ((n * sumXY - sumX * sumY) / denom) : 0f;
     }
 
     private static void fftRadix2(float[] real, float[] imag, int n) {

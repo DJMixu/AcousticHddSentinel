@@ -51,6 +51,13 @@ public class MainViewModel extends AndroidViewModel {
     static final String ERROR_WINDOWS_ANNOTATION_FORMAT =
             " (Uwaga: %d okn. pominięto z powodu błędu analizy — zalecany ponowny pomiar).";
 
+    private static final String UNCONFIRMED_FAULT_MARKER = "wykryto oznaki awarii, bez potwierdzenia";
+    /** Pojedyncze okno awarii bez potwierdzenia: werdykt się nie zmienia, ale użytkownik ma o nim wiedzieć. */
+    static final String LONE_FAULT_ANNOTATION_FORMAT =
+            " (Uwaga: w %d z %d okien " + UNCONFIRMED_FAULT_MARKER + " w pozostałych — zalecany ponowny pomiar).";
+    /** Pełny skan: 5 okien (okna 0..4, 9 s). */
+    static final int FULL_SCAN_WINDOWS = 5;
+
     private final MutableLiveData<DiagnosticUiState> uiState = new MutableLiveData<>(DiagnosticUiState.idle());
     private final MutableLiveData<List<DiagnosticModel>> historyList = new MutableLiveData<>(new ArrayList<>());
     /**
@@ -99,6 +106,14 @@ public class MainViewModel extends AndroidViewModel {
         this.selectedModelType = new MutableLiveData<>(modelStrategyManager.getActiveModelType());
 
         // Asynchroniczne załadowanie aktywnego modelu ONNX
+        loadModelAsync();
+
+        loadHistory();
+    }
+
+    /** Ładuje aktywny model w tle; po błędzie wołane ponownie przy próbie startu skanu. */
+    private void loadModelAsync() {
+        modelLoadProblem = MODEL_LOADING;
         submitBackgroundTask(() -> {
             synchronized (modelLock) {
                 if (isCleared.get()) {
@@ -117,8 +132,6 @@ public class MainViewModel extends AndroidViewModel {
                 }
             }
         });
-
-        loadHistory();
     }
 
     private void submitBackgroundTask(Runnable task) {
@@ -303,6 +316,9 @@ public class MainViewModel extends AndroidViewModel {
         String notReady = modelNotReadyMessage(modelLoadProblem);
         if (notReady != null) {
             updateUiState(DiagnosticUiState.error(notReady));
+            if (!MODEL_LOADING.equals(modelLoadProblem)) {
+                loadModelAsync(); // ponów ładowanie; kolejne stuknięcie wystartuje skan
+            }
             return;
         }
 
@@ -320,8 +336,10 @@ public class MainViewModel extends AndroidViewModel {
         // postValue (jak IDLE w cancelRecording): niedostarczony IDLE poprzedniej sesji zostaje zastąpiony, a nie odwrotnie.
         postIfCurrent(sessionId, DiagnosticUiState.recording(0, maxSeconds * 1000, 0.0f, "Słucham dźwięków dysku... Zbliż telefon do HDD"));
 
-        List<ClassificationResult> windowResults = new ArrayList<>();
-        List<AudioChunk> windowChunks = new ArrayList<>();
+        // synchronizedList: po timeoucie finish() spóźniony wątek inferencji może jeszcze dopisywać
+        List<ClassificationResult> windowResults = java.util.Collections.synchronizedList(new ArrayList<>());
+        List<AudioChunk> windowChunks = java.util.Collections.synchronizedList(new ArrayList<>());
+        final List<Boolean> silentWindows = new ArrayList<>();
         final String[] detectedRpmContainer = new String[1];
         final boolean[] hasAnomalyContainer = new boolean[1];
         final ClassificationResult[] bestAnomalyContainer = new ClassificationResult[1];
@@ -427,6 +445,7 @@ public class MainViewModel extends AndroidViewModel {
                     );
 
                     windowResults.add(sanitizedRes);
+                    silentWindows.add(guardResult.isSilenceGate); // ten sam indeks co windowResults
                     windowChunks.add(chunk);
 
                     if (repChunkContainer[0] == null) {
@@ -442,11 +461,14 @@ public class MainViewModel extends AndroidViewModel {
                     }
 
                     int nRes = windowResults.size();
-                    boolean prev1Anomaly = nRes >= 2 && windowResults.get(nRes - 2).isAnomaly();
-                    boolean prev2Anomaly = nRes >= 3 && windowResults.get(nRes - 3).isAnomaly();
+                    // Okno odrzucone bramką ciszy (P(normal) = 1.0 z definicji) nie jest dowodem sprawności.
+                    boolean prev1Blocks = nRes >= 2 && (windowResults.get(nRes - 2).isAnomaly() || silentWindows.get(nRes - 2));
+                    boolean prev2Blocks = nRes >= 3 && (windowResults.get(nRes - 3).isAnomaly() || silentWindows.get(nRes - 3));
                     EarlyStopReason stopReason = evaluateEarlyStop(
                             faultWindowCountContainer[0], isFaultWindow, rpmRes.hasRotation,
-                            confidence, nRes, prev1Anomaly, prev2Anomaly
+                            // Masa przeniesiona przez weto do normal nie jest dowodem sprawności (nie kończy skanu).
+                            isFaultWindow ? confidence : Math.min(confidence, rawProbs[2]),
+                            nRes, prev1Blocks, prev2Blocks, guardResult.isSilenceGate
                     );
                     switch (stopReason) {
                         case FAULT_CONFIRMED:
@@ -479,6 +501,11 @@ public class MainViewModel extends AndroidViewModel {
                     errorWindowCountContainer[0]++;
                     return false;
                 }
+            }
+
+            @Override
+            public void onWindowsLost(int count) {
+                errorWindowCountContainer[0] += count;
             }
 
             @Override
@@ -518,14 +545,18 @@ public class MainViewModel extends AndroidViewModel {
 
                 // Adnotacja „pomiar skrócony” tylko przy ręcznym zatrzymaniu przez użytkownika
                 // (nie przy early stop algorytmu ani przy oknach utraconych przez błąd).
-                final boolean manualStop = userStoppedEarly.get() && !stoppedEarly;
+                // Stop wciśnięty, gdy komplet okien jest już nagrany, niczego nie skraca.
+                final boolean manualStop = isManuallyShortened(userStoppedEarly.get(), stoppedEarly,
+                        windowResults.size() + errorWindowCountContainer[0]);
                 String procMsg = stoppedEarly
                         ? "Potwierdzono stan dysku (Early Stopping) • Finalizowanie raportu..."
                         : (manualStop
                         ? "Zakończono pomiar skrócony (" + windowResults.size() + " okn.) • Finalizowanie raportu..."
-                        : "Zakończono pełny nasłuch 9.0s • Generowanie raportu...");
+                        : (errorWindowCountContainer[0] > 0
+                        ? "Pomiar niepełny (" + windowResults.size() + " okn.) • Generowanie raportu..."
+                        : "Zakończono pełny nasłuch 9.0s • Generowanie raportu..."));
                 postIfCurrent(sessionId, DiagnosticUiState.processing(procMsg));
-                finalizeDiagnostic(sessionId, effectiveHddName, windowResults, windowChunks, repChunkContainer[0],
+                finalizeDiagnostic(sessionId, effectiveHddName, new ArrayList<>(windowResults), new ArrayList<>(windowChunks), repChunkContainer[0],
                         hasAnomalyContainer[0], bestAnomalyContainer[0], detectedRpmContainer[0],
                         ambientOodWindowCountContainer[0], silenceWindowCountContainer[0], maxRawRmsContainer[0],
                         manualStop, errorWindowCountContainer[0], lostAudioMsContainer[0],
@@ -565,6 +596,9 @@ public class MainViewModel extends AndroidViewModel {
             if (isCleared.get() || !sessionGate.isCurrent(sessionId)) {
                 return;
             }
+            String specPath = null;
+            String audioPath = null;
+            boolean handedOver = false; // pliki przejęte przez wiersz historii
             try {
                 if (windowResults.isEmpty() || representativeChunk == null) {
                     postIfCurrent(sessionId, DiagnosticUiState.error("Brak danych analitycznych do wystawienia diagnozy."));
@@ -585,16 +619,18 @@ public class MainViewModel extends AndroidViewModel {
                 // Generowanie spektrogramu Mel dla reprezentatywnego okna (zapis WYŁĄCZNIE prywatny - H10)
                 float[][] logMel = audioPreprocessor.extractLogMelForVisualization(representativeChunk.getSamples());
                 Bitmap specBitmap = SpectrogramImageSaver.createSpectrogramBitmap(logMel);
-                String specPath = SpectrogramImageSaver.saveSpectrogramPng(getApplication(), specBitmap, "spec_" + verdict.finalDominantClass);
+                specPath = SpectrogramImageSaver.saveSpectrogramPng(getApplication(), specBitmap, "spec_" + verdict.finalDominantClass);
 
                 // Zapis reprezentatywnego wycinka audio do pliku WAV (prywatny katalog recordings - H9)
-                String audioPath = WavAudioSaver.saveAudioChunkToWav(getApplication(), representativeChunk, verdict.finalDominantClass);
+                audioPath = WavAudioSaver.saveAudioChunkToWav(getApplication(), representativeChunk, verdict.finalDominantClass);
                 // Surowe audio całej sesji + metadane (holdout z telefonu); etykietę użytkownika uzupełnia się poza aplikacją.
                 if (audioPath != null && rawSession != null) {
                     String meta = rawSession.toMetadataJson(verdict.finalDominantClass, verdict.isFinalFault,
                             String.valueOf(getActiveModelType()), android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL,
                             lostAudioMs, inputClippedFraction, System.currentTimeMillis());
-                    WavAudioSaver.saveRawSessionSibling(audioPath, rawSession, meta);
+                    if (WavAudioSaver.saveRawSessionSibling(audioPath, rawSession, meta) == null) {
+                        android.util.Log.e("MainViewModel", "Surowa sesja nie została zapisana (nie będzie jej w eksporcie)");
+                    }
                 }
 
                 Map<String, Float> avgProbs = verdict.avgProbs;
@@ -660,8 +696,10 @@ public class MainViewModel extends AndroidViewModel {
                 }
 
                 // Zapis do relacyjnej bazy SQLite
+                handedOver = true;
                 repository.insert(diagnosticModel, id -> {
                     if (id == null || id < 0) {
+                        discardFiles(diagnosticModel.getSpectrogramPath(), diagnosticModel.getAudioPath());
                         Log.e(TAG, "Zapis diagnozy do bazy SQLite nie powiódł się (insert zwrócił " + id + ")");
                         // Callback przychodzi po success(): komunikat zamiast stanu ERROR, karta werdyktu zostaje.
                         if (!isCleared.get()) {
@@ -678,8 +716,21 @@ public class MainViewModel extends AndroidViewModel {
             } catch (Exception e) {
                 Log.e(TAG, "Błąd podczas finalizowania diagnozy", e);
                 postIfCurrent(sessionId, DiagnosticUiState.error("Błąd diagnozy: " + e.getMessage()));
+            } finally {
+                if (!handedOver) {
+                    discardFiles(specPath, audioPath);
+                }
             }
         });
+    }
+
+    /** Usuwa pliki diagnozy, która nie trafiła do historii (WAV razem z surową sesją i JSON). */
+    private static void discardFiles(String specPath, String audioPath) {
+        WavAudioSaver.deleteAudioFile(audioPath);
+        if (specPath != null) {
+            //noinspection ResultOfMethodCallIgnored
+            new java.io.File(specPath).delete();
+        }
     }
 
     /** Minimalna masa prawdopodobieństwa przesunięta do klasy normal, by uznać weto strażnika za zastosowane. */
@@ -710,6 +761,11 @@ public class MainViewModel extends AndroidViewModel {
         return moved > OOD_VETO_MASS_EPS;
     }
 
+    /** Czy ręczne zatrzymanie faktycznie skróciło skan ({@code windowCount} = okna ocenione + utracone przez błąd). */
+    static boolean isManuallyShortened(boolean userStopped, boolean algorithmStopped, int windowCount) {
+        return userStopped && !algorithmStopped && windowCount < FULL_SCAN_WINDOWS;
+    }
+
     /** Powód wczesnego zatrzymania skanu (wynik {@link #evaluateEarlyStop}). */
     enum EarlyStopReason {
         NONE,
@@ -730,6 +786,14 @@ public class MainViewModel extends AndroidViewModel {
      * @param prev1Anomaly     czy okno poprzednie było awarią
      * @param prev2Anomaly     czy okno sprzed dwóch było awarią
      */
+    static EarlyStopReason evaluateEarlyStop(int faultWindowCount, boolean isFaultWindow, boolean hasRotation,
+                                             float confidence, int windowCount,
+                                             boolean prev1Anomaly, boolean prev2Anomaly, boolean silenceGate) {
+        EarlyStopReason r = evaluateEarlyStop(faultWindowCount, isFaultWindow, hasRotation, confidence, windowCount,
+                prev1Anomaly, prev2Anomaly);
+        return (silenceGate && r != EarlyStopReason.FAULT_CONFIRMED) ? EarlyStopReason.NONE : r;
+    }
+
     static EarlyStopReason evaluateEarlyStop(int faultWindowCount, boolean isFaultWindow, boolean hasRotation,
                                              float confidence, int windowCount,
                                              boolean prev1Anomaly, boolean prev2Anomaly) {
@@ -870,27 +934,35 @@ public class MainViewModel extends AndroidViewModel {
                     || (maxRawRms >= 0.0f && maxRawRms < DspConstants.RMS_SILENCE_THRESHOLD);
             boolean majorityAmbientOod = (ambientOodWindowsCount > 0 && ambientOodWindowsCount * 2 >= numWindows);
             boolean lowConfOrHighEntropy = (probNormal < 0.55f) || (normEntropy > 0.78);
+            String faultPhrase = faultWindowsCount > 0
+                    ? "bez potwierdzonych oznak awarii" : "brak sygnatur uszkodzeń mechanicznych";
 
-            if (detectedRpmOverall != null && !allSilence) {
+            if (detectedRpmOverall != null && !allSilence && !majorityAmbientOod && !lowConfOrHighEntropy) {
                 finalDominantClass = "normal";
                 finalConfidence = probNormal;
                 customRecommendation = "Dysk sprawny (wykryto stabilną rotację " + detectedRpmOverall
-                        + ", brak sygnatur uszkodzeń mechanicznych).";
+                        + ", " + faultPhrase + ").";
             } else if (allSilence || majorityAmbientOod || lowConfOrHighEntropy) {
                 finalDominantClass = "ambient";
                 finalConfidence = allSilence ? 1.0f : probNormal;
                 customRecommendation = allSilence
                         ? "Brak wyraźnego sygnału dysku HDD (cisza lub zbyt niski poziom dźwięku < 0.002 RMS)."
-                        : "Nie wiadomo — brak wyraźnych oznak awarii HDD (zarejestrowano szum tła, wentylatory lub inne urządzenie).";
+                        : "Nie wiadomo — " + (faultWindowsCount > 0 ? "bez potwierdzonych" : "brak wyraźnych")
+                        + " oznak awarii HDD (zarejestrowano szum tła, wentylatory lub inne urządzenie).";
             } else {
                 finalDominantClass = "normal";
                 finalConfidence = probNormal;
-                customRecommendation = "Dysk sprawny (cichy napęd bez wyraźnego piku RPM, brak sygnatur uszkodzeń mechanicznych).";
+                customRecommendation = "Dysk sprawny (cichy napęd bez wyraźnego piku RPM, " + faultPhrase + ").";
             }
         }
 
         if (userStoppedEarly) {
             customRecommendation = customRecommendation + SHORT_SCAN_ANNOTATION;
+        }
+        // Po adnotacji o skróceniu: qualityWarnings() pokazuje wszystko od pierwszego „(Uwaga:”.
+        if (!isFinalFault && faultWindowsCount > 0) {
+            customRecommendation = customRecommendation + String.format(java.util.Locale.US,
+                    LONE_FAULT_ANNOTATION_FORMAT, faultWindowsCount, numWindows);
         }
         if (errorWindowCount > 0) {
             customRecommendation = customRecommendation + String.format(java.util.Locale.US,
@@ -907,6 +979,17 @@ public class MainViewModel extends AndroidViewModel {
 
         long avgInfTimeMs = numWindows > 0 ? (totalInfTime / numWindows) : 0L;
         return new FinalVerdict(finalDominantClass, finalConfidence, isFinalFault, customRecommendation, avgProbs, avgInfTimeMs);
+    }
+
+    /** Ostrzeżenia jakości pomiaru („(Uwaga: ...)”) dopisane na końcu zalecenia, do pokazania na karcie wyniku. */
+    static String qualityWarnings(String recommendation) {
+        int i = recommendation == null ? -1 : recommendation.indexOf(" (Uwaga:");
+        return i < 0 ? "" : "\n" + recommendation.substring(i + 1);
+    }
+
+    /** Czy zalecenie zawiera ostrzeżenie o niepotwierdzonym oknie awarii (karta nie może wtedy pisać „nie wykryto oznak”). */
+    static boolean hasUnconfirmedFault(String recommendation) {
+        return recommendation != null && recommendation.contains(UNCONFIRMED_FAULT_MARKER);
     }
 
     private static double computeNormalizedEntropy(Map<String, Float> avgProbs) {
@@ -979,7 +1062,8 @@ public class MainViewModel extends AndroidViewModel {
         // Unieważnienie sesji i postValue(IDLE) pod zamkiem bramki: spóźnione postIfCurrent starej sesji
         // nie mogą już nadpisać IDLE. IDLE zawsze przez postValue (ta sama kolejka co callbacki tła),
         // więc wcześniej wysłany, jeszcze nie dostarczony RECORDING zostaje zastąpiony.
-        sessionGate.invalidate(isUiActive ? () -> uiState.postValue(DiagnosticUiState.idle()) : null);
+        // Także gdy RECORDING tej sesji jest wysłany, ale jeszcze nie dostarczony (getValue() pokazuje stary stan).
+        sessionGate.invalidate(() -> uiState.postValue(DiagnosticUiState.idle()));
         audioRecorder.stopRecording();
     }
 

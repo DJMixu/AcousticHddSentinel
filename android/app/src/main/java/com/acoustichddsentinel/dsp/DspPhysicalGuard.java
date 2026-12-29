@@ -347,16 +347,6 @@ public class DspPhysicalGuard {
         MelFeatures melFeats = extractMelFeatures(zNormLogMel, flatTensor);
         boolean isCoilWhine = detectCoilWhine(melFeats, bands, crestFactor, transientCount);
 
-        // 6. Enterprise Spindle Windage (10k/15k RPM) sprawdzane tylko gdy scratching jest istotny
-        boolean isEnterpriseWindage = false;
-        if (rawProbs[3] > 0.25f && rawProbs[3] > Math.max(rawProbs[1], rawProbs[0])) {
-            isEnterpriseWindage = detectEnterpriseSpindleWindage(samples, melFeats, transientCount, highFreqFraction);
-        }
-
-        // Clipping i Smart Clipping Bypass: tylko flagi diagnostyczne, bez weta (TODO 2026-12-21: 0% okien na danych,
-        // 0/15 przesterowanych klików po filtrze i decymacji; weto clippingu usunięte w Pythonie i Javie).
-        boolean smartClippingBypass = (crestFactor >= 4.5f && highFreqFraction > 0.18f);
-
         float[] probs = Arrays.copyOf(rawProbs, rawProbs.length);
         // NaN/Inf z modelu (np. w klasie normal) niszczyłby masę przenoszoną przez weta: zerujemy przed wetami.
         for (int i = 0; i < probs.length; i++) {
@@ -364,6 +354,17 @@ public class DspPhysicalGuard {
                 probs[i] = 0.0f;
             }
         }
+
+        // 6. Enterprise Spindle Windage (10k/15k RPM) sprawdzane tylko gdy scratching jest istotny
+        boolean isEnterpriseWindage = false;
+        if (probs[3] > 0.25f && probs[3] > Math.max(probs[1], probs[0])) {
+            isEnterpriseWindage = detectEnterpriseSpindleWindage(samples, melFeats, transientCount, highFreqFraction);
+        }
+
+        // Clipping i Smart Clipping Bypass: tylko flagi diagnostyczne, bez weta (TODO 2026-12-21: 0% okien na danych,
+        // 0/15 przesterowanych klików po filtrze i decymacji; weto clippingu usunięte w Pythonie i Javie).
+        boolean smartClippingBypass = (crestFactor >= 4.5f && highFreqFraction > 0.18f);
+
         boolean vetoClicking = false;
         boolean vetoScratching = false;
         boolean vetoBeeping = false;
@@ -966,7 +967,7 @@ public class DspPhysicalGuard {
         int lastPeakFrame = -minFrameDistance;
 
         for (int f = 1; f < nFrames - 1; f++) {
-            if (frameRms[f] > threshold && frameRms[f] > frameRms[f - 1] && frameRms[f] > frameRms[f + 1]) {
+            if (frameRms[f] > threshold && frameRms[f] > frameRms[f - 1] && frameRms[f] >= frameRms[f + 1]) {
                 if (f - lastPeakFrame >= minFrameDistance) {
                     transientCount++;
                     lastPeakFrame = f;

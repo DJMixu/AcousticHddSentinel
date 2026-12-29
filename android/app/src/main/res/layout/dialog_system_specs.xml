@@ -111,7 +111,7 @@
                         android:layout_height="wrap_content"
                         android:layout_marginTop="8dp"
                         android:lineSpacingExtra="3dp"
-                        android:text="• Częstotliwość próbkowania: 22 050 Hz (Target SR)\n• Transformata Fouriera (STFT): N_FFT = 1024, Hop Length = 256 (~11.6 ms krok)\n• Bank filtrów Mel: N_MELS = 128 pasm (50 Hz – 10 000 Hz, skala HTK)\n• Okno analityczne: 3.0 s (66 150 próbek float32)\n• Wymiary tensora wejściowego: 3 × 128 × 259 (Kanały: Log-Mel, Delta, Delta-Delta)\n• Zarządzanie pamięcią: Zero GC Churn (prealokowane bufory w czystej Javie 17)"
+                        android:text="• Częstotliwość próbkowania: 22 050 Hz (Target SR)\n• Transformata Fouriera (STFT): N_FFT = 1024, Hop Length = 256 (~11.6 ms krok)\n• Bank filtrów Mel: N_MELS = 128 pasm (50 Hz – 10 000 Hz, skala Slaney)\n• Okno analityczne: 3.0 s (66 150 próbek float32)\n• Wymiary tensora wejściowego: 3 × 128 × 259 (Kanały: Log-Mel, Delta, Delta-Delta)\n• Zarządzanie pamięcią: Zero GC Churn (prealokowane bufory w czystej Javie 17)"
                         android:textColor="@color/text_primary"
                         android:textSize="13sp" />
                 </LinearLayout>
@@ -147,7 +147,7 @@
                         android:layout_height="wrap_content"
                         android:layout_marginTop="8dp"
                         android:lineSpacingExtra="3dp"
-                        android:text="• Architektura: Głęboka sieć splotowa 2D CNN z wielomodalnymi podcentrami (SMPC Option A)\n• Klasy diagnostyczne: 4 (Normal, Clicking, Beeping, Scratching) + OOD Ambient\n• Silnik inferencji: ONNX Runtime Mobile v1.17\n• Kwantyzacja: INT8 Post-Training Quantization (1.17 MB – redukcja o 74.6% z 4.61 MB FP32)\n• Dokładność modelu: Test Accuracy 83.8%, Macro F1 84.6% (100% czułość dla dysków sprawnych)\n• Wzorzec Strategii: Przełączanie w locie (Model Klasyczny vs Model Alternatywny)"
+                        android:text="• Architektura: Głęboka sieć splotowa 2D CNN z wielomodalnymi podcentrami (SMPC Option A)\n• Klasy diagnostyczne: 4 (Normal, Clicking, Beeping, Scratching) + OOD Ambient\n• Silnik inferencji: ONNX Runtime Mobile v1.17\n• Kwantyzacja: INT8 Post-Training Quantization (1.17 MB – redukcja o 74.6% z 4.61 MB FP32)\n• Skuteczność: model nie spełnia kryteriów akceptacji (wynik orientacyjny, nie diagnoza)\n• Wzorzec Strategii: Przełączanie w locie (Model Klasyczny vs Model Alternatywny)"
                         android:textColor="@color/text_primary"
                         android:textSize="13sp" />
                 </LinearLayout>

@@ -35,11 +35,13 @@ PARITY_THRESHOLD = 1e-4
 
 
 def find_jdk_bin() -> Tuple[Path, Path]:
-    """Znajduje pliki wykonywalne javac i java (JDK 17 z android/gradle.properties, JAVA_HOME lub PATH)."""
+    """Znajduje pliki wykonywalne javac i java (JDK 17 z gradle.properties użytkownika lub projektu, JAVA_HOME lub PATH)."""
     candidates: List[Path] = []
 
-    gradle_properties = PROJECT_ROOT / "android" / "gradle.properties"
-    if gradle_properties.exists():
+    gradle_home = Path(os.environ.get("GRADLE_USER_HOME") or Path.home() / ".gradle")
+    for gradle_properties in (gradle_home / "gradle.properties", PROJECT_ROOT / "android" / "gradle.properties"):
+        if not gradle_properties.exists():
+            continue
         with open(gradle_properties, "r", encoding="utf-8") as f:
             for line in f:
                 stripped = line.strip()
@@ -62,7 +64,7 @@ def find_jdk_bin() -> Tuple[Path, Path]:
             return javac, java
 
     raise RuntimeError(
-        "Nie znaleziono JDK (javac/java). Skonfiguruj org.gradle.java.home w android/gradle.properties lub JAVA_HOME."
+        "Nie znaleziono JDK (javac/java). Skonfiguruj org.gradle.java.home w ~/.gradle/gradle.properties lub JAVA_HOME."
     )
 
 
@@ -394,6 +396,12 @@ def verify_dsp_parity() -> bool:
         ("rpm:stall_beep_1500hz", (0.25 * np.sin(2 * np.pi * 1500 * t_rpm) + 0.08 * np.sin(2 * np.pi * 3000 * t_rpm) + 0.01 * rng_rpm.standard_normal(CHUNK_SAMPLES)).astype(np.float32)),
         ("rpm:silence", np.zeros(CHUNK_SAMPLES, dtype=np.float32)),
     ]
+    # Cyfrowa cisza w jednym podoknie testu stacjonarności (0.2 s od początku i w środku): bez rotacji w obu językach
+    for start_s in (0.0, 1.41):
+        gap = rpm_cases[1][1].copy()
+        a = int(start_s * SAMPLE_RATE)
+        gap[a:a + int(0.2 * SAMPLE_RATE)] = 0.0
+        rpm_cases.append((f"rpm:7200_digital_gap_{start_s}s", gap))
     # Audyt 2026-12-16 (L1, L3, M7): przypadki brzegowe okien f0, granicy 1050 Hz i słabego tonu w szumie
     for f0_edge in (83.5, 85.6, 94.4, 96.9):
         motor = sum(a * np.sin(2 * np.pi * m * f0_edge * t_rpm) for a, m in [(0.35, 1), (0.22, 2), (0.15, 3), (0.10, 4), (0.05, 6)])

@@ -102,10 +102,7 @@ public class DiagnosticDbHelperTest {
     public void testSafeSqliteMigrationV1ToV2WithoutDataLoss() throws Exception {
         // Sprawdź czy środowisko uruchomieniowe posiada zainstalowany silnik sqlite3
         File sqliteBin = new File("/usr/bin/sqlite3");
-        if (!sqliteBin.exists() && !sqliteBin.canExecute()) {
-            System.out.println("sqlite3 CLI nie jest dostępne — pomijam test integracyjny procesu.");
-            return;
-        }
+        org.junit.Assume.assumeTrue("sqlite3 CLI nie jest dostępne", sqliteBin.canExecute());
 
         File dbFile = tempFolder.newFile("test_migration.db");
 

@@ -7,7 +7,9 @@ import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
 
+import com.acoustichddsentinel.audio.SessionExporter;
 import com.acoustichddsentinel.audio.WavAudioSaver;
+import com.acoustichddsentinel.dsp.SpectrogramImageSaver;
 
 import java.io.Closeable;
 import java.io.File;
@@ -228,6 +230,8 @@ public class DiagnosticRepository implements Closeable {
                     }
                     // Dodatkowe wyczyszczenie ewentualnych osieroconych plików nagrań
                     WavAudioSaver.deleteAllRecordings(context);
+                    SessionExporter.cleanOldExports(new File(context.getCacheDir(), SessionExporter.EXPORT_SUBDIR), null);
+                    SpectrogramImageSaver.deleteAll(context);
                 } catch (RuntimeException e) {
                     Log.e(TAG, "Błąd podczas czyszczenia historii badań", e);
                 }

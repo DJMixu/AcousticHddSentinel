@@ -59,6 +59,18 @@ public class RpmHarmonicsAnalyzerDetectorsTest {
     }
 
     @Test
+    public void digitalSilenceInSubwindowDoesNotConfirmRotation() {
+        // Pełny sygnał daje rotację; 0.2 s cyfrowej ciszy w podoknie testu stacjonarności ją odbiera (jak w Pythonie)
+        for (double startS : new double[]{0.0, 1.41}) {
+            float[] s = motorComb(120.0, 13L);
+            assertTrue(analyzer.analyzeChunk(s).hasRotation);
+            int a = (int) (startS * 22050);
+            java.util.Arrays.fill(s, a, a + 4410, 0f);
+            assertFalse("cisza od " + startS + " s", analyzer.analyzeChunk(s).hasRotation);
+        }
+    }
+
+    @Test
     public void broadbandNoiseHasNoComb() {
         RpmHarmonicsAnalyzer.RpmResult r = analyzer.analyzeChunk(tones(new double[0][], 0.05, 12L));
         assertFalse("Biały szum nie może dać rotacji", r.hasRotation);

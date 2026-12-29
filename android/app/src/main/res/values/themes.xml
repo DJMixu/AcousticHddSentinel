@@ -1,5 +1,5 @@
 <resources>
-    <style name="Base.Theme.AcousticHddSentinel" parent="Theme.Material3.DayNight.NoActionBar">
+    <style name="Base.Theme.AcousticHddSentinel" parent="Theme.Material3.Dark.NoActionBar">
         <!-- Główny akcent Glowing Cyan -->
         <item name="colorPrimary">@color/accent</item>
         <item name="colorOnPrimary">#0B0F17</item>

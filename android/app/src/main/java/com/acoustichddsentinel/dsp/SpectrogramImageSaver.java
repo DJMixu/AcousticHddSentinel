@@ -87,11 +87,15 @@ public final class SpectrogramImageSaver {
         FileOutputStream fos = null;
         try {
             fos = new FileOutputStream(file);
-            bitmap.compress(Bitmap.CompressFormat.PNG, 100, fos);
+            if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, fos)) {
+                throw new IOException("Bitmap.compress zwrócił false");
+            }
             fos.flush();
             return file.getAbsolutePath();
         } catch (IOException e) {
             Log.e(TAG, "Błąd podczas zapisu spektrogramu PNG do pliku", e);
+            //noinspection ResultOfMethodCallIgnored
+            file.delete();
             return null;
         } finally {
             if (fos != null) {
@@ -114,8 +118,9 @@ public final class SpectrogramImageSaver {
      */
     public static Uri saveSpectrogramToGallery(Context context, Bitmap bitmap, String title) {
         if (context == null || bitmap == null) return null;
+        ContentResolver resolver = context.getContentResolver();
+        Uri imageUri = null;
         try {
-            ContentResolver resolver = context.getContentResolver();
             String cleanTitle = (title != null && !title.trim().isEmpty())
                     ? title.replaceAll("[^a-zA-Z0-9_-]", "_")
                     : "spectrogram";
@@ -134,13 +139,13 @@ public final class SpectrogramImageSaver {
                     ? MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
                     : MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
 
-            Uri imageUri = resolver.insert(collection, values);
+            imageUri = resolver.insert(collection, values);
             if (imageUri != null) {
                 try (OutputStream out = resolver.openOutputStream(imageUri)) {
-                    if (out != null) {
-                        bitmap.compress(Bitmap.CompressFormat.PNG, 100, out);
-                        out.flush();
+                    if (out == null || !bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) {
+                        throw new IOException("Zapis PNG do MediaStore nie powiódł się");
                     }
+                    out.flush();
                 }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     values.clear();
@@ -152,8 +157,25 @@ public final class SpectrogramImageSaver {
             }
         } catch (Throwable t) {
             Log.e(TAG, "Nie udało się zapisać spektrogramu do Galerii MediaStore: " + t.getMessage(), t);
+            if (imageUri != null) {
+                try {
+                    resolver.delete(imageUri, null, null); // bez wiersza IS_PENDING / pustego obrazu
+                } catch (RuntimeException ignored) {
+                }
+            }
         }
         return null;
+    }
+
+    /** Usuwa wszystkie prywatne pliki spektrogramów (także osierocone, bez wiersza w historii). */
+    public static void deleteAll(Context context) {
+        File[] files = new File(context.getFilesDir(), SPECTROGRAMS_SUBDIR).listFiles();
+        if (files != null) {
+            for (File f : files) {
+                //noinspection ResultOfMethodCallIgnored
+                f.delete();
+            }
+        }
     }
 
     /**

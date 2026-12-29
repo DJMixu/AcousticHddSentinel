@@ -14,19 +14,34 @@ public final class AudioGapEstimator {
     private long minBacklog = Long.MAX_VALUE;
     private long maxLostFrames = 0L;
     private int updates = 0;
+    private final long[] recent; // ostatnie zaległości: utrata = wzrost, który nie znika po opróżnieniu bufora
 
     public AudioGapEstimator(long toleranceFrames) {
+        this(toleranceFrames, 8);
+    }
+
+    /** @param settleReads liczba odczytów wystarczająca do opróżnienia pełnego bufora (bufor / porcja + zapas) */
+    public AudioGapEstimator(long toleranceFrames, int settleReads) {
         this.toleranceFrames = Math.max(0L, toleranceFrames);
+        this.recent = new long[Math.max(1, settleReads)];
     }
 
     /** Wywoływać tuż po odczycie, gdy getTimestamp() się powiódł. */
     public void update(long framePosition, long framesRead) {
         long backlog = framePosition - framesRead;
+        recent[updates % recent.length] = backlog;
         updates++;
         if (backlog < minBacklog) {
             minBacklog = backlog;
         }
-        long lost = backlog - minBacklog - toleranceFrames;
+        if (updates < recent.length) {
+            return;
+        }
+        long sustained = Long.MAX_VALUE;
+        for (long b : recent) {
+            sustained = Math.min(sustained, b);
+        }
+        long lost = sustained - minBacklog - toleranceFrames;
         if (lost > maxLostFrames) {
             maxLostFrames = lost;
         }

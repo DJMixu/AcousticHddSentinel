@@ -218,7 +218,7 @@ public class MainViewModelVerdictTest {
         MainViewModel.FinalVerdict verdict = MainViewModel.computeFinalVerdict(windows, faultWindow, "7200 RPM");
 
         assertFalse("Dla >= 2 okien pojedyncze okno awarii nie może wywołać fałszywego alarmu", verdict.isFinalFault);
-        assertEquals("normal", verdict.finalDominantClass);
+        assertEquals("ambient", verdict.finalDominantClass);
         assertFalse("Pełny wielookienkowy pomiar nie może mieć adnotacji skróconego skanu",
                 verdict.customRecommendation.contains(MainViewModel.SHORT_SCAN_ANNOTATION));
         assertEquals(40L, verdict.avgInferenceTimeMs);

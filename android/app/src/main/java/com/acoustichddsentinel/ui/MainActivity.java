@@ -274,6 +274,9 @@ public class MainActivity extends AppCompatActivity {
         String hddName = binding.etHddName.getText() != null
                 ? binding.etHddName.getText().toString().trim()
                 : "";
+        if (playbackHelper != null) {
+            playbackHelper.stop(); // mikrofon nie może nagrywać odtwarzanego nagrania
+        }
         // Adaptacyjny tryb akustyczny (Early Stopping po 3.0s lub do 9.0s z głosowaniem konsensusowym)
         viewModel.startDiagnosis(hddName);
     }
@@ -357,6 +360,9 @@ public class MainActivity extends AppCompatActivity {
         if (state == null) return;
 
         boolean isBusy = (state.getStatus() == DiagnosticUiState.Status.RECORDING || state.getStatus() == DiagnosticUiState.Status.PROCESSING);
+        if (isBusy && playbackHelper != null) {
+            playbackHelper.stop();
+        }
         binding.toggleGroupModel.setEnabled(!isBusy);
         binding.btnModelLegacy.setEnabled(!isBusy);
         binding.btnModelAlternative.setEnabled(!isBusy && alternativeModelAvailable);
@@ -540,14 +546,17 @@ public class MainActivity extends AppCompatActivity {
             binding.ivResultIcon.setImageResource(R.drawable.ic_check_circle);
             binding.tvResultBadge.setText(R.string.verdict_normal);
             String rpmInfo = result.getDetectedRpm() != null ? " • " + result.getDetectedRpm() : "";
-            binding.tvResultClass.setText(getString(R.string.verdict_normal_subtitle) + rpmInfo);
+            boolean unconfirmed = MainViewModel.hasUnconfirmedFault(recommendation);
+            binding.tvResultClass.setText(getString(unconfirmed
+                    ? R.string.verdict_unconfirmed_subtitle : R.string.verdict_normal_subtitle) + rpmInfo);
             binding.layoutResultConfidence.setVisibility(View.VISIBLE);
             binding.tvResultConfidenceLabel.setText(R.string.confidence_normal);
-            advice = getString(R.string.advice_normal);
+            advice = getString(unconfirmed ? R.string.advice_unconfirmed : R.string.advice_normal);
         }
         if (shortScan) {
             advice = advice + getString(R.string.advice_short_scan_suffix);
         }
+        advice = advice + MainViewModel.qualityWarnings(recommendation);
 
         int verdictColor = ContextCompat.getColor(this, verdictColorRes);
         binding.layoutVerdictHeader.setBackgroundColor(verdictColor);
@@ -722,6 +731,9 @@ public class MainActivity extends AppCompatActivity {
     protected void onDestroy() {
         super.onDestroy();
         pendingGalleryExport = null;
+        if (binding != null) {
+            binding.rvHistory.setAdapter(null); // odpina adapter: zamyka wątki miniatur (onDetachedFromRecyclerView)
+        }
         if (sessionUi != null) {
             sessionUi.shutdown();
         }

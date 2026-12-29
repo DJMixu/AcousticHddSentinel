@@ -25,6 +25,13 @@ public class RpmHarmonicsAnalyzer {
     static final float STALL_BAND_MIN_HZ = 1050.0f;
     static final float STALL_BAND_MAX_HZ = 3500.0f;
 
+    /**
+     * Podokno testu stacjonarności o odchyleniu &lt; 0.1% RMS całego okna (cyfrowa cisza) nie ma f0: maksimum widma
+     * wyznacza tam błąd zaokrągleń, inny niż w Pythonie. Takie okno nie potwierdza obrotów.
+     * Parytet z SILENT_SUBWINDOW_REL_STD w rpm_harmonics_analyzer.py.
+     */
+    static final double SILENT_SUBWINDOW_REL_STD = 1e-3;
+
     /** Najmniejszy bin k, dla którego k * bw >= freqHz (odpowiednik maski numpy freqs >= freqHz). */
     static int ceilBin(double freqHz, double binWidth) {
         return (int) Math.ceil(freqHz / binWidth - 1e-9);
@@ -519,10 +526,12 @@ public class RpmHarmonicsAnalyzer {
         }
 
         if (numSegments > 0) {
-            float invSeg = 1.0f / numSegments;
+            // Skala jak w compute_welch_avg_and_max_spectra (moc / nFft): progi bezwzgledne (1e-6) sa wspolne z Pythonem.
+            float invSeg = 1.0f / ((float) numSegments * nFft);
+            float invFft = 1.0f / nFft;
             for (int k = 0; k < halfFft; k++) {
                 avgSpectrumBuffer[k] = (float) Math.sqrt(avgPowerBuffer[k] * invSeg);
-                maxSpectrumBuffer[k] = (float) Math.sqrt(maxPowerBuffer[k]);
+                maxSpectrumBuffer[k] = (float) Math.sqrt(maxPowerBuffer[k] * invFft);
             }
         }
     }
@@ -599,11 +608,16 @@ public class RpmHarmonicsAnalyzer {
         float minFSub = Float.MAX_VALUE;
         float maxFSub = -Float.MAX_VALUE;
         int validCount = 0;
+        double minStd = SILENT_SUBWINDOW_REL_STD * stdDev(samples, 0, samples.length, dcMean);
 
         for (float frac : STATIONARITY_OFFSETS_FRAC) {
             int offset = (int) (frac * DspConstants.SAMPLE_RATE);
             if (offset + nFft > samples.length) {
                 continue;
+            }
+
+            if (stdDev(samples, offset, nFft, dcMean) < minStd) {
+                return false;
             }
 
             for (int i = 0; i < nFft; i++) {
@@ -644,5 +658,18 @@ public class RpmHarmonicsAnalyzer {
             return true;
         }
         return (maxFSub - minFSub) <= 1.5f;
+    }
+
+    /** Odchylenie standardowe fragmentu po odjęciu dcMean (niefinityczne próbki = 0, jak w buforze FFT). */
+    private static double stdDev(float[] samples, int from, int len, float dcMean) {
+        double sum = 0.0;
+        double sumSq = 0.0;
+        for (int i = from; i < from + len; i++) {
+            double d = Float.isFinite(samples[i]) ? (samples[i] - dcMean) : 0.0;
+            sum += d;
+            sumSq += d * d;
+        }
+        double mean = sum / len;
+        return Math.sqrt(Math.max(0.0, sumSq / len - mean * mean));
     }
 }

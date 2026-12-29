@@ -174,7 +174,7 @@ class DSPAdversarialGuard:
 
         # Okienkowanie bez alokacji przez stride_tricks
         frames = np.lib.stride_tricks.sliding_window_view(zero_mean_samples, frame_len)[::hop][:n_frames]
-        frame_rms = np.sqrt(np.mean(frames.astype(np.float64) ** 2, axis=1))
+        frame_rms = np.sqrt(np.mean(frames.astype(np.float64) ** 2, axis=1)).astype(np.float32)  # remisy jak w Javie
         median = float(np.median(frame_rms))
         mad_sigma = 1.4826 * float(np.median(np.abs(frame_rms - median)))
         threshold = max(median * 1.6, median + 3.5 * mad_sigma)
@@ -183,7 +183,7 @@ class DSPAdversarialGuard:
         transient_count = 0
         last_peak_frame = -min_dist
         for f in range(1, n_frames - 1):
-            if frame_rms[f] > threshold and frame_rms[f] > frame_rms[f - 1] and frame_rms[f] > frame_rms[f + 1]:
+            if frame_rms[f] > threshold and frame_rms[f] > frame_rms[f - 1] and frame_rms[f] >= frame_rms[f + 1]:
                 if f - last_peak_frame >= min_dist:
                     transient_count += 1
                     last_peak_frame = f
@@ -456,6 +456,93 @@ class DSPAdversarialGuard:
                 return True, reason
         return False, ""
 
+    def compute_evidence(
+        self,
+        tensor: Union[np.ndarray, torch.Tensor],
+        waveform: Optional[np.ndarray] = None,
+        rpm_result: Optional[Dict[str, Any]] = None,
+        sr: int = TARGET_SR,
+        with_windage: bool = True,
+    ) -> Dict[str, Any]:
+        """
+        Cechy okna potrzebne do decyzji o wetach, niezależne od prawdopodobieństw modelu i od disabled_rules.
+        Kosztowna część strażnika: ablacja CV (scripts/cv_analyze.py) liczy ją raz na okno, a decyzję
+        (sanitize_with_evidence) dla każdego biasu i każdej wyłączonej reguły.
+        with_windage=False pomija test enterprise windage (potrzebny tylko, gdy dominuje scratching > 0.25).
+        """
+        has_waveform = waveform is not None and len(waveform) >= 1024
+        chunk_zm: Optional[np.ndarray] = None
+        rms = 0.0
+        crest_factor = 0.0
+        kurt = 3.0
+        transient_count = 0
+        bands: Optional[Dict[str, Any]] = None
+
+        if has_waveform:
+            chunk_zm, rms = self._sanitize_zero_mean(waveform)
+            if rms < 0.002:
+                return {"silent": True, "rms": rms}
+
+            peak = float(np.max(np.abs(chunk_zm)))
+            crest_factor = peak / max(rms, 1e-12)
+            kurt = float(scipy.stats.kurtosis(chunk_zm, fisher=False))
+            transient_count = self._count_transient_peaks(chunk_zm, sr=sr)
+            bands = self._compute_spectral_bands(chunk_zm, sr=sr)
+
+        # Opcjonalna automatyczna integracja z analizą RPM / pisków stojana (czysty import pakietowy)
+        if rpm_result is None and has_waveform:
+            from ml.rpm_harmonics_analyzer import analyze_frequency_peaks
+            rpm_result = analyze_frequency_peaks(chunk_zm, sr=sr)
+
+        feats = self.compute_features(tensor)
+        windage = None
+        if with_windage:
+            windage = self.is_enterprise_spindle_windage(
+                tensor, waveform=chunk_zm, sr=sr, _feats=feats, _bands=bands, _transient_count=transient_count
+            )
+        return {
+            "silent": False,
+            "rms": rms,
+            "has_waveform": has_waveform,
+            "n_samples": int(chunk_zm.size) if chunk_zm is not None else 0,
+            "crest_factor": crest_factor,
+            "kurtosis": kurt,
+            "transient_count": transient_count,
+            "high_freq_fraction": bands["high_freq_fraction"] if bands is not None else 0.0,
+            "has_rotation": bool(rpm_result.get("has_rotation", False)) if rpm_result else False,
+            "has_stall_tone": bool(
+                rpm_result.get("has_stall_beep", False) and rpm_result.get("stall_beep_freq_hz", 0.0) >= 1050.0
+            ) if rpm_result else False,
+            "coil_whine": self.is_coil_whine(tensor, _feats=feats),
+            "fan": self.is_aerodynamic_fan(
+                tensor, waveform=chunk_zm, sr=sr, _feats=feats, _bands=bands, _transient_count=transient_count
+            ),
+            "city": self.is_city_traffic_noise(tensor, waveform=chunk_zm, sr=sr, _bands=bands),
+            "windage": windage,
+        }
+
+    @staticmethod
+    def _prepare_probs(probs, classes: Optional[Sequence[str]]) -> Tuple[np.ndarray, list]:
+        """Prawdopodobieństwa jako float32 (niefinityczne = 0) i sprawdzona kolejność klas."""
+        if isinstance(probs, torch.Tensor):
+            p = probs.detach().cpu().numpy().flatten().astype(np.float32)
+        else:
+            p = np.array(probs, dtype=np.float32).flatten()
+        p = np.nan_to_num(p, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
+
+        order = list(CLASSES) if classes is None else list(classes)
+        if sorted(order) != sorted(CLASSES):
+            raise ValueError(f"classes musi być permutacją {CLASSES}, otrzymano {order}")
+        if p.size != len(order):
+            raise ValueError(f"probs ma {p.size} elementów, a classes {len(order)}")
+        return p, order
+
+    @staticmethod
+    def _windage_applies(p: np.ndarray, order: list) -> bool:
+        """Reguła windage działa tylko, gdy scratching > 0.25 i dominuje nad clicking i beeping."""
+        s = p[order.index("scratching")]
+        return bool(s > 0.25 and s > max(p[order.index("clicking")], p[order.index("beeping")]))
+
     def protect_and_sanitize_predictions(
         self,
         probs: Union[np.ndarray, torch.Tensor],
@@ -476,65 +563,44 @@ class DSPAdversarialGuard:
         classes: kolejność klas w `probs` (domyślnie CLASSES). Musi zawierać dokładnie te same 4 klasy.
         Niefinityczne wartości `probs` (NaN, ±inf) są zerowane, jak w LegacyCnnDetector.java:143.
         """
-        if isinstance(probs, torch.Tensor):
-            p = probs.detach().cpu().numpy().flatten().astype(np.float32)
-        else:
-            p = np.array(probs, dtype=np.float32).flatten()
-        p = np.nan_to_num(p, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
+        p, order = self._prepare_probs(probs, classes)
+        evidence = self.compute_evidence(tensor, waveform=waveform, rpm_result=rpm_result, sr=sr,
+                                         with_windage=self._windage_applies(p, order))
+        return self.sanitize_with_evidence(p, evidence, classes=classes)
 
-        order = list(CLASSES) if classes is None else list(classes)
-        if sorted(order) != sorted(CLASSES):
-            raise ValueError(f"classes musi być permutacją {CLASSES}, otrzymano {order}")
-        if p.size != len(order):
-            raise ValueError(f"probs ma {p.size} elementów, a classes {len(order)}")
+    def sanitize_with_evidence(
+        self,
+        probs: Union[np.ndarray, torch.Tensor],
+        evidence: Dict[str, Any],
+        classes: Optional[Sequence[str]] = None,
+    ) -> Tuple[np.ndarray, bool, str]:
+        """Decyzja o wetach dla gotowych cech okna (compute_evidence); jedyna implementacja reguł w Pythonie."""
+        p, order = self._prepare_probs(probs, classes)
         normal_idx = order.index("normal")
         scratching_idx = order.index("scratching")
         clicking_idx = order.index("clicking")
         beeping_idx = order.index("beeping")
 
-        has_waveform = waveform is not None and len(waveform) >= 1024
-        chunk_zm: Optional[np.ndarray] = None
-        rms = 0.0
-        crest_factor = 0.0
-        kurt = 3.0
-        transient_count = 0
-        bands: Optional[Dict[str, Any]] = None
+        if evidence["silent"]:
+            silent_probs = np.zeros_like(p, dtype=np.float32)
+            silent_probs[normal_idx] = 1.0
+            return silent_probs, True, f"Cisza / brak sygnału (RMS={evidence['rms']:.5f} < 0.002)"
 
-        if has_waveform:
-            chunk_zm, rms = self._sanitize_zero_mean(waveform)
-            if rms < 0.002:
-                silent_probs = np.zeros_like(p, dtype=np.float32)
-                silent_probs[normal_idx] = 1.0
-                return silent_probs, True, f"Cisza / brak sygnału (RMS={rms:.5f} < 0.002)"
-
-            peak = float(np.max(np.abs(chunk_zm)))
-            crest_factor = peak / max(rms, 1e-12)
-            kurt = float(scipy.stats.kurtosis(chunk_zm, fisher=False))
-            transient_count = self._count_transient_peaks(chunk_zm, sr=sr)
-            bands = self._compute_spectral_bands(chunk_zm, sr=sr)
-
-        # Opcjonalna automatyczna integracja z analizą RPM / pisków stojana (czysty import pakietowy)
-        if rpm_result is None and has_waveform:
-            from ml.rpm_harmonics_analyzer import analyze_frequency_peaks
-            rpm_result = analyze_frequency_peaks(chunk_zm, sr=sr)
-
-        has_normal_rotation = bool(rpm_result.get("has_rotation", False)) if rpm_result else False
-        has_stall_tone = bool(rpm_result.get("has_stall_beep", False) and rpm_result.get("stall_beep_freq_hz", 0.0) >= 1050.0) if rpm_result else False
-
-        feats = self.compute_features(tensor)
-        is_cw, reason_cw = self.is_coil_whine(tensor, _feats=feats)
-        is_fan, reason_fan = self.is_aerodynamic_fan(
-            tensor, waveform=chunk_zm, sr=sr, _feats=feats, _bands=bands, _transient_count=transient_count
-        )
-        is_city, reason_city = self.is_city_traffic_noise(
-            tensor, waveform=chunk_zm, sr=sr, _bands=bands
-        )
-        is_ent = False
-        reason_ent = ""
-        if p[scratching_idx] > 0.25 and p[scratching_idx] > max(p[clicking_idx], p[beeping_idx]):
-            is_ent, reason_ent = self.is_enterprise_spindle_windage(
-                tensor, waveform=chunk_zm, sr=sr, _feats=feats, _bands=bands, _transient_count=transient_count
-            )
+        has_waveform = evidence["has_waveform"]
+        crest_factor = evidence["crest_factor"]
+        kurt = evidence["kurtosis"]
+        transient_count = evidence["transient_count"]
+        high_freq_frac = evidence["high_freq_fraction"]
+        has_normal_rotation = evidence["has_rotation"]
+        has_stall_tone = evidence["has_stall_tone"]
+        is_cw, reason_cw = evidence["coil_whine"]
+        is_fan, reason_fan = evidence["fan"]
+        is_city, reason_city = evidence["city"]
+        is_ent, reason_ent = False, ""
+        if self._windage_applies(p, order):
+            if evidence["windage"] is None:
+                raise ValueError("evidence bez testu windage (compute_evidence(with_windage=False)), a reguła go wymaga")
+            is_ent, reason_ent = evidence["windage"]
 
         # Ablacja (domyślnie nic nie jest wyłączone; aplikacja nie ma tego przełącznika).
         if self.disabled_rules:
@@ -544,9 +610,8 @@ class DSPAdversarialGuard:
             is_cw = is_cw and "coil_whine" not in self.disabled_rules
             has_normal_rotation = has_normal_rotation and "rotation_beep" not in self.disabled_rules
 
-        high_freq_frac = bands["high_freq_fraction"] if bands is not None else 0.0
-        # Clipping liczony tylko diagnostycznie, bez weta (TODO 2026-12-21: 0% okien na danych, 0/15 przesterowanych
-        # klików po filtrze i decymacji; parytet z DspPhysicalGuard.java).
+        # Clipping nie weta (TODO 2026-12-21: 0% okien na danych, 0/15 przesterowanych klików po filtrze
+        # i decymacji; parytet z DspPhysicalGuard.java).
 
         new_p = np.copy(p)
         reasons = []
@@ -557,7 +622,7 @@ class DSPAdversarialGuard:
             # M8: transjent musi być impulsowy (crest ponad oczekiwane maksimum Gaussa lub kurtoza > 3.5);
             # sam licznik transjentów fałszywie reaguje na kolorowy szum Gaussa (np. wentylator 1/f^2).
             has_clicking_transients = transient_count >= 1 and (
-                crest_factor >= impulsive_crest_threshold(chunk_zm.size) or kurt >= IMPULSIVE_KURTOSIS
+                crest_factor >= impulsive_crest_threshold(evidence["n_samples"]) or kurt >= IMPULSIVE_KURTOSIS
             )
             no_impulse_veto = self.veto_clicking_without_impulse and not has_clicking_transients
             city_click_false_alarm = is_city and (

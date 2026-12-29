@@ -188,7 +188,8 @@ public class DiagnosticAdapter extends RecyclerView.Adapter<DiagnosticAdapter.Vi
             chipBgRes = R.drawable.bg_chip_normal;
             chipTextRes = R.string.chip_normal;
             iconRes = R.drawable.ic_check_circle;
-            detail = context.getString(R.string.verdict_normal_subtitle);
+            detail = context.getString(MainViewModel.hasUnconfirmedFault(item.getRecommendation())
+                    ? R.string.verdict_unconfirmed_subtitle : R.string.verdict_normal_subtitle);
         }
         int verdictColor = ContextCompat.getColor(context, verdictColorRes);
         holder.tvBadge.setText(chipTextRes);

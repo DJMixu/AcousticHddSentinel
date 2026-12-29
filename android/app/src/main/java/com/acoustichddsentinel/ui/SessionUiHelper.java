@@ -35,7 +35,7 @@ import java.util.concurrent.Executors;
 final class SessionUiHelper {
 
     private static final String TAG = "SessionUiHelper";
-    static final String EXPORT_SUBDIR = "session_exports";
+    static final String EXPORT_SUBDIR = SessionExporter.EXPORT_SUBDIR;
 
     private static final String[] LABEL_TITLES = {
             "Sprawny", "Klikanie", "Tarcie", "Pikanie", "Nie wiem"};
@@ -54,7 +54,7 @@ final class SessionUiHelper {
     }
 
     void shutdown() {
-        io.shutdownNow();
+        io.shutdown(); // zlecone zapisy etykiet mają się dokończyć
     }
 
     void showLabelDialog(String representativeWavPath) {
@@ -75,7 +75,7 @@ final class SessionUiHelper {
     }
 
     private void buildDialog(File meta, String json) {
-        if (activity.isFinishing()) {
+        if (activity.isFinishing() || activity.isDestroyed()) {
             return;
         }
         int pad = (int) (20 * activity.getResources().getDisplayMetrics().density);

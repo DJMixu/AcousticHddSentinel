@@ -103,15 +103,17 @@ public final class WavAudioSaver {
         File wav = new File(RawSessionAudio.siblingPath(representativeWavPath, RawSessionAudio.WAV_SUFFIX));
         File json = new File(RawSessionAudio.siblingPath(representativeWavPath, RawSessionAudio.JSON_SUFFIX));
         try {
-            writeWavFile(wav, audio.getSamples(), audio.getSampleRate());
             if (metadataJson != null) {
-                try (FileOutputStream out = new FileOutputStream(json)) {
-                    out.write(metadataJson.getBytes(java.nio.charset.StandardCharsets.UTF_8));
-                }
+                SessionLabelStore.write(json, metadataJson); // tmp + fsync + rename
             }
+            writeWavFile(wav, audio.getSamples(), audio.getSampleRate());
             return wav.getAbsolutePath();
         } catch (IOException e) {
             Log.e(TAG, "Błąd zapisu surowego audio sesji: " + wav.getAbsolutePath(), e);
+            for (File f : new File[]{wav, json, new File(json.getPath() + ".tmp")}) {
+                //noinspection ResultOfMethodCallIgnored
+                f.delete();
+            }
             return null;
         }
     }

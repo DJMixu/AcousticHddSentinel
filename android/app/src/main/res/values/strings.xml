@@ -55,6 +55,7 @@
     <string name="verdict_ambient">BRAK PEWNEGO WYNIKU</string>
     <string name="verdict_fault_type_fmt">Typ usterki: %1$s</string>
     <string name="verdict_normal_subtitle">Profil akustyczny prawidłowy</string>
+    <string name="verdict_unconfirmed_subtitle">Niepotwierdzone oznaki awarii</string>
     <string name="verdict_ambient_subtitle">Nie rozpoznano wyraźnej pracy dysku (szum tła lub za cicho)</string>
     <string name="fault_clicking">Klikanie głowic</string>
     <string name="fault_scratching">Tarcie / drapanie głowic</string>
@@ -64,6 +65,7 @@
     <string name="confidence_normal">Pewność: dysk sprawny</string>
     <string name="advice_fault">Natychmiast zrób kopię zapasową danych i wymień dysk.</string>
     <string name="advice_normal">Nie wykryto oznak uszkodzenia mechanicznego.</string>
+    <string name="advice_unconfirmed">Uszkodzenia nie potwierdzono.</string>
     <string name="advice_ambient">Zbliż telefon do pracującego dysku i powtórz badanie.</string>
     <string name="advice_short_scan_suffix"> Pomiar skrócony – dla pewności powtórz pełne badanie.</string>
     <string name="title_prob_chart">Średni rozkład z okien analizy</string>

@@ -100,16 +100,11 @@ public class DiagnosticDbHelper extends SQLiteOpenHelper {
         Log.i(TAG, "Migracja bazy danych z wersji " + oldVersion + " do " + newVersion);
         if (oldVersion < 2) {
             // Bezpieczna migracja v1 -> v2 z zachowaniem dotychczasowych wpisów użytkownika
-            try {
-                for (String sql : MIGRATION_V1_TO_V2_SQL) {
-                    db.execSQL(sql);
-                }
-                Log.i(TAG, "Pomyślnie zaktualizowano schemat bazy do v2 (dodano 9 kolumn).");
-            } catch (Exception e) {
-                Log.e(TAG, "Błąd podczas alter table, fallback do odtworzenia tabeli", e);
-                db.execSQL("DROP TABLE IF EXISTS " + TABLE_DIAGNOSTICS);
-                onCreate(db);
+            // Wyjątek przerywa transakcję SQLiteOpenHelper: baza zostaje w v1, dane nietknięte, ponowienie przy następnym otwarciu.
+            for (String sql : MIGRATION_V1_TO_V2_SQL) {
+                db.execSQL(sql);
             }
+            Log.i(TAG, "Pomyślnie zaktualizowano schemat bazy do v2 (dodano 9 kolumn).");
         }
     }
 

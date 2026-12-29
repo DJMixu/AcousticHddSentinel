@@ -27,6 +27,11 @@ STALL_TONE_MIN_POWER_FRACTION = 0.01
 STALL_BAND_MIN_HZ = 1050.0
 STALL_BAND_MAX_HZ = 3500.0
 
+# Podokno testu stacjonarności o odchyleniu < 0.1% RMS całego okna (cyfrowa cisza, wycięty fragment) nie ma f0:
+# maksimum widma wyznacza tam błąd zaokrągleń, inny w Javie i Pythonie. Takie okno nie potwierdza obrotów (samo
+# pominięcie podokna dawało fałszywe 5400/15000 RPM w nagraniu pisku z przerwami). Próg względny: aplikacja wzmacnia sygnał.
+SILENT_SUBWINDOW_REL_STD = 1e-3
+
 # Profile prędkości obrotowych HDD z dynamicznym oknem śledzenia częstotliwości podstawowej
 RPM_PROFILES = {
     "5400_rpm": {
@@ -305,12 +310,12 @@ def verify_temporal_pitch_stationarity(
     n_fft: int = 4096
 ) -> bool:
     """
-    Weryfikacja stacjonarności częstotliwości podstawowej f0 w czasie.
+    Weryfikacja stacjonarności częstotliwości podstawowej f0 w czasie (podokno z cyfrową ciszą = brak potwierdzenia).
     """
     if len(y) < sr * 2.5:
         return True
 
-    y_clean, _ = _sanitize_zero_mean(y)
+    y_clean, rms = _sanitize_zero_mean(y)
     offsets = [0, int(0.37 * sr), int(0.83 * sr), int(1.41 * sr), int(2.11 * sr)]
     hann = 0.5 * (1.0 - np.cos(2.0 * np.pi * np.arange(n_fft) / n_fft))
     bin_width = sr / n_fft
@@ -325,7 +330,11 @@ def verify_temporal_pitch_stationarity(
     for off in offsets:
         if off + n_fft > len(y_clean):
             continue
-        chunk = y_clean[off:off + n_fft] * hann
+        sub = y_clean[off:off + n_fft].astype(np.float64)
+        # Odchylenie, nie RMS: po odjęciu globalnej średniej cyfrowa cisza jest stałą -mean, a nie zerem.
+        if float(np.std(sub)) < SILENT_SUBWINDOW_REL_STD * rms:
+            return False
+        chunk = sub * hann
         spec = np.abs(np.fft.rfft(chunk, n=n_fft))
 
         k_peak = k_min + int(np.argmax(spec[k_min:k_max + 1]))

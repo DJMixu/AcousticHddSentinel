@@ -38,49 +38,25 @@ public final class MelFilterBank {
     }
 
     private void computeFilterBank(int sr, int nFft, float fmin, float fmax) {
-        float minMel = hzToMel(fmin);
-        float maxMel = hzToMel(fmax);
-
-        // Punkty siatki Mel: nMels + 2 punktów
-        float[] melPoints = new float[numMels + 2];
-        float melStep = (maxMel - minMel) / (numMels + 1);
-        for (int i = 0; i < melPoints.length; i++) {
-            melPoints[i] = minMel + i * melStep;
-        }
-
-        // Konwersja punktów Mel z powrotem do Hz
-        float[] hzPoints = new float[melPoints.length];
+        double minMel = hzToMel(fmin);
+        double maxMel = hzToMel(fmax);
+        double[] hzPoints = new double[numMels + 2];
+        double melStep = (maxMel - minMel) / (numMels + 1);
         for (int i = 0; i < hzPoints.length; i++) {
-            hzPoints[i] = melToHz(melPoints[i]);
+            hzPoints[i] = melToHz(minMel + i * melStep);
         }
-
-        // Częstotliwości poszczególnych binów FFT (od 0 do sr / 2)
-        float[] fftFreqs = new float[numFftBins];
-        float freqStep = ((float) sr / 2.0f) / (numFftBins - 1);
-        for (int k = 0; k < numFftBins; k++) {
-            fftFreqs[k] = k * freqStep;
-        }
-
-        // Konstrukcja trójkątnych wag pasmowych z normalizacją Slaney (enorm) oraz indeksowanie zakresów
+        double freqStep = (double) sr / nFft;
         for (int i = 0; i < numMels; i++) {
-            float lower = hzPoints[i];
-            float center = hzPoints[i + 1];
-            float upper = hzPoints[i + 2];
-            float enorm = 2.0f / (upper - lower);
-
+            double lower = hzPoints[i];
+            double center = hzPoints[i + 1];
+            double upper = hzPoints[i + 2];
+            double enorm = 2.0 / (upper - lower);
             int firstNonZero = -1;
             int lastNonZero = -1;
-
             for (int k = 0; k < numFftBins; k++) {
-                float f = fftFreqs[k];
-                if (f >= lower && f <= center) {
-                    weights[i][k] = ((f - lower) / (center - lower)) * enorm;
-                } else if (f >= center && f <= upper) {
-                    weights[i][k] = ((upper - f) / (upper - center)) * enorm;
-                } else {
-                    weights[i][k] = 0.0f;
-                }
-
+                double f = k * freqStep;
+                double w = Math.max(0.0, Math.min((f - lower) / (center - lower), (upper - f) / (upper - center)));
+                weights[i][k] = (float) (w * enorm);
                 if (weights[i][k] > 0.0f) {
                     if (firstNonZero == -1) {
                         firstNonZero = k;
@@ -88,32 +64,23 @@ public final class MelFilterBank {
                     lastNonZero = k;
                 }
             }
-
             startBins[i] = (firstNonZero != -1) ? firstNonZero : 0;
             endBins[i] = (lastNonZero != -1) ? lastNonZero : -1;
         }
     }
 
-    /**
-     * Skala Slaney Hz do Mel (zgodna z librosa htk=False).
-     */
-    private static float hzToMel(float freq) {
-        if (freq < 1000.0f) {
-            return freq / (200.0f / 3.0f);
-        } else {
-            return 15.0f + (float) (Math.log(freq / 1000.0) / (Math.log(6.4) / 27.0));
-        }
+    /** Skala Slaney Hz do Mel (zgodna z librosa htk=False). */
+    private static double hzToMel(double freq) {
+        return freq < 1000.0
+                ? freq / (200.0 / 3.0)
+                : 15.0 + Math.log(freq / 1000.0) / (Math.log(6.4) / 27.0);
     }
 
-    /**
-     * Skala Slaney Mel do Hz (zgodna z librosa htk=False).
-     */
-    private static float melToHz(float mel) {
-        if (mel < 15.0f) {
-            return mel * (200.0f / 3.0f);
-        } else {
-            return 1000.0f * (float) Math.exp((mel - 15.0f) * (Math.log(6.4) / 27.0));
-        }
+    /** Skala Slaney Mel do Hz (zgodna z librosa htk=False). */
+    private static double melToHz(double mel) {
+        return mel < 15.0
+                ? mel * (200.0 / 3.0)
+                : 1000.0 * Math.exp((mel - 15.0) * (Math.log(6.4) / 27.0));
     }
 
     /**

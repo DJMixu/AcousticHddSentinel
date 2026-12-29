@@ -17,6 +17,9 @@ import java.util.zip.ZipOutputStream;
  */
 public final class SessionExporter {
 
+    /** Podkatalog cache z eksportami (zgodny z res/xml/session_export_paths.xml). */
+    public static final String EXPORT_SUBDIR = "session_exports";
+
     private SessionExporter() {
     }
 
@@ -67,6 +70,10 @@ public final class SessionExporter {
                 Files.copy(f.toPath(), zip);
                 zip.closeEntry();
             }
+        } catch (IOException e) {
+            //noinspection ResultOfMethodCallIgnored
+            zipFile.delete();
+            throw e;
         }
         return files.size();
     }

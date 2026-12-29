@@ -29,7 +29,7 @@
     "weight_type": "QInt8",
     "calibration_dir": "train",
     "calibration_samples": 128,
-    "eval_dir": "/home/DJMixu/demo_work/dataset_v7/validate",
+    "eval_dir": "~/demo_work/dataset_v7/validate",
     "eval_samples": 730,
     "argmax_agreement_vs_fp32": 0.9932,
     "mean_abs_prob_diff_vs_fp32": 0.004257,

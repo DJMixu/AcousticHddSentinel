@@ -199,6 +199,10 @@ public class AudioRecorder {
         default void onAudioGap(int lostMs) {
         }
 
+        /** Okna, których nie nagrano (błąd HAL, limit czasu) albo nie oceniono (timeout); przed onStreamComplete. */
+        default void onWindowsLost(int count) {
+        }
+
         /**
          * Przesterowanie wejścia przed decymacją (udział próbek |s| >= 32700 po rozbiegu HAL), wołane przed
          * onStreamComplete, gdy udział >= {@link InputClippingMeter#WARNING_FRACTION}. Tylko ostrzeżenie jakości.
@@ -636,11 +640,13 @@ public class AudioRecorder {
                 final WindowInferencePipeline pipeline = new WindowInferencePipeline(
                         callback::onWindowReady, "WindowInference-" + mySessionId);
                 // Luki w nagraniu: framePosition z getTimestamp() vs ramki odczytane (tolerancja 100 ms jittera HAL)
-                final AudioGapEstimator gapEstimator = new AudioGapEstimator(finalHardwareSr / 10L);
+                final AudioGapEstimator gapEstimator = new AudioGapEstimator(finalHardwareSr / 10L,
+                        bufferSize / 2 / readBuffer.length + 4);
                 final AudioTimestamp audioTimestamp = new AudioTimestamp();
                 // Przesterowanie liczone na surowym PCM przed filtrem/decymacją (po nich wierzchołki są zaokrąglone)
                 final InputClippingMeter clippingMeter = new InputClippingMeter();
                 long framesRead = 0L;
+                boolean aborted = false; // błąd HAL albo limit czasu, nie decyzja użytkownika ani algorytmu
                 try {
                 final ButterworthDecimator decimator = new ButterworthDecimator();
                 // Pozostała liczba próbek (22050 Hz) rozbiegu HAL do odrzucenia przed oknem 0
@@ -651,6 +657,7 @@ public class AudioRecorder {
                     if (elapsedMs >= hardTimeoutMs) {
                         Log.w(TAG, "Przekroczono limit bezpieczeństwa nagrywania (" + hardTimeoutMs
                                 + " ms) przed zebraniem " + maxWindows + " okien (zebrano " + nextWindowIndex + ").");
+                        aborted = true;
                         break;
                     }
 
@@ -658,6 +665,7 @@ public class AudioRecorder {
                     if (readShorts <= 0) {
                         if (readShorts == AudioRecord.ERROR_INVALID_OPERATION || readShorts == AudioRecord.ERROR_DEAD_OBJECT) {
                             Log.e(TAG, "Krytyczny błąd odczytu z mikrofonu HAL: " + readShorts);
+                            aborted = isRecording.get() && !isSessionCancelled(mySessionId);
                             break;
                         }
                         if (!isRecording.get() || isSessionCancelled(mySessionId)) {
@@ -749,14 +757,20 @@ public class AudioRecorder {
                     }
                 }
                 } finally {
-                    // Anulowana sesja: okna jeszcze nieocenione są pomijane; w każdym razie czekamy na bieżące okno.
-                    if (isSessionCancelled(mySessionId)) {
+                    // Zastąpiona sesja: okna nieocenione są pomijane. Ręczne zatrzymanie ocenia okna już nagrane;
+                    // anulowanie w ViewModel i tak kończy ocenę natychmiast (bramka sesji w onWindowReady).
+                    if (mySessionId != activeSessionId) {
                         pipeline.cancel();
                     }
                     evaluatedChunks = pipeline.finish(INFERENCE_DRAIN_TIMEOUT_MS);
                 }
                 if (pipeline.isStopRequested()) {
                     stoppedEarly = true;
+                } else {
+                    int missing = (aborted ? maxWindows : nextWindowIndex) - evaluatedChunks.size();
+                    if (missing > 0) {
+                        callback.onWindowsLost(missing);
+                    }
                 }
                 int lostMs = gapEstimator.getLostMs(finalHardwareSr);
                 if (lostMs > 0) {

@@ -19,10 +19,15 @@ import argparse
 import csv
 import hashlib
 import json
+import math
+import os
 import re
 import sys
+import unicodedata
+import wave
 import zipfile
 from datetime import date
+from io import BytesIO
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -34,13 +39,16 @@ ENTRY_RE = re.compile(r"^sessions/([A-Za-z0-9_.\-]+)\.session_raw\.(wav|json)$")
 ASSIGN_FIELDS = ["drive_id", "split", "assigned_on", "note"]
 MAP_FIELDS = ["plik", "klasa", "zrodlo", "autor", "drive_id", "pewnosc", "uzasadnienie"]
 SALT = "phone-holdout-v1:"
+MAX_ENTRY_BYTES = 200 * 1024 * 1024
 
 
 def normalize_drive_id(raw) -> str:
     """phone_<id>: małe litery, [a-z0-9_]; pusty wynik = brak drive_id."""
     if raw is None:
         return ""
-    s = re.sub(r"[^a-z0-9_]+", "_", str(raw).strip().lower()).strip("_")
+    s = unicodedata.normalize("NFKD", str(raw).lower().replace("ł", "l"))
+    s = "".join(c for c in s if not unicodedata.combining(c))
+    s = re.sub(r"[^a-z0-9]+", "_", s).strip("_")
     return f"phone_{s}" if s else ""
 
 
@@ -74,25 +82,92 @@ def read_sessions(zip_path: Path):
                 rejected.append(info.filename)
                 continue
             stem, kind = m.group(1), m.group(2)
+            if info.file_size > MAX_ENTRY_BYTES:
+                rejected.append(f"{info.filename} (> {MAX_ENTRY_BYTES} B)")
+                continue
             data = zf.read(info)
-            entry = sessions.setdefault(stem, {})
-            entry[kind] = json.loads(data.decode("utf-8")) if kind == "json" else data
+            if kind == "json":
+                try:
+                    data = json.loads(data.decode("utf-8"))
+                except ValueError:
+                    data = None
+                if not isinstance(data, dict):
+                    rejected.append(f"{info.filename} (uszkodzony JSON)")
+                    continue
+            sessions.setdefault(stem, {})[kind] = data
     return sessions, rejected
 
 
-def existing_hashes(*dirs: Path) -> set:
-    out = set()
+def squash(drive_id: str) -> str:
+    return drive_id.replace("_", "")
+
+
+def valid_wav(data: bytes) -> bool:
+    try:
+        with wave.open(BytesIO(data)) as w:
+            return w.getnframes() > 0 and len(data) >= w.getnframes() * w.getnchannels() * w.getsampwidth()
+    except (wave.Error, EOFError):
+        return False
+
+
+def write_atomic(dest: Path, data: bytes) -> None:
+    tmp = dest.with_name(dest.name + ".tmp")
+    tmp.write_bytes(data)
+    os.replace(tmp, dest)
+
+
+def append_rows(path: Path, fields, rows) -> None:
+    """Dopisuje wiersze; plik bez końcowego \\n dostaje go najpierw (inaczej wiersz skleja się z ostatnim)."""
+    new_file = not path.exists() or path.stat().st_size == 0
+    glue = not new_file and not path.read_bytes().endswith(b"\n")
+    with path.open("a", newline="", encoding="utf-8") as fh:
+        if glue:
+            fh.write("\n")
+        w = csv.DictWriter(fh, fieldnames=fields)
+        if new_file:
+            w.writeheader()
+        w.writerows(rows)
+
+
+def existing_hashes(*dirs: Path) -> dict:
+    """{md5 WAV: ścieżka zaimportowanego pliku}."""
+    out = {}
     for d in dirs:
         if d.exists():
             for f in d.rglob(f"*.wav"):
-                out.add(hashlib.md5(f.read_bytes()).hexdigest())
+                out[hashlib.md5(f.read_bytes()).hexdigest()] = f
     return out
 
 
-def plan_import(sessions: dict, assignment: dict, holdout_fraction: float, known_hashes: set):
+def load_aliases(path: Path) -> dict:
+    """{skrócone ID: split} dysków już użytych w projekcie (np. 4-min study). Dysk z tej tabeli nie losuje splitu."""
+    if not path.exists():
+        return {}
+    with path.open(newline="", encoding="utf-8") as fh:
+        rows = list(csv.DictReader(fh))
+    bad = [r for r in rows if r["split"] not in ("holdout", "dataset")]
+    if bad:
+        raise ValueError(f"{path}: niepoprawny split w {bad}")
+    return {squash(normalize_drive_id(r["alias"])): r["split"] for r in rows}
+
+
+def quality_notes(meta: dict) -> str:
+    """Ostrzeżenia z metadanych aplikacji: luka w nagraniu, przesterowanie wejścia."""
+    notes = []
+    for key, limit, label in (("lost_audio_ms", 0, "utracone audio [ms]"),
+                              ("input_clipped_fraction", 0.001, "udział próbek przesterowanych")):
+        v = meta.get(key)
+        if isinstance(v, (int, float)) and v > limit:
+            notes.append(f"{label}={v}")
+    return ", ".join(notes)
+
+
+def plan_import(sessions: dict, assignment: dict, holdout_fraction: float, known_hashes: dict, aliases=None):
     """Czysta logika (testowalna): lista importów, pominięć i nowych przydziałów."""
+    aliases = aliases or {}
     imports, skipped, new_assign = [], [], {}
-    seen = set(known_hashes)
+    seen = dict(known_hashes)
+    by_squash = {squash(d): d for d in assignment}
     for stem in sorted(sessions):
         s = sessions[stem]
         if "wav" not in s or "json" not in s:
@@ -109,17 +184,38 @@ def plan_import(sessions: dict, assignment: dict, holdout_fraction: float, known
             continue
         md5 = hashlib.md5(s["wav"]).hexdigest()
         if md5 in seen:
-            skipped.append((stem, "już zaimportowany (identyczny plik)"))
+            old = seen[md5]
+            why = "już zaimportowany (identyczny plik)"
+            ts0 = meta.get("timestamp_ms")
+            want = f"{drive}_{int(ts0) if isinstance(ts0, (int, float)) and math.isfinite(ts0) else stem}.wav"
+            if old is not None and (old.parent.name, old.name) != (label, want):
+                why = f"KOREKTA niezastosowana: {old} ma inną klasę/dysk niż teraz {label}/{drive}; popraw ręcznie plik, JSON i mapę"
+            skipped.append((stem, why))
             continue
-        seen.add(md5)
+        ts = meta.get("timestamp_ms")
+        if isinstance(ts, float) and not math.isfinite(ts):
+            skipped.append((stem, f"niepoprawny timestamp_ms ({ts})"))
+            continue
+        if not valid_wav(s["wav"]):
+            skipped.append((stem, "uszkodzony WAV"))
+            continue
+        twin = by_squash.setdefault(squash(drive), drive)
+        if twin != drive:
+            skipped.append((stem, f"drive_id {drive} różni się od znanego {twin} tylko separatorami: ujednolić w aplikacji"))
+            continue
+        forced = aliases.get(squash(drive))
+        if forced and drive in assignment and assignment[drive]["split"] != forced:
+            skipped.append((stem, f"{drive} jest przydzielony do {assignment[drive]['split']}, a tabela znanych dysków "
+                                  f"wymaga {forced}: popraw phone_drive_assignment.csv i przenieś pliki"))
+            continue
+        seen[md5] = None
         if drive in assignment:
             split = assignment[drive]["split"]
         elif drive in new_assign:
             split = new_assign[drive]
         else:
-            split = hash_split(drive, holdout_fraction)
+            split = forced or hash_split(drive, holdout_fraction)
             new_assign[drive] = split
-        ts = meta.get("timestamp_ms")
         suffix = str(int(ts)) if isinstance(ts, (int, float)) else stem
         name = f"{drive}_{suffix}.wav"
         mic = meta.get("mic_type") if meta.get("mic_type") in MIC_TYPES else "unknown"
@@ -148,7 +244,8 @@ def main(argv=None):
     sessions, rejected = read_sessions(args.zip)
     assignment = load_assignment(assign_path)
     imports, skipped, new_assign = plan_import(
-        sessions, assignment, args.holdout_fraction, existing_hashes(dataset_dir, holdout_dir))
+        sessions, assignment, args.holdout_fraction, existing_hashes(dataset_dir, holdout_dir),
+        load_aliases(root / "data" / "phone_drive_aliases.csv"))
 
     for name in rejected:
         print(f"[pominięto wpis ZIP] {name}")
@@ -158,43 +255,41 @@ def main(argv=None):
         print(f"[nowy dysk] {d} -> {sp}")
     for it in imports:
         print(f"[{it['split']}] {it['label']:10s} {it['name']} (mic={it['mic_type']})")
+        note = quality_notes(sessions[it["stem"]]["json"])
+        if note:
+            print(f"    [OSTRZEŻENIE jakości] {note}")
     print(f"Podsumowanie: {len(imports)} do importu "
           f"(baza {sum(i['split'] == 'dataset' for i in imports)}, holdout {sum(i['split'] == 'holdout' for i in imports)}), "
           f"pominięto {len(skipped)}, nowe dyski {len(new_assign)}")
     if args.dry_run or not imports:
         return 0
 
-    # Zapis: najpierw pliki, potem przydział, na końcu mapa dysków (wiersze tylko dla bazy).
+    # Zapis: przydział, mapa, na końcu pliki (atomowo, WAV po JSON). Przerwany import dokańcza ponowne uruchomienie.
+    dests = {}
     for it in imports:
         base = (dataset_dir if it["split"] == "dataset" else holdout_dir) / it["label"]
-        base.mkdir(parents=True, exist_ok=True)
         dest = base / it["name"]
-        if dest.exists():
-            raise FileExistsError(f"{dest} już istnieje (inna zawartość); przerwano przed zmianą przydziału i mapy")
-        s = sessions[it["stem"]]
-        dest.write_bytes(s["wav"])
-        dest.with_suffix(".json").write_text(json.dumps(s["json"], ensure_ascii=False, indent=1) + "\n",
-                                             encoding="utf-8")
-
+        if dest.exists() or dest in dests:
+            raise FileExistsError(f"{dest} już istnieje (inna zawartość); nic nie zapisano")
+        dests[dest] = it
     if new_assign:
-        new_file = not assign_path.exists()
-        with assign_path.open("a", newline="", encoding="utf-8") as fh:
-            w = csv.DictWriter(fh, fieldnames=ASSIGN_FIELDS)
-            if new_file:
-                w.writeheader()
-            for d, sp in sorted(new_assign.items()):
-                w.writerow({"drive_id": d, "split": sp, "assigned_on": date.today().isoformat(),
-                            "note": f"hash, holdout_fraction={args.holdout_fraction}"})
-
-    rows = [it for it in imports if it["split"] == "dataset"]
+        append_rows(assign_path, ASSIGN_FIELDS,
+                    [{"drive_id": d, "split": sp, "assigned_on": date.today().isoformat(),
+                      "note": f"hash, holdout_fraction={args.holdout_fraction}"} for d, sp in sorted(new_assign.items())])
+    with map_path.open(newline="", encoding="utf-8") as fh:
+        mapped = {r["plik"] for r in csv.DictReader(fh)}
+    rows = [it for it in imports if it["split"] == "dataset" and f"{it['label']}/{it['name']}" not in mapped]
+    append_rows(map_path, MAP_FIELDS,
+                [{"plik": f"{it['label']}/{it['name']}", "klasa": it["label"], "zrodlo": "phone", "autor": "",
+                  "drive_id": it["drive"], "pewnosc": "pewny",
+                  "uzasadnienie": f"import z telefonu: etykieta użytkownika, mic_type={it['mic_type']}, "
+                                  f"device={it['device']}"} for it in rows])
+    for dest, it in dests.items():
+        s = sessions[it["stem"]]
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        write_atomic(dest.with_suffix(".json"), (json.dumps(s["json"], ensure_ascii=False, indent=1) + "\n").encode("utf-8"))
+        write_atomic(dest, s["wav"])
     if rows:
-        with map_path.open("a", newline="", encoding="utf-8") as fh:
-            w = csv.DictWriter(fh, fieldnames=MAP_FIELDS)
-            for it in rows:
-                w.writerow({"plik": f"{it['label']}/{it['name']}", "klasa": it["label"], "zrodlo": "phone",
-                            "autor": "", "drive_id": it["drive"], "pewnosc": "pewny",
-                            "uzasadnienie": f"import z telefonu: etykieta użytkownika, mic_type={it['mic_type']}, "
-                                            f"device={it['device']}"})
         print(f"Dopisano {len(rows)} wierszy do {map_path.name}. Wymagana regeneracja datasetu i nowa CV.")
     return 0
 

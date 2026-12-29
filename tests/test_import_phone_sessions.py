@@ -19,6 +19,14 @@ def meta(label, drive, ts, verdict="clicking", mic="phone_builtin"):
             "drive_id": drive, "mic_type": mic, "device": "Pixel 7"}
 
 
+def W(b):
+    import wave
+    f = io.BytesIO()
+    with wave.open(f, 'wb') as w:
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(22050); w.writeframes(b)
+    return f.getvalue()
+
+
 def make_zip(path, sessions, extra=()):
     with zipfile.ZipFile(path, "w") as z:
         for stem, (m, wav) in sessions.items():
@@ -61,13 +69,13 @@ class TestImportPhoneSessions(unittest.TestCase):
         hd, dd = drives["holdout"], drives["dataset"]
         zp = self.root / "s.zip"
         make_zip(zp, {
-            "rec_1": (meta("normal", hd, 1), b"A" * 50),
-            "rec_2": (meta("clicking", hd, 2, verdict="normal"), b"B" * 50),
-            "rec_3": (meta("scratching", dd, 3), b"C" * 50),
-            "rec_4": (meta(None, dd, 4), b"D" * 50),
-            "rec_5": (meta("unknown", dd, 5), b"E" * 50),
-            "rec_6": (meta("normal", "  ", 6), b"F" * 50),
-            "rec_7": (None, b"G" * 50),
+            "rec_1": (meta("normal", hd, 1), W(b"A" * 50)),
+            "rec_2": (meta("clicking", hd, 2, verdict="normal"), W(b"B" * 50)),
+            "rec_3": (meta("scratching", dd, 3), W(b"C" * 50)),
+            "rec_4": (meta(None, dd, 4), W(b"D" * 50)),
+            "rec_5": (meta("unknown", dd, 5), W(b"E" * 50)),
+            "rec_6": (meta("normal", "  ", 6), W(b"F" * 50)),
+            "rec_7": (None, W(b"G" * 50)),
         }, extra=[("../evil.wav", b"x"), ("sessions/../../x.session_raw.wav", b"y")])
         rc, out = self.run_import(zp)
         self.assertEqual(rc, 0)
@@ -88,14 +96,14 @@ class TestImportPhoneSessions(unittest.TestCase):
 
     def test_assignment_is_persistent_and_duplicates_skipped(self):
         zp = self.root / "a.zip"
-        make_zip(zp, {"rec_1": (meta("normal", "Drive X", 10), b"Z" * 40)})
+        make_zip(zp, {"rec_1": (meta("normal", "Drive X", 10), W(b"Z" * 40))})
         self.run_import(zp, "--holdout-fraction", "1.0")
         dn = ips.normalize_drive_id("Drive X")
         self.assertTrue((self.root / f"data/holdout_phone/normal/{dn}_10.wav").exists())
         # Ten sam dysk przy fraction 0: przydział z pliku wygrywa; ten sam plik = duplikat
         zp2 = self.root / "b.zip"
-        make_zip(zp2, {"rec_1": (meta("normal", "drive x", 10), b"Z" * 40),
-                       "rec_2": (meta("beeping", "drive-x", 11), b"Y" * 40)})
+        make_zip(zp2, {"rec_1": (meta("normal", "drive x", 10), W(b"Z" * 40)),
+                       "rec_2": (meta("beeping", "drive-x", 11), W(b"Y" * 40))})
         rc, out = self.run_import(zp2, "--holdout-fraction", "0.0")
         self.assertIn("już zaimportowany", out)
         self.assertTrue((self.root / f"data/holdout_phone/beeping/{dn}_11.wav").exists())
@@ -105,7 +113,7 @@ class TestImportPhoneSessions(unittest.TestCase):
 
     def test_dry_run_writes_nothing(self):
         zp = self.root / "c.zip"
-        make_zip(zp, {"rec_1": (meta("normal", "d", 1), b"Q" * 10)})
+        make_zip(zp, {"rec_1": (meta("normal", "d", 1), W(b"Q" * 10))})
         before = self.map.read_text(encoding="utf-8")
         rc, out = self.run_import(zp, "--dry-run")
         self.assertEqual(rc, 0)

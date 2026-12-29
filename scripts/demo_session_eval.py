@@ -73,7 +73,7 @@ def _init(model_path):
     import onnxruntime as ort
     ort.set_default_logger_severity(3)
     from ml.app_parity import onnx_predictor
-    _PRED = onnx_predictor(model_path)
+    _PRED = onnx_predictor(model_path, threads=1)  # jeden wątek na proces puli
 
 
 def _entropy(p):
@@ -81,38 +81,20 @@ def _entropy(p):
     return float(-(p * np.log(p)).sum() / np.log(len(p)))
 
 
-def eval_file(args):
-    path, label, chain, seed, start_frac, pre_gain = args
-    import librosa
+def run_session(seg, pre_gain, predict, guard):
+    """One app session on raw audio (before sourcePreGain): up to 5 windows with early stopping and the
+    three-way verdict of MainViewModel.computeFinalVerdict. Returns (verdict, windows, mean probabilities)."""
     from ml.app_parity import (CLASSES, EARLY_STOP_NONE, ambient_ood_window,
                                diagnose_chunk_app_parity, early_stop_reason)
-    try:
-        y, _ = librosa.load(path, sr=SR, mono=True)
-    except Exception as e:  # noqa
-        return {"path": path, "label": label, "error": str(e)}
-    need = WIN + 4 * HOP
-    if len(y) < WIN:
-        return {"path": path, "label": label, "error": "too short"}
-    start = int(max(0, len(y) - need) * start_frac)
-    seg = y[start:start + need]
-    if len(seg) < need:
-        # the phone keeps recording after a short clip ends: pad with silence (audit M5)
-        seg = np.concatenate([seg, np.zeros(need - len(seg), dtype=seg.dtype)])
-    if chain:
-        rng = np.random.default_rng(seed)
-        seg = speaker_chain(seg, SR, rng)
-    else:
-        # recorder-level normalisation like a phone at a sane distance
-        seg = (seg / (np.sqrt(np.mean(seg ** 2)) + 1e-12) * 0.03).astype(np.float32)
     wins = []
     n_fault = 0
     for i in range(5):
         a = i * HOP
         if a + WIN > len(seg):
             break
-        _GUARD.flags = {"fan": False, "city": False, "coil": False, "metronome": False}
-        w = diagnose_chunk_app_parity(seg[a:a + WIN], _PRED, source_pre_gain=pre_gain, guard=_GUARD)
-        w["ood_flags"] = dict(_GUARD.flags)
+        guard.flags = {"fan": False, "city": False, "coil": False, "metronome": False}
+        w = diagnose_chunk_app_parity(seg[a:a + WIN], predict, source_pre_gain=pre_gain, guard=guard)
+        w["ood_flags"] = dict(guard.flags)
         # MainViewModel.isAmbientOodWindow: silence gate, or a guard flag whose veto moved mass to normal
         w["is_ood"] = ambient_ood_window(
             any(w["ood_flags"].values()), bool(w["silence_gate"]),
@@ -131,7 +113,6 @@ def eval_file(args):
             break
     is_fault = n_fault >= 2  # 1-window rule only applies to a manual short stop, never simulated here
     avg = np.mean([[w["sanitized_probabilities"][k] for k in ("beeping", "clicking", "normal", "scratching")] for w in wins], 0)
-    rpm = any(w["has_rotation"] for w in wins)
     ood = sum(1 for w in wins if w["is_ood"])
     allsil = all(w["silence_gate"] for w in wins)
     if is_fault:
@@ -141,6 +122,34 @@ def eval_file(args):
         verdict = "ambient"
     else:
         verdict = "normal"
+    return verdict, wins, avg
+
+
+def eval_file(args):
+    path, label, chain, seed, start_frac, pre_gain = args
+    import librosa
+    try:
+        y, _ = librosa.load(path, sr=SR, mono=True)
+    except Exception as e:  # noqa
+        return {"path": path, "label": label, "error": str(e)}
+    need = WIN + 4 * HOP
+    if len(y) < WIN:
+        return {"path": path, "label": label, "error": "too short"}
+    start = int(max(0, len(y) - need) * start_frac)
+    seg = y[start:start + need]
+    if len(seg) < need:
+        # the phone keeps recording after a short clip ends: pad with silence (audit M5)
+        seg = np.concatenate([seg, np.zeros(need - len(seg), dtype=seg.dtype)])
+    if chain:
+        rng = np.random.default_rng(seed)
+        seg = speaker_chain(seg, SR, rng)
+    else:
+        # recorder-level normalisation like a phone at a sane distance
+        seg = (seg / (np.sqrt(np.mean(seg ** 2)) + 1e-12) * 0.03).astype(np.float32)
+    verdict, wins, avg = run_session(seg, pre_gain, _PRED, _GUARD)
+    n_fault = sum(bool(w["is_fault_window"]) for w in wins)
+    rpm = any(w["has_rotation"] for w in wins)
+    ood = sum(1 for w in wins if w["is_ood"])
     return {
         "path": path, "label": label, "verdict": verdict, "n_win": len(wins), "n_fault_win": int(n_fault),
         "max_raw_fault_p": float(max(1 - w["raw_probabilities"]["normal"] for w in wins)),

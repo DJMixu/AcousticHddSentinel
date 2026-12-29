@@ -86,11 +86,14 @@ def prepare_app_chunk(raw_window: np.ndarray, source_pre_gain: float = 1.0) -> D
     return {"samples": samples, "raw_samples": raw_clean, "raw_rms": float(raw_rms), "rms": float(rms)}
 
 
-def onnx_predictor(onnx_path: str) -> PredictFn:
-    """Predictor over an exported ONNX model (the app loads the INT8 asset first, LegacyCnnDetector.java:92)."""
+def onnx_predictor(onnx_path: str, threads: int = 0) -> PredictFn:
+    """Predictor over an exported ONNX model (the app loads the INT8 asset first, LegacyCnnDetector.java:92).
+    threads: ORT intra-op threads (0 = ORT default, one per core); use 1 inside a process pool."""
     import onnxruntime as ort
 
-    sess = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+    opts = ort.SessionOptions()
+    opts.intra_op_num_threads = threads
+    sess = ort.InferenceSession(str(onnx_path), sess_options=opts, providers=["CPUExecutionProvider"])
     input_name = sess.get_inputs()[0].name
 
     def _predict(tensor_chw: np.ndarray) -> np.ndarray:

@@ -17,7 +17,6 @@ import com.acoustichddsentinel.dsp.AudioPreprocessor;
 import com.acoustichddsentinel.dsp.DspConstants;
 
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -208,13 +207,6 @@ public class AudioRecorder {
          * onStreamComplete, gdy udział >= {@link InputClippingMeter#WARNING_FRACTION}. Tylko ostrzeżenie jakości.
          */
         default void onInputClipping(float clippedFraction) {
-        }
-
-        /**
-         * Surowe audio całej sesji (przed pre-gain/boostem) do zapisu holdoutu z telefonu; wołane przed
-         * onStreamComplete. Domyślnie ignorowane.
-         */
-        default void onRawSessionAudio(RawSessionAudio audio) {
         }
     }
 
@@ -781,10 +773,6 @@ public class AudioRecorder {
                     Log.w(TAG, "Przesterowanie wejścia: " + clippingMeter.getClippedSamples() + "/"
                             + clippingMeter.getTotalSamples() + " próbek |s| >= " + InputClippingMeter.CLIP_LEVEL);
                     callback.onInputClipping(clippingMeter.getClippedFraction());
-                }
-                if (sampleCount > 0) {
-                    callback.onRawSessionAudio(new RawSessionAudio(Arrays.copyOf(sampleBuffer, sampleCount),
-                            targetSr, finalHardwareSr, getSourceName(actualSource), sourcePreGain));
                 }
 
                 double totalSum = 0.0;

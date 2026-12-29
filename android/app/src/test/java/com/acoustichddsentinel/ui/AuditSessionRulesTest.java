@@ -1,7 +1,5 @@
 package com.acoustichddsentinel.ui;
 import com.acoustichddsentinel.audio.AudioGapEstimator;
-import com.acoustichddsentinel.audio.RawSessionAudio;
-import com.acoustichddsentinel.audio.SessionExporter;
 import com.acoustichddsentinel.ml.ClassificationResult;
 import org.junit.Rule; import org.junit.Test; import org.junit.rules.TemporaryFolder;
 import java.io.*; import java.util.*;
@@ -51,15 +49,6 @@ public class AuditSessionRulesTest {
             while (read + lost < target) { read += 2048; if (read + lost > cap) cap = read + lost; e.update(cap + 512, read); }
             for (int i = 0; i < 30; i++) { read += 2048; cap += 2048; e.update(cap + 512, read); }
             assertEquals(lost == 0 ? 0 : lost - 2205, e.getLostFrames()); }
-    }
-    @Test public void failedExportLeavesNoZip() throws Exception {
-        File rec = tmp.newFolder("r"); try (FileOutputStream o = new FileOutputStream(new File(rec, "a" + RawSessionAudio.WAV_SUFFIX))) { o.write(new byte[9]); }
-        File bad = new File(rec, "b" + RawSessionAudio.WAV_SUFFIX); assertTrue(bad.createNewFile()); org.junit.Assume.assumeTrue(bad.setReadable(false, false) && !bad.canRead());
-        File zip = new File(tmp.getRoot(), "x.zip"); try { SessionExporter.exportZip(rec, zip); fail(); } catch (IOException expected) { } assertFalse(zip.exists());
-    }
-    @Test public void cleanOldExportsWithNullKeepRemovesEveryZip() throws Exception {
-        File d = tmp.newFolder("exp"); assertTrue(new File(d, "a.zip").createNewFile() && new File(d, "b.zip").createNewFile());
-        SessionExporter.cleanOldExports(d, null); assertEquals(0, d.list().length);
     }
     @Test public void qualityWarningsReachCard() {
         String r = "Dysk sprawny." + MainViewModel.SHORT_SCAN_ANNOTATION + String.format(Locale.US, MainViewModel.AUDIO_GAP_ANNOTATION_FORMAT, 250) + String.format(Locale.US, MainViewModel.INPUT_CLIPPING_ANNOTATION_FORMAT, 2.5f);

@@ -12,7 +12,6 @@ import androidx.lifecycle.MutableLiveData;
 
 import com.acoustichddsentinel.audio.AudioChunk;
 import com.acoustichddsentinel.audio.AudioRecorder;
-import com.acoustichddsentinel.audio.RawSessionAudio;
 import com.acoustichddsentinel.audio.WavAudioSaver;
 import com.acoustichddsentinel.data.DiagnosticModel;
 import com.acoustichddsentinel.data.DiagnosticRepository;
@@ -332,7 +331,6 @@ public class MainViewModel extends AndroidViewModel {
         final int[] errorWindowCountContainer = new int[1];
         final int[] lostAudioMsContainer = new int[1];
         final float[] inputClippingContainer = new float[1];
-        final RawSessionAudio[] rawSessionContainer = new RawSessionAudio[1];
         // postValue (jak IDLE w cancelRecording): niedostarczony IDLE poprzedniej sesji zostaje zastąpiony, a nie odwrotnie.
         postIfCurrent(sessionId, DiagnosticUiState.recording(0, maxSeconds * 1000, 0.0f, "Słucham dźwięków dysku... Zbliż telefon do HDD"));
 
@@ -519,11 +517,6 @@ public class MainViewModel extends AndroidViewModel {
             }
 
             @Override
-            public void onRawSessionAudio(RawSessionAudio audio) {
-                rawSessionContainer[0] = audio;
-            }
-
-            @Override
             public void onStreamComplete(List<AudioChunk> evaluatedChunks, float overallRms, boolean stoppedEarly) {
                 if (isCleared.get() || !sessionGate.isCurrent(sessionId)) {
                     return;
@@ -560,7 +553,7 @@ public class MainViewModel extends AndroidViewModel {
                         hasAnomalyContainer[0], bestAnomalyContainer[0], detectedRpmContainer[0],
                         ambientOodWindowCountContainer[0], silenceWindowCountContainer[0], maxRawRmsContainer[0],
                         manualStop, errorWindowCountContainer[0], lostAudioMsContainer[0],
-                        inputClippingContainer[0], rawSessionContainer[0]);
+                        inputClippingContainer[0]);
             }
 
             @Override
@@ -590,8 +583,7 @@ public class MainViewModel extends AndroidViewModel {
                                     boolean userStoppedEarlyFlag,
                                     int errorWindowCount,
                                     int lostAudioMs,
-                                    float inputClippedFraction,
-                                    RawSessionAudio rawSession) {
+                                    float inputClippedFraction) {
         submitBackgroundTask(() -> {
             if (isCleared.get() || !sessionGate.isCurrent(sessionId)) {
                 return;
@@ -623,15 +615,6 @@ public class MainViewModel extends AndroidViewModel {
 
                 // Zapis reprezentatywnego wycinka audio do pliku WAV (prywatny katalog recordings - H9)
                 audioPath = WavAudioSaver.saveAudioChunkToWav(getApplication(), representativeChunk, verdict.finalDominantClass);
-                // Surowe audio całej sesji + metadane (holdout z telefonu); etykietę użytkownika uzupełnia się poza aplikacją.
-                if (audioPath != null && rawSession != null) {
-                    String meta = rawSession.toMetadataJson(verdict.finalDominantClass, verdict.isFinalFault,
-                            String.valueOf(getActiveModelType()), android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL,
-                            lostAudioMs, inputClippedFraction, System.currentTimeMillis());
-                    if (WavAudioSaver.saveRawSessionSibling(audioPath, rawSession, meta) == null) {
-                        android.util.Log.e("MainViewModel", "Surowa sesja nie została zapisana (nie będzie jej w eksporcie)");
-                    }
-                }
 
                 Map<String, Float> avgProbs = verdict.avgProbs;
                 float probBeeping = avgProbs.getOrDefault("beeping", 0.0f);

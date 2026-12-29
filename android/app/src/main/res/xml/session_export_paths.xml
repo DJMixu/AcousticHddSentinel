@@ -1,5 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<paths>
-    <!-- Wyłącznie katalog eksportu sesji w cache (ZIP do udostępnienia); nagrania prywatne nie są wystawiane. -->
-    <cache-path name="session_exports" path="session_exports/" />
-</paths>

@@ -121,7 +121,7 @@ AcousticHddSentinel/
 │   │   ├── src/main/assets/           # Skwantyzowany model ONNX INT8, classes.json, model_card.json
 │   │   ├── src/main/java/             # Pakiety: audio (AudioRecord, RAW mode), data (SQLite), dsp (Zero GC Churn), ml (Wzorzec Strategii Dual-Model), ui (MVVM & LiveData)
 │   │   ├── src/main/res/              # Zasoby UI (układ radarowy, motywy Material 3, kolory, ikony)
-│   │   ├── src/test/java/             # 37 klas testowych (241 testów jednostkowych w czystej Javie 17, stan 2026-12-29)
+│   │   ├── src/test/java/             # 35 klas testowych (231 testów jednostkowych w czystej Javie 17, stan 2026-12-29)
 │   │   ├── build.gradle.kts           # Zależności: ONNX Runtime Mobile, AndroidX AppCompat, Material 3, Lifecycle (0 Kotlina)
 │   │   └── AndroidManifest.xml        # Uprawnienia RECORD_AUDIO, deklaracje aktywności
 │   ├── build.gradle.kts / settings.gradle.kts # Konfiguracja projektu Gradle
@@ -197,7 +197,7 @@ python scripts/full_dataset_fault_detection_rate.py --encoded-dir ~/demo_work/da
 # 7. Raport (nie test): ewaluacja potoku aplikacji (z DSP vs bez DSP):
 python scripts/evaluate_app_pipeline_on_dataset.py --encoded-dir ~/demo_work/dataset_v7c
 
-# 8. Zestaw testów jednostkowych aplikacji mobilnej Android (Czysta Java 17, 37 klas, 241 testów):
+# 8. Zestaw testów jednostkowych aplikacji mobilnej Android (Czysta Java 17, 35 klas, 231 testów):
 cd android && ./gradlew test && cd ..
 ```
 
@@ -272,7 +272,7 @@ cd android && ./gradlew test
 - **Holdouty:** `4-min study` (4 dyski z jednej sesji, `320` okien) i `PC ambient` (`33` okna) są za małe, żeby rozstrzygać o FPR. Bramka „FPR ≤ 1% na 320 oknach” jest statystycznie nierozstrzygalna.
 - **Macierz testów (2026-12-21, liczba funkcji `test_*` wg grep; wszystkie pliki `tests/test_*.py` mają asercje i niezerowy kod wyjścia):**
   - Python: `test_smpc_architecture` 17, `test_rpm_harmonics_analyzer` 14, `test_dsp_guard_and_pipeline` 15, `test_computer_sound_rejection` 22 (bez expectedFailure, błędy strażnika jako `skip("BUG")`), `test_guard_detectors` 25, `test_sampler_and_drive_split` 21, `test_export_and_calibration_safety` 25, `test_low_priority_ml` 19, `test_low_priority_scripts` 19, `test_gpu_resident_loader` 15, `test_cv_scripts` 17, `test_cv_analyze` 13, `test_model_mutation_gaps` 12, `test_training_loop_mutation_gaps` 4, `test_ensemble_committee_bias` 4, `test_bias_provenance` 5, `test_train_provenance_extra` 14, `test_normal_bias_consistency` 7, `test_ood_window_rule` 8, `test_session_rules` 6, `test_segment_cuts_crossfade` 6, `test_dataset_bias_and_composition` 8, `test_train_precheck` 5, `test_unmapped_drive_key` 4, `test_training_provenance` 2, `test_logits_csv_bias_zero` 1, `test_project_logic` (kontrola integralności danych); raport bez asercji: `regression_model_behavior.py`;
-  - Android: `./gradlew test` 241 testów w 37 klasach (2026-12-29) (m.in. złoty tensor Python↔Java, `decimateInto`, wczesne zatrzymanie, bramka sesji).
+  - Android: `./gradlew test` 231 testów w 35 klasach (2026-12-29) (m.in. złoty tensor Python↔Java, `decimateInto`, wczesne zatrzymanie, bramka sesji).
 
 ---
 

@@ -53,6 +53,10 @@ def collect(categorized: Path):
         for p in sorted(holdout.rglob("*")):
             if p.is_file() and p.suffix.lower() in AUDIO:
                 items.append((p, f"holdout:{holdout.name}:{p.relative_to(holdout).parts[0]}"))
+    # Holdout z telefonu: <klasa>/phone_<id>_<ts>.wav; grupą jest dysk, nie katalog klasy.
+    for p in sorted((PROJECT_ROOT / "data" / "holdout_phone").rglob("*")):
+        if p.is_file() and p.suffix.lower() in AUDIO:
+            items.append((p, f"holdout:holdout_phone:{p.stem.rsplit('_', 1)[0]}"))
     return items
 
 

@@ -44,6 +44,7 @@ from train_ensemble import (
     verify_fused_matches_members,
 )
 from dataset_pytorch import resolve_dataset_dir, discover_classes_and_files
+from hdd_audio_encoder import check_checkpoint_manifest
 
 
 def evaluate_single_pytorch_model(
@@ -206,6 +207,9 @@ def main():
             epochs=args.train_epochs,
         )
 
+    for p in [baseline_path, *sorted_member_paths(ensemble_dir)]:
+        if p.is_file():
+            check_checkpoint_manifest(torch.load(p, map_location="cpu", weights_only=True), ds_dir, p.name)
     loader, y_true = split_loader(ds_dir, args.split, classes)
 
     comparison: Dict[str, Dict] = {}

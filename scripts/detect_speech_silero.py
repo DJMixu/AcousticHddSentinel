@@ -9,7 +9,7 @@ with open(RAW_DIR / "metadata.json", "r", encoding="utf-8") as f:
 
 # Załadowanie modelu Silero VAD
 print("Ładowanie modelu Silero VAD...")
-model, utils = torch.hub.load(repo_or_dir="snakers4/silero-vad", model="silero_vad", trust_repo=True)
+model, utils = torch.hub.load(repo_or_dir="snakers4/silero-vad:v6.2.3", model="silero_vad", trust_repo=True)
 get_speech_timestamps, _, _, _, _ = utils
 
 speech_results = {}

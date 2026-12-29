@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import os
 import shutil
@@ -41,7 +42,8 @@ for _p in (str(PROJECT_ROOT), str(PROJECT_ROOT / "ml")):
 
 from hdd_audio_encoder import (  # noqa: E402
     AUDIO_EXTENSIONS, CHUNK_DURATION, RMS_SILENCE_THRESHOLD, TARGET_SR, encode_audio_chunk, encode_file_to_dir,
-    load_drive_map, loop_pad_with_crossfade, resolve_group_key, write_split_manifest,
+    find_unmapped_files, load_drive_map, loop_pad_with_crossfade, resolve_group_key, split_manifest_sha256,
+    write_split_manifest,
 )
 from ml.app_parity import session_verdict  # noqa: E402
 
@@ -84,6 +86,9 @@ SESSION = WIN + (MAX_WINDOWS - 1) * STEP
 # ----------------------------------------------------------------------------- prepare
 def list_files():
     drive_map = load_drive_map()
+    unmapped = find_unmapped_files(CATEGORIZED, drive_map)
+    if unmapped:
+        raise SystemExit(f"{len(unmapped)} nagrań bez drive_id w mapie dysków (dysk mógłby trafić do train i test): {unmapped}")
     out = []
     for cls in CLASSES:
         for p in sorted((CATEGORIZED / cls).iterdir()):
@@ -111,20 +116,27 @@ def stratified_group_split(drives, strata, n_splits, seed):
     return [{drives[i] for i in te} for _, te in sgkf.split(np.zeros(len(drives)), y, groups=drives)]
 
 
+def cache_dir(path: Path, cls: str, mode: str) -> Path:
+    """Katalog tensorów nagrania kluczowany treścią pliku: nowe audio pod tą samą nazwą = nowy katalog, a dowiązania
+    innych powtórzeń (cv_runs/rep*/folds) nadal wskazują na niezmienione tensory."""
+    return CACHE / mode / cls / f"{path.stem}.{hashlib.sha256(path.read_bytes()).hexdigest()[:16]}"
+
+
 def _encode_job(job):
     warnings.simplefilter("ignore")
     path, cls, mode = job
-    done = cached_tensors(path, cls, mode)
-    if done:
-        return path, mode, len(done)
-    return path, mode, encode_file_to_dir(path, cls, CACHE / mode / cls, is_train=(mode == "train"))
+    out = cache_dir(path, cls, mode)
+    if not out.is_dir():
+        tmp = out.with_name(f"{out.name}.tmp{os.getpid()}")
+        shutil.rmtree(tmp, ignore_errors=True)
+        encode_file_to_dir(path, cls, tmp, is_train=(mode == "train"))
+        os.replace(tmp, out)  # atomowo: przerwane kodowanie nie wygląda na gotowe
+    return path, mode, len(cached_tensors(path, cls, mode))
 
 
 def cached_tensors(path: Path, cls: str, mode: str):
-    import re
-    pat = re.compile(rf"^{re.escape(path.stem)}(_v\d+)?_chunk\d{{3}}\.npy$")
-    d = CACHE / mode / cls
-    return sorted(p for p in d.iterdir() if pat.match(p.name)) if d.exists() else []
+    d = cache_dir(path, cls, mode)
+    return sorted(d.glob("*.npy")) if d.is_dir() else []
 
 
 def cmd_prepare(args):
@@ -189,7 +201,7 @@ def session_windows(y: np.ndarray):
     for s0 in range(0, len(y) - WIN + 1, SESSION):
         seg = y[s0:s0 + SESSION]
         wins = [seg[o:o + WIN] for o in range(0, len(seg) - WIN + 1, STEP)][:MAX_WINDOWS]
-        if wins:
+        if len(wins) >= 2 or (wins and not out):  # 1-oknowy ogon nie może być awarią (reguła >= 2): pomijany
             out.append(wins)
     return out
 
@@ -239,6 +251,25 @@ def session_logits(weights: Path, fold_dir: Path, out_csv: Path, device: str):
     return len(rows)
 
 
+def run_manifest_sha(run_dir: Path):
+    """Hash manifestu foldu, na którym powstał przebieg: run_meta.json, a dla starych przebiegów checkpoint."""
+    meta = run_dir / "run_meta.json"
+    if meta.exists():
+        return json.loads(meta.read_text(encoding="utf-8"))["split_manifest_sha256"]
+    weights = run_dir / "best_hdd_cnn_model.pt"
+    if weights.exists():
+        import torch
+        return torch.load(weights, map_location="cpu", weights_only=True).get("split_manifest_sha256")
+    return None
+
+
+def assert_run_matches_fold(run_dir: Path, fold_dir: Path):
+    got, want = run_manifest_sha(run_dir), split_manifest_sha256(fold_dir)
+    if got != want:
+        raise SystemExit(f"{run_dir}: przebieg z innego podziału (manifest {str(got)[:12]}, fold {want[:12]}). "
+                         f"Przenieś stare cv_runs/variant_* albo przywróć foldy.")
+
+
 def cmd_train(args):
     var = VARIANTS[args.variant]
     folds_dir, runs, _ = rep_paths(args.repeat)
@@ -252,10 +283,13 @@ def cmd_train(args):
             if src:
                 src_dir = runs / f"variant_{src}" / fold_dir.name / f"seed_{seed}"
                 if (src_dir / "session_logits.csv").exists() and not run_dir.exists():
+                    assert_run_matches_fold(src_dir, fold_dir)
                     run_dir.parent.mkdir(parents=True, exist_ok=True)
                     os.symlink(src_dir, run_dir, target_is_directory=True)
                     print(f"[{args.variant}] {fold_dir.name} seed {seed}: używa przebiegu wariantu {src}")
                     continue
+            if (run_dir / "session_logits.csv").exists() or (run_dir / "best_hdd_cnn_model.pt").exists():
+                assert_run_matches_fold(run_dir, fold_dir)
             if (run_dir / "session_logits.csv").exists():
                 print(f"[{args.variant}] {fold_dir.name} seed {seed}: gotowe, pomijam")
                 continue
@@ -270,6 +304,8 @@ def cmd_train(args):
                     subprocess.run(cmd, check=True, stdout=log, stderr=subprocess.STDOUT, cwd=PROJECT_ROOT,
                                    env={**os.environ, "PYTHONUNBUFFERED": "1"})
             n = session_logits(weights, fold_dir, run_dir / "session_logits.tmp.csv", args.device)
+            (run_dir / "run_meta.json").write_text(
+                json.dumps({"split_manifest_sha256": split_manifest_sha256(fold_dir)}), encoding="utf-8")
             os.replace(run_dir / "session_logits.tmp.csv", run_dir / "session_logits.csv")
             print(f"[{args.variant}] {fold_dir.name} seed {seed}: {n} okien sesji zapisanych", flush=True)
 

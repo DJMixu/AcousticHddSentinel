@@ -233,6 +233,8 @@ class AcousticHddSentinelCNN(nn.Module):
                 if opt_name == "use_smpc_head":
                     state_dict[full_key] = torch.tensor(False, dtype=torch.bool)
                 elif opt_name == "smpc_prototypes":
+                    if incoming_smpc:
+                        continue  # brak prototypów przy głowicy SMPC = błąd strict, nie zera
                     state_dict[full_key] = torch.zeros_like(self.smpc_prototypes.detach())
                 else:
                     state_dict[full_key] = getattr(self, opt_name).detach().clone()

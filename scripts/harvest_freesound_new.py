@@ -82,6 +82,7 @@ TAG_QUERIES = [
 
 EM_KEYWORDS = [
     "electromagnetic",
+    "induction coil",
     "inductor",
     "emf",
     "telephone pickup",
@@ -334,7 +335,7 @@ def main():
     # Ładowanie Silero VAD na CPU
     print("Ładowanie modelu Silero VAD na CPU...")
     vad_model, vad_utils = torch.hub.load(
-        repo_or_dir="snakers4/silero-vad",
+        repo_or_dir="snakers4/silero-vad:v6.2.3",
         model="silero_vad",
         trust_repo=True
     )

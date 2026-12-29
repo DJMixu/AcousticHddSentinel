@@ -101,6 +101,8 @@ class FullPipelineSimulator:
             "dsp_is_fault": res["is_fault_window"],
             "is_fault_window": res["is_fault_window"],
             "dsp_fault_prob": res["fault_probability"],
+            "stop_confidence": res["stop_confidence"],
+            "silence_gate": res["silence_gate"],
             "rpm_res": {"has_rotation": res["has_rotation"], "detected_rpm": res["rpm_detected"]},
             "guard_reason": res["guard_reason"],
         }
@@ -143,12 +145,15 @@ class FullPipelineSimulator:
 
             # Wczesne zatrzymanie: wspólna reguła ml/app_parity.early_stop_reason (= MainViewModel.evaluateEarlyStop;
             # reguły „sprawny” tylko przy 0 oknach awarii).
-            confidence = eval_res["dsp_probs"][2]
-            prev1 = n_windows >= 1 and window_results[n_windows - 1]["dsp_is_fault"]
-            prev2 = n_windows >= 2 and window_results[n_windows - 2]["dsp_is_fault"]
+            confidence = eval_res["stop_confidence"]
+            # Okno awarii albo ciszy przerywa konsensus "sprawny" (jak prev1Blocks/prev2Blocks w MainViewModel).
+            blocks = [bool(w["dsp_is_fault"] or w["silence_gate"]) for w in window_results]
+            prev1 = n_windows >= 1 and blocks[n_windows - 1]
+            prev2 = n_windows >= 2 and blocks[n_windows - 2]
             reason = early_stop_reason(
                 fault_windows_count, bool(eval_res["dsp_is_fault"]),
                 bool(eval_res["rpm_res"].get("has_rotation", False)), confidence, n_windows + 1, prev1, prev2,
+                silence_gate=bool(eval_res["silence_gate"]),
             )
             if reason != EARLY_STOP_NONE:
                 stopped_early = True
@@ -337,6 +342,7 @@ def run_full_pipeline_simulation(encoded_dir: Path = ENCODED_DIR, allow_legacy_s
 
     start_time = time.time()
     processed_count = 0
+    failed_files: List[Dict[str, str]] = []
 
     print("\n[Krok 2] Uruchamianie symulacji mikrofonu dla każdego nagrania audio...")
 
@@ -383,9 +389,10 @@ def run_full_pipeline_simulation(encoded_dir: Path = ENCODED_DIR, allow_legacy_s
 
         except Exception as e:
             print(f"  [Błąd pliku] {f_path.name}: {e}")
+            failed_files.append({"file": str(f_path.name), "split": split_name, "error": f"{type(e).__name__}: {e}"})
 
     total_time = time.time() - start_time
-    print(f"\n[Gotowe] Przetworzono {len(all_files)} plików i {len(window_y_true)} wycinków w {total_time:.2f} s ({total_time/len(all_files)*1000:.1f} ms/plik)")
+    print(f"\n[Gotowe] Przetworzono {processed_count}/{len(all_files)} plików (błędy: {len(failed_files)}) i {len(window_y_true)} wycinków w {total_time:.2f} s ({total_time/len(all_files)*1000:.1f} ms/plik)")
 
     # =========================================================================
     # OBLICZENIE MACIERZY POMYŁEK I METRYK
@@ -525,6 +532,8 @@ def run_full_pipeline_simulation(encoded_dir: Path = ENCODED_DIR, allow_legacy_s
     json_summary = {
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
         "total_files": len(file_y_true),
+        "file_errors": len(failed_files),
+        "failed_files": failed_files,
         "total_windows": len(window_y_true),
         "classes": CLASSES,
         "session_level": {

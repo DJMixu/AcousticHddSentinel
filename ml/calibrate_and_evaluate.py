@@ -40,7 +40,7 @@ from export_model import export_pipeline
 TRAINING_DEFAULT_THRESHOLD_MIN = 0.20
 
 # Metryki walidacyjne liczone przez train_cnn po kalibracji OOD; po zmianie biasu/progów są nieaktualne.
-STALE_VAL_POST_OOD_KEYS = ("val_loss_post_ood", "val_acc_post_ood", "val_macro_f1_post_ood")
+STALE_VAL_POST_OOD_KEYS = tuple(f"val_{m}_{s}" for s in ("post_ood", "insample") for m in ("loss", "acc", "macro_f1"))
 
 
 def recalibrated_path_for(weights_path: Path) -> Path:
@@ -72,7 +72,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--target-val-fpr", type=float, default=0.09,
                         help="Docelowy FPR na validate dla rekalibracji normal_logit_bias (<= 0 zachowuje bias z checkpointu)")
     parser.add_argument("--min-bias-recordings", type=int, default=15,
-                        help="Minimalna liczba nagrań 'normal' w validate do kalibracji biasu (audyt H1)")
+                        help="Minimalna liczba dysków 'normal' w validate do kalibracji biasu (audyt H1)")
     parser.add_argument("--in-place", action="store_true", default=False,
                         help="Nadpisz wejściowy checkpoint (domyślnie zapis do <stem>.recalibrated.pt)")
     parser.add_argument("--no-export", action="store_true", default=False, help="Pomiń eksport ONNX/TorchScript")
@@ -148,7 +148,7 @@ def main(argv: Optional[List[str]] = None) -> Dict[str, Any]:
     threshold_min = resolve_threshold_min(state, args.ood_threshold_min)
 
     print(f"\n[1/3] Kalibracja prototypów i progów OOD bez SpecAugment (threshold_min={threshold_min:.2f})...")
-    calibrate_open_set_prototypes(
+    calib = calibrate_open_set_prototypes(
         model=model,
         dataset_dir=dataset_dir,
         classes=classes,
@@ -174,11 +174,12 @@ def main(argv: Optional[List[str]] = None) -> Dict[str, Any]:
 
     out_ckpt = dict(ckpt)
     out_ckpt["state_dict"] = model.state_dict()
-    out_ckpt["open_set_calibrated"] = True
+    out_ckpt["open_set_calibrated"] = bool(model.use_open_set.item())
     out_ckpt["normal_logit_bias"] = float(model.normal_logit_bias.item())
     out_ckpt["recalibrated_from"] = str(input_weights)
     out_ckpt["recalibration_threshold_min"] = float(threshold_min)
     if args.target_val_fpr > 0:
+        out_ckpt["bias_calibration"] = calib.get("val_bias_stats")
         out_ckpt["bias_source"] = "calibrate_and_evaluate:calibrate_normal_logit_bias"
         out_ckpt["bias_selected_on"] = str((dataset_dir / "validate").resolve())
     # Bez rekalibracji bias z checkpointu wejściowego: jego proweniencja przechodzi przez dict(ckpt).

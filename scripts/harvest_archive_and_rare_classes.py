@@ -38,7 +38,7 @@ METADATA_FILE = OUTPUT_DIR / "metadata.json"
 
 # Inicjalizacja modelu Silero VAD
 print("[INIT] Ładowanie modelu Silero VAD...")
-vad_model, vad_utils = torch.hub.load(repo_or_dir="snakers4/silero-vad", model="silero_vad", trust_repo=True)
+vad_model, vad_utils = torch.hub.load(repo_or_dir="snakers4/silero-vad:v6.2.3", model="silero_vad", trust_repo=True)
 get_speech_timestamps, _, _, _, _ = vad_utils
 SR_VAD = 16000
 
@@ -411,7 +411,8 @@ def main():
     tmp_dir = Path("/tmp/harvest_work")
     tmp_dir.mkdir(parents=True, exist_ok=True)
     
-    accepted_records = {}
+    accepted_records = json.loads(METADATA_FILE.read_text(encoding="utf-8")) if METADATA_FILE.exists() else {}
+    n_before = len(accepted_records)
     new_hashes_to_append = []
     
     print(f"\n[INFO] Rozpoczynanie pozyskiwania i weryfikacji {len(sources)} źródeł...")
@@ -536,7 +537,7 @@ def main():
         summary[c] = summary.get(c, 0) + 1
         
     print("\n" + "=" * 60)
-    print(f"PODSUMOWANIE POZYSKANYCH NAGRAŃ: Łącznie {len(accepted_records)} nowych plików")
+    print(f"PODSUMOWANIE POZYSKANYCH NAGRAŃ: Łącznie {len(accepted_records) - n_before} nowych plików")
     for cat, count in sorted(summary.items()):
         print(f" - Klasa '{cat}': {count} plików")
     print("=" * 60)

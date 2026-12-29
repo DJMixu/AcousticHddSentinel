@@ -13,6 +13,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -404,6 +405,8 @@ def export_pipeline(
     resolved_calib = _resolve_input_path(calibration_dir)
     resolved_eval = _resolve_input_path(eval_dir) if eval_dir else None
     eval_files = collect_eval_files(resolved_eval)
+    if resolved_eval.is_relative_to(resolved_calib) or resolved_calib.is_relative_to(resolved_eval):
+        raise ValueError(f"eval_dir {resolved_eval} pokrywa się z calibration_dir {resolved_calib}")
 
     out_path = Path(output_dir)
     if not out_path.is_absolute():
@@ -508,6 +511,11 @@ def export_pipeline(
     return model_metadata
 
 
+def redact_home_paths(text: str) -> str:
+    """/home/<użytkownik>/x -> ~/x."""
+    return re.sub(r"/home/[^/\"]+", "~", text)
+
+
 def sync_android_assets(src_dir: Path, android_assets_dir: Path) -> None:
     """Kopiuje 4 artefakty do assets Androida; brak któregokolwiek źródła to błąd przed pierwszą kopią."""
     if not android_assets_dir.exists() or not android_assets_dir.is_dir():
@@ -517,6 +525,13 @@ def sync_android_assets(src_dir: Path, android_assets_dir: Path) -> None:
         raise FileNotFoundError(f"Synchronizacja Androida przerwana, brak plików źródłowych w {src_dir}: {missing}")
     print("\n[Synchronizacja] Atomowa aktualizacja artefaktów w android/app/src/main/assets/...")
     for fname in ANDROID_SYNC_FILES:
+        if fname == "model_card.json":
+            # Karta trafia do APK: bez lokalnych ścieżek z nazwą użytkownika.
+            tmp = android_assets_dir / (fname + ".tmp")
+            tmp.write_text(redact_home_paths((src_dir / fname).read_text(encoding="utf-8")), encoding="utf-8")
+            os.replace(tmp, android_assets_dir / fname)
+            print(f"  -> Zapisano {fname} (ścieżki domowe skrócone do ~)")
+            continue
         verified_hash = _atomic_copy_with_verify(src_dir / fname, android_assets_dir / fname)
         print(f"  -> Skopiowano i zweryfikowano SHA-256: {fname} ({verified_hash[:12]}...)")
     print("✅ Synchronizacja z aplikacją mobilną Android zakończona sukcesem.")

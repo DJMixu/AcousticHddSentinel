@@ -455,6 +455,12 @@ class TestExportOpenSet(unittest.TestCase):
     def test_int8_keeps_ood_matmuls_in_fp32(self):
         excluded = export_model._collect_ood_matmul_exclusions(str(self.out / "best_hdd_cnn_model.onnx"))
         self.assertGreater(len(excluded), 0)
+        import onnx
+        graph = onnx.load(str(self.out / "best_hdd_cnn_model_int8.onnx")).graph
+        producers = {o: n.op_type for n in graph.node for o in n.output}
+        for name in excluded:
+            node = next(n for n in graph.node if n.name == name)
+            self.assertNotIn("DequantizeLinear", [producers.get(i) for i in node.input], name)
         self.assertEqual(self.meta["quantization"]["verdict_flips_vs_fp32"], 0)
 
 

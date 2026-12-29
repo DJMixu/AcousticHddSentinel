@@ -95,7 +95,7 @@ def sessions_of(y: np.ndarray):
     for s0 in range(0, len(y) - WIN + 1, SESSION):
         seg = y[s0:s0 + SESSION]
         wins = [seg[o:o + WIN] for o in range(0, len(seg) - WIN + 1, STEP)][:MAX_WINDOWS]
-        if wins:
+        if len(wins) >= 2 or (wins and not out):  # 1-oknowy ogon nie może być awarią (reguła >= 2): pomijany
             out.append(wins)
     return out
 
@@ -148,7 +148,7 @@ def main() -> None:
                 probs = model(torch.from_numpy(np.stack(tensors)).to(device)).cpu().numpy()
             p_fault = 1.0 - probs[:, normal_idx]
             p_fault[np.asarray(gated)] = 0.0
-            verdicts.append(session_verdict(p_fault, threshold=args.threshold))
+            verdicts.append(session_verdict(p_fault, threshold=args.threshold, silence=gated))
         per_drive[(is_fault, drive)].extend(verdicts)
         per_recording.append({"file": f"{cls}/{path.name}", "drive": drive, "sessions": len(verdicts),
                               "flagged": int(sum(verdicts))})

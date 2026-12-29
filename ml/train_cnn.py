@@ -46,7 +46,7 @@ from dataset_pytorch import (
     create_pytorch_dataloaders,
     calibrate_open_set_prototypes,
     make_gpu_resident,
-    extract_recording_key_from_npy,
+    drive_keys_for_npy,
 )
 from hdd_audio_encoder import SPLIT_MANIFEST_NAME, split_manifest_sha256
 from torch.utils.data import DataLoader
@@ -548,20 +548,18 @@ def check_bias_calibration_feasible(
 ) -> Optional[int]:
     """
     Fail-fast przed epoką 1: kalibracja biasu 'normal' (krok 5.5/6) wymaga co najmniej
-    min_bias_recordings nagrań 'normal' w validate. Liczy nagrania tą samą funkcją grupującą
-    (extract_recording_key_from_npy) co calibrate_normal_logit_bias. Zwraca liczbę nagrań albo None,
+    min_bias_recordings dysków 'normal' w validate. Liczy dyski tą samą funkcją grupującą
+    (drive_keys_for_npy) co calibrate_normal_logit_bias. Zwraca liczbę dysków albo None,
     gdy kalibracja biasu jest wyłączona; przy zbyt małej liczbie rzuca ValueError.
     """
     if target_val_fpr is None or target_val_fpr <= 0 or min_bias_recordings <= 0 or "normal" not in classes:
         return None
     normal_idx = classes.index("normal")
-    n_rec = len({
-        extract_recording_key_from_npy(Path(p))
-        for p, y in zip(val_dataset.file_paths, val_dataset.labels) if int(y) == normal_idx
-    })
+    n_rec = len(set(drive_keys_for_npy(
+        [p for p, y in zip(val_dataset.file_paths, val_dataset.labels) if int(y) == normal_idx])))
     if n_rec < min_bias_recordings:
         raise ValueError(
-            f"Za mało nagrań 'normal' w validate do kalibracji biasu: {n_rec} < --min-bias-recordings "
+            f"Za mało dysków 'normal' w validate do kalibracji biasu: {n_rec} < --min-bias-recordings "
             f"{min_bias_recordings} (przy --target-val-fpr {target_val_fpr}). Trening przerwany przed epoką 1. "
             f"Uruchom z --target-val-fpr 0 (bez kalibracji biasu na validate) albo użyj kalibracji "
             f"out-of-fold (scripts/cross_validate.py)."
@@ -664,6 +662,8 @@ def run_training(
     label_ids = list(range(num_classes))
     # Bramka biasu z kroku 5.5/6 sprawdzana przed epoką 1, żeby nie trenować na próżno.
     check_bias_calibration_feasible(val_loader.dataset, classes, target_val_fpr, min_bias_recordings)
+    if target_val_fpr > 0 and "normal" in classes and classes.index("normal") not in val_loader.dataset.labels:
+        raise ValueError("Brak okien 'normal' w validate: kalibracja biasu niemożliwa (użyj --target-val-fpr 0).")
     if balance_by_recording and isinstance(train_loader.sampler, torch.utils.data.WeightedRandomSampler):
         assert torch.allclose(class_weights, torch.ones_like(class_weights)), (
             "Wykryto próbę podwójnego ważenia klas: przy WeightedRandomSampler wagi straty muszą być jednostkowe."
@@ -832,7 +832,7 @@ def run_training(
     model.load_state_dict(best_checkpoint["state_dict"])
 
     print(f"[5.5/6] Kalibracja prototypów Open-Set OOD bez SpecAugment (threshold_min={ood_threshold_min:.2f})...")
-    calibrate_open_set_prototypes(
+    calib = calibrate_open_set_prototypes(
         model=model,
         classes=classes,
         batch_size=batch_size,
@@ -859,7 +859,8 @@ def run_training(
     # Aktualizacja checkpointu o skalibrowane prototypy OOD. Metryki *_insample liczone są na tym samym
     # validate, który wybrał epokę, progi OOD i bias (audyt H1), więc są optymistyczne.
     best_checkpoint["state_dict"] = model.state_dict()
-    best_checkpoint["open_set_calibrated"] = True
+    best_checkpoint["open_set_calibrated"] = bool(model.use_open_set.item())
+    best_checkpoint["bias_calibration"] = calib.get("val_bias_stats")
     best_checkpoint["normal_logit_bias"] = float(model.normal_logit_bias.item())
     # Proweniencja biasu i progów OOD (eksport przepisuje je do model_card.json).
     best_checkpoint["bias_source"] = (
@@ -984,7 +985,7 @@ def main():
     parser.add_argument("--overwrite", action="store_true", default=False,
                         help="Pozwól nadpisać istniejący best_hdd_cnn_model.pt w --output-dir")
     parser.add_argument("--min-bias-recordings", type=int, default=15,
-                        help="Minimalna liczba nagrań 'normal' w validate do kalibracji biasu (audyt H1)")
+                        help="Minimalna liczba dysków 'normal' w validate do kalibracji biasu (audyt H1)")
     parser.add_argument("--no-gpu-resident", action="store_true", default=False,
                         help="Batche z DataLoadera na CPU (SpecAugment per próbka) zamiast zbioru w VRAM. "
                              "Tak trenowano v5, v6 i CV z 2026-12-17.")

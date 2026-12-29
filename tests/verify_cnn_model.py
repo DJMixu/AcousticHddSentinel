@@ -22,6 +22,7 @@ if str(PROJECT_ROOT / "ml") not in sys.path:
 
 from model_cnn import build_hdd_cnn_model, AcousticHddSentinelCNN, INPUT_SHAPE
 from dataset_pytorch import resolve_dataset_dir, discover_classes_and_files
+from hdd_audio_encoder import check_checkpoint_manifest
 
 
 def run_verification():
@@ -166,6 +167,7 @@ def run_verification():
         pt_eval_model.eval()
 
         dataset_dir = resolve_dataset_dir()
+        check_checkpoint_manifest(pt_checkpoint, dataset_dir, pt_path.name)
         test_dir = dataset_dir / "test"
         classes, test_files, test_labels = discover_classes_and_files(test_dir)
 

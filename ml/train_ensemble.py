@@ -35,6 +35,7 @@ if str(current_dir) not in sys.path:
 
 from model_cnn import build_hdd_cnn_model, FusedEnsemblePyTorch
 from dataset_pytorch import discover_classes_and_files, HddNpyDataset
+from hdd_audio_encoder import check_checkpoint_manifest
 import train_cnn
 
 DEFAULT_SEEDS = [42, 123, 777]
@@ -238,6 +239,9 @@ def run_ensemble_pipeline(
         raise FileExistsError(
             f"{existing[0]} już istnieje. Wybierz inny --output-dir albo podaj --overwrite."
         )
+    stale = [p.name for p in sorted_member_paths(output_dir) if p not in targets]
+    if stale:
+        raise FileExistsError(f"{output_dir} zawiera członków innego komitetu: {stale}. Usuń je albo wybierz inny --output-dir.")
 
     print("=" * 70)
     print(f"TRENING KOMITETU MODELI (seeds={seeds}, use_smpc={use_smpc_eff}) przez train_cnn.run_training")
@@ -247,8 +251,8 @@ def run_ensemble_pipeline(
     classes: Optional[List[str]] = None
     for (idx, seed), target in zip(enumerate(seeds, start=1), targets):
         member_dir = output_dir / f"ensemble_member_{idx}_seed_{seed}"
-        hparams = dict(base.get("hparams") or {})
-        hparams.update({"seed": seed, "ensemble_member": idx, "ensemble_seeds": list(seeds)})
+        hparams = {k: train_cnn._jsonable_hparam(v) for k, v in base.items() if k != "hparams"}
+        hparams.update({"seed": seed, "output_dir": str(member_dir), "dataset_dir": str(dataset_dir), "ensemble_member": idx, "ensemble_seeds": list(seeds)})
         kwargs = dict(base)
         kwargs["hparams"] = hparams
         train_cnn.run_training(
@@ -309,6 +313,7 @@ def evaluate_committee(
     member_states, member_probs, member_metrics = [], [], {}
     for p in member_paths:
         model, ckpt = load_member_model(p, len(classes), device)
+        check_checkpoint_manifest(ckpt, dataset_dir, p.name)
         if isinstance(ckpt, dict) and ckpt.get("classes") is not None and list(ckpt["classes"]) != list(classes):
             raise ValueError(f"{p.name}: klasy {ckpt['classes']} != {classes}")
         member_states.append(extract_state_dict(ckpt))

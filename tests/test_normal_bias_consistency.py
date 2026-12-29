@@ -96,7 +96,7 @@ class TestNormalBiasConsistency(unittest.TestCase):
         ckpt_path = PROJECT_ROOT / "training_output" / "best_hdd_cnn_model.pt"
         if not ckpt_path.exists():
             self.skipTest("brak training_output/best_hdd_cnn_model.pt")
-        ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True)
         state = ckpt["state_dict"]
         protos = state.get("smpc_prototypes")
         use_smpc = bool(ckpt.get("use_smpc", False))

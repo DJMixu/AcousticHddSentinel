@@ -22,7 +22,8 @@ if [ -n "${USED:-}" ] && [ "$USED" -gt 1500000000 ]; then
     echo "STOP: GPU0 zajęte (${USED} B VRAM)"; echo "STOP: GPU zajęte, zob. $LOG" >&3; exit 1
 fi
 
-step() { echo "--- $(date '+%T') $*"; "$@" || echo "!!! BŁĄD ($?): $*"; }
+FAILS=0
+step() { echo "--- $(date '+%T') $*"; "$@" || { echo "!!! BŁĄD ($?): $*"; FAILS=$((FAILS + 1)); }; }
 
 step $PY scripts/cross_validate.py train --variant A
 step $PY scripts/cross_validate.py train --variant C
@@ -33,6 +34,7 @@ for r in 1 2; do
     step $PY scripts/cross_validate.py train --variant A --repeat $r
     step $PY scripts/cross_validate.py train --variant C --repeat $r
 done
-step $PY scripts/cv_analyze.py --variants A,B,C --repeats 0,1,2 --with-dsp
+step $PY scripts/cv_analyze.py --variants A,B,C --repeats 0,1,2 --with-dsp --out cv_runs/cv_report.json --summary cv_runs/SUMMARY.md
 echo "=== koniec $(date '+%F %T') ==="
-{ grep -c '^!!! BŁĄD' "$LOG" | sed 's/^/błędów w logu: /'; cat cv_runs/SUMMARY.md 2>/dev/null || echo "brak SUMMARY.md, zob. $LOG"; } >&3
+{ echo "nieudanych kroków w tym przebiegu: $FAILS"; cat cv_runs/SUMMARY.md 2>/dev/null || echo "brak SUMMARY.md, zob. $LOG"; } >&3
+[ "$FAILS" -eq 0 ]

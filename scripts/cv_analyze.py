@@ -41,6 +41,7 @@ RUNS = PROJECT_ROOT / "cv_runs"
 CLASSES = ["beeping", "clicking", "normal", "scratching"]
 NORMAL = CLASSES.index("normal")
 FAULT_THRESHOLD = 0.70
+EXPECTED_SEEDS = {"A": (777,), "B": (777, 42, 123), "C": (777,)}  # = cross_validate.VARIANTS (test pilnuje zgodności)
 # Jedna siatka biasu dla CNN i ablacji DSP (ta sama rozdzielczość); bias < 0 dopuszczalny.
 BIAS_STEP = 0.05
 BIAS_MIN, BIAS_MAX = -2.0, 8.0
@@ -52,6 +53,8 @@ def load_run(csv_path: Path):
     meta, logits = [], []
     with open(csv_path, encoding="utf-8") as fh:
         for r in csv.DictReader(fh):
+            if int(r["n_windows"]) == 1 and int(r["session"]) > 0:
+                continue  # stare logity: 1-oknowy ogon, którego cross_validate.session_windows już nie tworzy
             meta.append((r["file"], r["class"], r["drive"], int(r["session"]), int(r["window"]),
                          int(r["n_windows"]), int(r["gated"])))
             logits.append([float(r[f"logit_{c}"]) for c in CLASSES])
@@ -69,15 +72,21 @@ def probs_with_bias(logit_list, bias: float) -> np.ndarray:
     return out / len(logit_list)
 
 
-def drive_scores(meta, p_fault):
+def drive_scores(meta, p_fault, has_rotation=None, stop_conf=None):
     """Wynik dysku = odsetek sesji oznaczonych jako awaria. Zwraca {(is_fault, drive, class): score}."""
     sess = defaultdict(list)
-    for (f, cls, drive, s, w, n, g), pf in zip(meta, p_fault):
-        sess[(f, cls, drive, s, n)].append((w, 0.0 if g else float(pf)))  # okno wyciszone = nie-awaria
+    rot = has_rotation if has_rotation is not None else [False] * len(meta)
+    conf = stop_conf if stop_conf is not None else [1.0 - pf for pf in p_fault]
+    for (f, cls, drive, s, w, n, g), pf, r, c in zip(meta, p_fault, rot, conf):
+        sess[(f, cls, drive, s, n)].append((w, 0.0 if g else float(pf), bool(r), float(c), bool(g)))  # okno wyciszone = nie-awaria
     per_drive = defaultdict(list)
     for (f, cls, drive, s, n), wins in sess.items():
-        pfs = [pf for _, pf in sorted(wins)]  # kolejność okien ma znaczenie dla wczesnego zatrzymania
-        per_drive[(cls != "normal", drive)].append(session_verdict(pfs, threshold=FAULT_THRESHOLD))
+        if len(wins) == 1 and s > 0:
+            continue  # 1-oknowy ogon nagrania (jak cross_validate.session_windows); działa też na starych logitach
+        wins.sort()  # kolejność okien ma znaczenie dla wczesnego zatrzymania
+        per_drive[(cls != "normal", drive)].append(session_verdict(
+            [x[1] for x in wins], threshold=FAULT_THRESHOLD, has_rotation=[x[2] for x in wins],
+            normal_conf=[x[3] for x in wins], silence=[x[4] for x in wins]))
     return {k: float(np.mean(v)) for k, v in per_drive.items()}
 
 
@@ -113,8 +122,26 @@ def bootstrap(values, n_boot, rng):
     return [float(arr.mean()), float(np.percentile(boots, 2.5)), float(np.percentile(boots, 97.5))]
 
 
+def _file_evidence(file_rel: str):
+    """{(sesja, okno): (cechy strażnika, has_rotation)} nagrania; funkcja modułu, żeby działała w puli procesów."""
+    import librosa
+    from cross_validate import session_windows
+    from dsp_adversarial_guard import DSPAdversarialGuard
+    from hdd_audio_encoder import TARGET_SR, encode_audio_chunk
+    from rpm_harmonics_analyzer import analyze_frequency_peaks
+    guard = DSPAdversarialGuard()  # cechy nie zależą od wyłączonych reguł
+    y, _ = librosa.load(str(PROJECT_ROOT / "dataset_categorized" / file_rel), sr=TARGET_SR, mono=True)
+    items = {}
+    for s, wins in enumerate(session_windows(y)):
+        for w_idx, w in enumerate(wins):
+            rpm = analyze_frequency_peaks(w)
+            ev = guard.compute_evidence(encode_audio_chunk(w, tensor_format="pytorch"), waveform=w, rpm_result=rpm)
+            items[(s, w_idx)] = (ev, bool(rpm.get("has_rotation")))
+    return items
+
+
 class DspCache:
-    """Wejścia strażnika DSP per okno (tensor, rpm) liczone raz i trzymane w pamięci podręcznej na dysku."""
+    """Cechy strażnika DSP per okno liczone raz; decyzja (tania) osobno dla każdego biasu i zestawu reguł."""
 
     def __init__(self, veto_clicking_without_impulse: bool = True, disabled_rules=()):
         from dsp_adversarial_guard import DSPAdversarialGuard
@@ -122,27 +149,28 @@ class DspCache:
                                          disabled_rules=disabled_rules)
         self.mem = {}
 
+    def preload(self, files, workers: int = 1):
+        todo = sorted(set(files) - set(self.mem))
+        if workers <= 1 or len(todo) < 2:
+            for f in todo:
+                self.windows(f)
+            return
+        import multiprocessing as mp
+        with mp.get_context("fork").Pool(workers) as pool:
+            self.mem.update(zip(todo, pool.map(_file_evidence, todo, chunksize=1)))
+
     def windows(self, file_rel: str):
         if file_rel not in self.mem:
-            import librosa
-            from cross_validate import session_windows
-            from hdd_audio_encoder import TARGET_SR, encode_audio_chunk
-            from rpm_harmonics_analyzer import analyze_frequency_peaks
-            y, _ = librosa.load(str(PROJECT_ROOT / "dataset_categorized" / file_rel), sr=TARGET_SR, mono=True)
-            items = {}
-            for s, wins in enumerate(session_windows(y)):
-                for w_idx, w in enumerate(wins):
-                    items[(s, w_idx)] = (w, encode_audio_chunk(w, tensor_format="pytorch"),
-                                         analyze_frequency_peaks(w))
-            self.mem[file_rel] = items
+            self.mem[file_rel] = _file_evidence(file_rel)
         return self.mem[file_rel]
+
+    def has_rotation(self, m) -> bool:
+        return self.windows(m[0])[(m[3], m[4])][1]
 
     def apply(self, meta, probs):
         out = probs.copy()
         for i, (f, cls, drive, s, w, n, g) in enumerate(meta):
-            wave, tensor, rpm = self.windows(f)[(s, w)]
-            p, _, _ = self.guard.protect_and_sanitize_predictions(probs[i], tensor, waveform=wave, rpm_result=rpm)
-            out[i] = p
+            out[i] = self.guard.sanitize_with_evidence(probs[i], self.windows(f)[(s, w)][0])[0]
         return out
 
 
@@ -179,23 +207,24 @@ def test_scores_for_variant(vdir: Path, args, dsp: DspCache | None):
     def fold_scores(fold, bias, with_dsp):
         meta, lgs = data[fold]
         p = probs_with_bias(lgs, bias)
+        rot = conf = None
         if with_dsp:
+            raw_normal = p[:, NORMAL]
             p = dsp.apply(meta, p)
-        return drive_scores(meta, 1.0 - p[:, NORMAL])
+            conf = np.minimum(raw_normal, p[:, NORMAL])
+            rot = [dsp.has_rotation(m) for m in meta]
+        return drive_scores(meta, 1.0 - p[:, NORMAL], rot, conf)
 
     def first_ok(grid, curves, pool):
         return select_bias(grid, curves, pool, args.target_fpr, args.min_normal_drives)
 
     out = {}
     for with_dsp in [False] + ([True] if dsp is not None else []):
-        # Ta sama siatka co CNN (różna rozdzielczość zmieniała wynik o rząd efektu DSP). Strażnik DSP kosztuje
-        # ~16 ms na okno: wejścia strażnika liczone są raz, a pary (fold, bias) idą równolegle (fork dziedziczy
-        # pamięć podręczną).
+        # Ta sama siatka co CNN (różna rozdzielczość zmieniała wynik o rząd efektu DSP). Cechy strażnika liczone są
+        # raz na okno, a pary (fold, bias) idą równolegle (fork dziedziczy pamięć podręczną).
         grid = BIAS_GRID
         if with_dsp:
-            for fold in folds:
-                for f in sorted({m[0] for m in data[fold][0]}):
-                    dsp.windows(f)
+            dsp.preload({m[0] for fold in folds for m in data[fold][0]}, args.workers)
             global _FORK_CTX
             _FORK_CTX = (fold_scores,)
             import multiprocessing as mp
@@ -304,16 +333,21 @@ def main():
                          "rotation_beep); można powtarzać")
     ap.add_argument("--workers", type=int, default=12)
     ap.add_argument("--min-folds", type=int, default=5)
-    ap.add_argument("--out", default=str(RUNS / "cv_report.json"))
-    ap.add_argument("--summary", default=str(RUNS / "SUMMARY.md"))
+    ap.add_argument("--allow-stale", action="store_true", help="Nie sprawdzaj zgodności przebiegów z manifestem foldów")
+    ap.add_argument("--out", default=None, help="Domyślnie cv_runs/cv_report_<warianty>_rep<powtórzenia>[_dsp].json")
+    ap.add_argument("--summary", default=None, help="Domyślnie cv_runs/SUMMARY_<jak wyżej>.md")
     args = ap.parse_args()
+    # Nazwa z parametrów: częściowa analiza nie nadpisuje pełnego SUMMARY.md / cv_report.json.
+    tag = f"{args.variants}_rep{args.repeats}".replace(",", "").replace(" ", "") + ("_dsp" if args.with_dsp else "")
+    args.out = args.out or str(RUNS / f"cv_report_{tag}.json")
+    args.summary = args.summary or str(RUNS / f"SUMMARY_{tag}.md")
 
     dsp = (DspCache(veto_clicking_without_impulse=not args.no_impulse_veto_off, disabled_rules=args.disable_rule)
            if args.with_dsp else None)
     variants = [x.strip() for x in args.variants.split(",") if x.strip()]
     repeats = [int(x) for x in args.repeats.split(",") if x.strip()]
     report = {"target_fpr": args.target_fpr, "fault_threshold": FAULT_THRESHOLD, "per_repeat": {}, "combined": {},
-              "paired_vs_A": {}, "disabled_rules": sorted(args.disable_rule),
+              "paired_vs_A": {}, "disabled_rules": sorted(set(args.disable_rule) | ({"no_impulse"} if args.no_impulse_veto_off else set())),
               "drive_scores": {}}  # {variant: {mode: {repeat: [[is_fault, drive, score], ...]}}} do porównań parowanych
     lines = [f"# Walidacja krzyżowa po dyskach — podsumowanie", "",
              f"Cel FPR przy doborze biasu (cross-fit): {args.target_fpr:.0%}. Kryteria: FPR ≤ 5%, czułość ≥ 85% "
@@ -330,6 +364,15 @@ def main():
                 if vdir.exists():
                     lines.append(f"- powt. {r}, {v}: niekompletny ({len(fold_dirs)} foldów), pominięty")
                 continue
+            missing = [f"{fd.name}/seed_{s}" for fd in fold_dirs for s in EXPECTED_SEEDS.get(v, ())
+                       if not (fd / f"seed_{s}" / "session_logits.csv").exists()]
+            if missing:
+                lines.append(f"- powt. {r}, {v}: UWAGA niekompletny komitet (brak {missing}), pominięty")
+                continue
+            if not args.allow_stale:
+                from cross_validate import assert_run_matches_fold
+                for csv_path in vdir.glob("fold_*/seed_*/session_logits.csv"):
+                    assert_run_matches_fold(csv_path.parent, root / "folds" / csv_path.parent.parent.name)
             modes, dc = test_scores_for_variant(vdir, args, dsp)
             for d, cs in dc.items():
                 drive_classes[d] |= cs

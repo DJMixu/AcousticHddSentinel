@@ -52,6 +52,12 @@ MANUAL_RULES = [
     (r"^acs_badhead\d?_mp3\.wav$", "acs_badhead", "niepewny", "acs_badhead/1/2: kolejne nagrania jednego przypadku ACS"),
     (r"^wd_laptop_(clicking|stuck_siren)\.wav$", "northwind_wd_laptop", "niepewny", "wd_laptop_clicking i wd_laptop_stuck_siren: możliwy ten sam laptopowy WD"),
     (r"^freesound_(114172|114173|114174)_", "freesound_session_114172", "pewny", "jedna sesja nagraniowa (kolejne ID, ten sam tytuł)"),
+    # Scalenia zatwierdzone po audycie M6 (2026-12-16); bez nich regeneracja szkicu przywraca przecieki między splitami.
+    (r"^acs_seagate_seized_spindle_motor_m4a\.wav$", "seagate_barracuda_seized_stiction", "niepewny", "prawdopodobnie wycinek seagate_barracuda_seized_stiction (korelacja przebiegu 0.67; okna z tonem 0.80-0.89 przy stałym przesunięciu; audyt M6 2026-12-16)"),
+    (r"^wd_loud_clicking\.wav$", "wd_bad_heads_click_of_death", "pewny", "wycinek WD_bad_heads_click_of_death (korelacja 0.93-0.99 przy przesunięciu 2.035 s; audyt M6 2026-12-16)"),
+    (r"^freesound_(199676|251549)_", "freesound_waveadventurer_r05", "niepewny", "R05_0372-1 i R05_0037: pliki z jednego rejestratora, dysk nieopisany (zatwierdzone 2026-12-16)"),
+    (r"^github_winchester_(boot-xp-2003|spindle-2003-fluid)\.", "github_winchester_boot-xp-2003", "niepewny", "boot-xp-2003 i spindle-2003-fluid: ten sam rok i źródło, prawdopodobnie ten sam dysk (propozycja 2026-12-29)"),
+    (r"^acs_seagate_500gb_7200_10_m4a\.", "acs_seagate_500gb_7200_10", "domyslny", "brak przesłanek; osobny dysk"),  # klucz z nazwy obcina _10
     (r"^freesound_(829472|829473)_", "freesound_seagate_1tb_829472", "pewny", "ten sam '1TB Seagate HDD' (Idle i Writing), kolejne ID, ten sam autor"),
 ]
 

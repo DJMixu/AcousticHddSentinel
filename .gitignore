@@ -152,6 +152,7 @@ Desktop.ini
 # Generowane zbiory tensorów (odtwarzalne skryptami z data/raw zgodnie z ADR-001)
 dataset_categorized/
 dataset_encoded/
+dataset_encoded.partial/
 
 # Artefakty testów obciążeniowych, próbek adversarial i tymczasowe wyjścia parity
 stress_test_output/

@@ -139,10 +139,7 @@ def normalize_tensor_minmax(tensor: np.ndarray, channel_axis: int = -1, eps: flo
         if denom < eps:
             denom = eps
         normalized_channel = (channel_slice - c_min) / denom
-        if channel_axis == -1 or channel_axis == tensor.ndim - 1:
-            norm_tensor[..., c] = normalized_channel
-        else:
-            norm_tensor[c, ...] = normalized_channel
+        np.moveaxis(norm_tensor, channel_axis, 0)[c] = normalized_channel
 
     return norm_tensor
 
@@ -590,6 +587,16 @@ def load_split_manifest(encoded_dir: Path = OUTPUT_DIR, expected_sha256: Optiona
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def check_checkpoint_manifest(ckpt, encoded_dir: Path, name: str = "checkpoint") -> Optional[str]:
+    """Hash manifestu z checkpointu == manifest zbioru (ValueError przy rozbieżności); brak hasha = ostrzeżenie."""
+    expected = ckpt.get("split_manifest_sha256") if isinstance(ckpt, dict) else None
+    if expected:
+        load_split_manifest(encoded_dir, expected_sha256=expected)
+        return expected
+    print(f"[OSTRZEŻENIE] {name}: brak split_manifest_sha256, validate/test mogą zawierać nagrania treningowe.")
+    return None
+
+
 def manifest_split_files(split: str, categorized_dir: Path = INPUT_DIR, encoded_dir: Path = OUTPUT_DIR,
                          expected_sha256: Optional[str] = None) -> List[Tuple[Path, str]]:
     """Pliki źródłowe (ścieżka w dataset_categorized/, klasa) danego splitu według manifestu."""
@@ -637,8 +644,7 @@ def encode_file_to_dir(fpath: Path, label: str, out_class_dir: Path, is_train: b
             warnings.simplefilter("ignore")
             y, sr = librosa.load(str(fpath), sr=TARGET_SR, mono=True)
     except Exception as e:
-        print(f"Błąd odczytu {fpath.name}: {e}")
-        return 0
+        raise RuntimeError(f"Błąd odczytu {fpath}: {type(e).__name__}: {e}") from e
 
     audio_variants = [y]
 
@@ -681,6 +687,7 @@ def process_dataset(
     collisions = find_output_name_collisions(splits)
     if collisions:
         raise ValueError(f"Kolizje nazw tensorów .npy (nadpisałyby się): {collisions}")
+    final_dir, output_dir = output_dir, output_dir.with_name(output_dir.name + ".partial")
     if output_dir.exists():
         shutil.rmtree(output_dir)
 
@@ -706,6 +713,9 @@ def process_dataset(
             })
 
     write_split_manifest(output_dir, manifest_files, ratios=ratios, seed=RANDOM_SEED, quota_mode=quota_mode)
+    if final_dir.exists():
+        shutil.rmtree(final_dir)
+    output_dir.rename(final_dir)
 
     print("\n=== PODSUMOWANIE WYGENEROWANYCH TENSORÓW .NPY ===")
     for split_name, counts in chunk_counts.items():

@@ -53,9 +53,6 @@ class _FlagGuard(DSPAdversarialGuard):
     def is_coil_whine(self, *a, **k):
         return self._rec("coil", super().is_coil_whine(*a, **k))
 
-    def is_periodic_metronome(self, *a, **k):
-        return self._rec("metronome", super().is_periodic_metronome(*a, **k))
-
 
 _PRED = None
 _GUARD = None
@@ -125,10 +122,11 @@ def eval_file(args):
         # MainViewModel.onWindowReady early stopping (:351-372), audit H1
         f = bool(w["is_fault_window"])
         n_fault += f
-        conf = w["sanitized_probabilities"]["normal"]
+        conf = w["stop_confidence"]
         reason = early_stop_reason(n_fault, f, bool(w["has_rotation"]), conf, len(wins),
-                                   len(wins) >= 2 and bool(wins[-2]["is_fault_window"]),
-                                   len(wins) >= 3 and bool(wins[-3]["is_fault_window"]))
+                                   len(wins) >= 2 and bool(wins[-2]["is_fault_window"] or wins[-2]["silence_gate"]),
+                                   len(wins) >= 3 and bool(wins[-3]["is_fault_window"] or wins[-3]["silence_gate"]),
+                                   silence_gate=bool(w["silence_gate"]))
         if reason != EARLY_STOP_NONE:
             break
     is_fault = n_fault >= 2  # 1-window rule only applies to a manual short stop, never simulated here
@@ -138,8 +136,7 @@ def eval_file(args):
     allsil = all(w["silence_gate"] for w in wins)
     if is_fault:
         verdict = "fault"
-    elif rpm and not allsil:
-        verdict = "normal"
+    # Rotacja nie nadpisuje niskiej pewności ani większości okien OOD (MainViewModel.computeFinalVerdict)
     elif allsil or (ood > 0 and 2 * ood >= len(wins)) or avg[2] < 0.55 or _entropy(avg) > 0.78:
         verdict = "ambient"
     else:

@@ -419,13 +419,10 @@ def run_full_evaluation(encoded_dir: Path = ENCODED_DIR, allow_legacy_split: boo
     amb_dsp_false_alarms = 0
     amb_total = 0
 
+    import librosa
     for af in ambient_files:
         try:
-            y, sr = sf.read(str(af))
-            if y.ndim > 1: y = np.mean(y, axis=1)
-            if sr != TARGET_SR:
-                import librosa
-                y = librosa.resample(y, orig_sr=sr, target_sr=TARGET_SR)
+            y, _ = librosa.load(str(af), sr=TARGET_SR, mono=True)  # czyta też .ogg nieczytelne dla soundfile
 
             num_w = max(1, len(y) // CHUNK_SAMPLES)
             for w in range(num_w):

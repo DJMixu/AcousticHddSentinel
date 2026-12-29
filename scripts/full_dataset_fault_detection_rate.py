@@ -23,7 +23,6 @@ from typing import Dict, Any, List, Tuple
 
 import numpy as np
 import librosa
-import onnxruntime as ort
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
@@ -31,17 +30,15 @@ if str(PROJECT_ROOT) not in sys.path:
 if str(PROJECT_ROOT / "ml") not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT / "ml"))
 
-from ml.dsp_adversarial_guard import DSPAdversarialGuard, CLASSES
-from ml.hdd_audio_encoder import manifest_split_files, slice_waveform, encode_audio_chunk, TARGET_SR
-from ml.rpm_harmonics_analyzer import analyze_frequency_peaks
+from ml.app_parity import CLASSES, diagnose_chunk_app_parity, onnx_predictor
+from ml.dsp_adversarial_guard import DSPAdversarialGuard
+from ml.hdd_audio_encoder import manifest_split_files, slice_waveform, TARGET_SR
 
 DATA_ROOT = Path(os.environ.get("HDD_DATA_ROOT", str(PROJECT_ROOT)))
 CATEGORIZED_DIR = DATA_ROOT / "dataset_categorized"
 ENCODED_DIR = DATA_ROOT / "dataset_encoded"
 
-MODEL_PATH = PROJECT_ROOT / "exported_models" / "best_hdd_cnn_model.onnx"
-if not MODEL_PATH.exists():
-    MODEL_PATH = PROJECT_ROOT / "exported_models" / "best_hdd_cnn_model_int8.onnx"
+MODEL_PATH = PROJECT_ROOT / "exported_models" / "best_hdd_cnn_model_int8.onnx"  # ten sam model co w aplikacji
 
 
 def load_manifest_splits(model_path: Path, categorized_dir: Path, encoded_dir: Path,
@@ -80,8 +77,7 @@ def run_full_dataset_test(encoded_dir: Path = ENCODED_DIR, allow_legacy_split: b
     if not MODEL_PATH.exists():
         raise FileNotFoundError(f"Brak modelu ONNX: {MODEL_PATH}")
 
-    session = ort.InferenceSession(str(MODEL_PATH), providers=["CPUExecutionProvider"])
-    input_name = session.get_inputs()[0].name
+    predict = onnx_predictor(str(MODEL_PATH))
     guard = DSPAdversarialGuard()
 
     file_splits = load_manifest_splits(MODEL_PATH, CATEGORIZED_DIR, Path(encoded_dir), allow_legacy_split)
@@ -133,23 +129,15 @@ def run_full_dataset_test(encoded_dir: Path = ENCODED_DIR, allow_legacy_split: b
 
             chunks = slice_waveform(y, sr=TARGET_SR, is_train=is_train)
             for chunk in chunks:
-                tensor_cf = encode_audio_chunk(chunk, sr=TARGET_SR, tensor_format="pytorch")
-                tensor_in = np.expand_dims(tensor_cf, axis=0).astype(np.float32)
-
-                # 1. Inferencja surowego modelu ONNX
-                raw_probs = session.run(None, {input_name: tensor_in})[0][0].astype(np.float32)
+                # Decyzja okna 1:1 z aplikacją; surowe prawdopodobieństwa modelu z tego samego przebiegu
+                res = diagnose_chunk_app_parity(chunk, predict, guard=guard, sr=TARGET_SR)
+                raw_probs = np.array([res["raw_probabilities"][c] for c in CLASSES], dtype=np.float32)
                 raw_fault_prob = float(raw_probs[0] + raw_probs[1] + raw_probs[3])
                 raw_argmax_idx = int(np.argmax(raw_probs))
                 raw_argmax_class = CLASSES[raw_argmax_idx]
 
-                # 2. Analiza fizyczna RPM oraz strażnik DSP na rzeczywistej fali waveform
-                rpm_result = analyze_frequency_peaks(chunk, sr=TARGET_SR)
-                san_probs, guarded, _ = guard.protect_and_sanitize_predictions(
-                    raw_probs, tensor_cf, waveform=chunk, rpm_result=rpm_result
-                )
-                san_total = float(np.sum(san_probs))
-                dsp_probs = (san_probs / san_total) if san_total > 0 else san_probs
-                dsp_fault_prob = float(dsp_probs[0] + dsp_probs[1] + dsp_probs[3])
+                dsp_probs = np.array([res["sanitized_probabilities"][c] for c in CLASSES], dtype=np.float32)
+                dsp_fault_prob = float(res["fault_probability"])
                 dsp_argmax_idx = int(np.argmax(dsp_probs))
                 dsp_argmax_class = CLASSES[dsp_argmax_idx]
 

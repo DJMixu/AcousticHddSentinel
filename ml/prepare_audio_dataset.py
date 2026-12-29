@@ -179,6 +179,14 @@ def max_shifted_correlation(a: np.ndarray, b: np.ndarray, sr: int = DUP_SR) -> T
     return float(r[k]), k / sr
 
 
+def is_waveform_copy(a: Path, b: Path, threshold: float = 0.5) -> bool:
+    """Ten sam przebieg (próg jak w scripts/check_near_duplicates.py); poniżej 1 s korelacja nie rozstrzyga -> True."""
+    ya, yb = load_for_duplicate_scan(a), load_for_duplicate_scan(b)
+    if min(ya.size, yb.size) < DUP_SR:
+        return True
+    return max_shifted_correlation(ya, yb)[0] >= threshold
+
+
 def generate_healthy_hdd_sound(duration_sec: float = 14.0, rpm: int = 7200, sr: int = TARGET_SR, add_seeks: bool = True) -> np.ndarray:
     """
     Syntetyzuje fizycznie realistyczny dźwięk prawidłowo działającego dysku twardego HDD:
@@ -473,14 +481,14 @@ def categorize_real_files(
     if raw_harvested_archive_dir.exists():
         candidate_files.extend(sorted(raw_harvested_archive_dir.glob("*.wav")))
     # 9. Nagrania z telefonu (etykieta użytkownika w nazwie katalogu)
-    phone_classes: Dict[str, str] = {}
+    phone_classes: Dict[Path, str] = {}
     if raw_phone_dir.exists():
         for cls_dir in sorted(d for d in raw_phone_dir.iterdir() if d.is_dir()):
             if cls_dir.name not in ("clicking", "beeping", "scratching", "normal"):
                 errors.append(f"{cls_dir}: nieznana klasa katalogu nagrań z telefonu")
                 continue
             for pf in sorted(cls_dir.glob("*.wav")):
-                phone_classes[pf.name] = cls_dir.name
+                phone_classes[pf] = cls_dir.name
                 candidate_files.append(pf)
 
     print(f"Znaleziono {len(candidate_files)} plików źródłowych do kategoryzacji.")
@@ -650,6 +658,7 @@ def categorize_real_files(
     seen_pcm_md5: Set[str] = set()
     seen_source_ids: Set[str] = set()
     seen_envelopes: List[Tuple[str, np.ndarray]] = []
+    seen_paths: Dict[str, Path] = {}
 
     for p in tqdm(candidate_files, desc="Kategoryzacja audio"):
         fname = p.name
@@ -666,8 +675,8 @@ def categorize_real_files(
             continue
 
         cls = None
-        if p.parent.parent == raw_phone_dir and fname in phone_classes:
-            cls = phone_classes[fname]
+        if p in phone_classes:
+            cls = phone_classes[p]
         elif fname in specific_overrides:
             cls = specific_overrides[fname]
         elif fname in indep_metadata and indep_metadata[fname]:
@@ -702,7 +711,10 @@ def categorize_real_files(
                 print(f"  [Wycięto mowę] {fname}: {SPEECH_CUTS[p.stem]}")
 
             env_sig = compute_envelope_signature(y_boosted, sr=TARGET_SR)
-            near_dup = is_envelope_near_duplicate(env_sig, seen_envelopes)
+            # Obwiednia to tylko preselekcja: jednostajny szum dwóch różnych dysków też daje corr >= 0.90.
+            near_dup = next(
+                (m for ref in seen_envelopes if (m := is_envelope_near_duplicate(env_sig, [ref])) is not None
+                 and is_waveform_copy(p, seen_paths[ref[0]])), None)
             if near_dup is not None:
                 print(f"  [Near-Duplikat Obwiedni] Pominięto {fname} -> duplikat {near_dup}")
                 dedup_skipped_count += 1
@@ -711,7 +723,8 @@ def categorize_real_files(
             seen_pcm_md5.add(raw_pcm_md5)
             seen_pcm_md5.add(boosted_pcm_md5)
             if env_sig.size > 0:
-                seen_envelopes.append((fname, env_sig))
+                seen_envelopes.append((str(p), env_sig))
+                seen_paths[str(p)] = p
             if source_id:
                 seen_source_ids.add(source_id)
 

@@ -27,7 +27,7 @@ def fetch_freesound_info():
         url = info.get("url")
         desc = ""
         tags = []
-        if url:
+        if url and url.startswith("https://freesound.org/"):
             try:
                 req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64)"})
                 with urllib.request.urlopen(req, timeout=10) as resp:

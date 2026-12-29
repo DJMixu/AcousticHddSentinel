@@ -186,6 +186,9 @@ def query_ollama(
                 if not line:
                     continue
                 chunk = json.loads(line.decode("utf-8"))
+                if chunk.get("error"):
+                    print(f"\n[BŁĄD Ollama] {chunk['error']}", file=sys.stderr)
+                    return ""
                 msg = chunk.get("message", {})
                 
                 # Obsługa tokenów rozumowania (dla modeli Reasoning, np. Qwen 3.8 RCO)
@@ -594,6 +597,9 @@ def main():
     # Walidacja: --task jest wymagany dla pipeline'u
     if not args.task:
         parser.error("Argument --task jest wymagany (chyba że używasz --check-ready, --free-vram lub --list-presets)")
+
+    if args.context and not os.path.isfile(args.context):
+        parser.error(f"Plik --context nie istnieje: {args.context}")
 
     run_pipeline(
         task_description=args.task,

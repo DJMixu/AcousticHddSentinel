@@ -7,15 +7,16 @@ wygenerowanych przez hdd_audio_encoder.py w dataset_encoded/{train,validate,test
 Zawiera implementację SpecAugment (Time & Frequency Masking) oraz ważenie klas.
 """
 
+import json
 import re
 import random
 import warnings
 from pathlib import Path
-from typing import List, Tuple, Dict, Optional, Union, Callable
+from typing import List, Tuple, Dict, Optional, Sequence, Union, Callable
 import numpy as np
 import torch
 import torch.nn.functional as F
-from torch.utils.data import Dataset, DataLoader, WeightedRandomSampler
+from torch.utils.data import Dataset, DataLoader, SequentialSampler, WeightedRandomSampler
 from sklearn.utils.class_weight import compute_class_weight
 
 # Stałe wejściowe zgodne z ADR-001
@@ -32,6 +33,27 @@ def extract_recording_key_from_npy(path: Path) -> str:
     while re.search(r"_chunk\d+$|_(?:v|aug|pitch)\d+$", stem, re.IGNORECASE):
         stem = re.sub(r"_chunk\d+$|_(?:v|aug|pitch)\d+$", "", stem, flags=re.IGNORECASE)
     return stem
+
+
+def drive_keys_for_npy(paths: Sequence[Union[str, Path]]) -> List[str]:
+    """
+    Fizyczny dysk (group_key ze split_manifest.json zbioru) dla tensorów {zbiór}/{split}/{klasa}/{nagranie}_chunkNNN.npy.
+    Bez manifestu (zbiory testowe) albo bez wpisu w manifeście: klucz nagrania z nazwy pliku.
+    """
+    manifests: Dict[Path, Dict[Tuple[str, str], str]] = {}
+    keys: List[str] = []
+    for raw in paths:
+        p = Path(raw)
+        rec = extract_recording_key_from_npy(p)
+        root = p.parent.parent.parent
+        if root not in manifests:
+            mf = root / "split_manifest.json"
+            files = json.loads(mf.read_text(encoding="utf-8"))["files"] if mf.is_file() else []
+            manifests[root] = {(f["class"], Path(f["file"]).stem): f["group_key"] for f in files}
+        table = manifests[root]
+        source = re.sub(r"_chunk\d+$", "", p.stem, flags=re.IGNORECASE)
+        keys.append(table.get((p.parent.name, source)) or table.get((p.parent.name, rec)) or rec)
+    return keys
 
 
 class SpecAugmentPyTorch:
@@ -929,22 +951,21 @@ def calibrate_normal_logit_bias(
     Kalibruje skalarny priorytet logitów klasy 'normal' (normal_logit_bias)
     wyłącznie na czystym zbiorze walidacyjnym (zero dostępu do test/holdout).
     Wybiera najmniejszy bias z siatki [min_bias, max_bias] spełniający
-    val_fpr(P(fault) >= threshold) <= target_val_fpr. Ujemny bias jest dozwolony (TODO 14): gdy model już
+    val_fpr(P(fault) >= threshold) <= target_val_fpr. val_fpr to średnia z dysków (udział okien awarii na dysku,
+    każdy dysk z równą wagą, jak w kryteriach CV); gdy loader nie zna plików, liczona po oknach
+    (fpr_unit = "drive" / "window"; val_fpr_windows zawsze po oknach). Ujemny bias jest dozwolony (TODO 14): gdy model już
     spełnia cel FPR, ujemny bias odzyskuje czułość zamiast zatrzymywać się na 0.
     Gdy żaden bias nie spełnia celu, zwraca bias o najniższym val_fpr, ale z jawną flagą
     target_met=False (oraz at_grid_edge, gdy to krawędź siatki) i RuntimeWarning; przy sukcesie target_met=True.
-    Audyt H1: przy mniej niż min_normal_recordings nagraniach 'normal' w validate rzuca ValueError
-    (bias v6 dopasowany do 6 nagrań nie przeniósł się na test).
+    Audyt H1: przy mniej niż min_normal_recordings dyskach 'normal' w validate rzuca ValueError
+    (bias v6 dopasowany do 6 nagrań nie przeniósł się na test). Jednostką jest dysk, nie nagranie.
     """
     if min_normal_recordings > 0:
         ds = val_loader.dataset
-        n_rec = len({
-            extract_recording_key_from_npy(Path(p))
-            for p, y in zip(ds.file_paths, ds.labels) if int(y) == int(normal_idx)
-        })
+        n_rec = len(set(drive_keys_for_npy([p for p, y in zip(ds.file_paths, ds.labels) if int(y) == int(normal_idx)])))
         if n_rec < min_normal_recordings:
             raise ValueError(
-                f"Za mało nagrań 'normal' do kalibracji biasu: {n_rec} < {min_normal_recordings}. "
+                f"Za mało dysków 'normal' do kalibracji biasu: {n_rec} < {min_normal_recordings}. "
                 f"Użyj kalibracji out-of-fold (scripts/cross_validate.py) albo --target-val-fpr 0."
             )
     from sklearn.metrics import f1_score
@@ -971,6 +992,8 @@ def calibrate_normal_logit_bias(
             "val_acc": None,
             "val_macro_f1": None,
             "skipped_open_set_disabled": True,
+            "target_met": False,
+            "at_grid_edge": False,
         }
 
     was_training = model.training
@@ -988,16 +1011,9 @@ def calibrate_normal_logit_bias(
             all_logits.append(logits_b)
             all_targets.append(y_b.detach().cpu())
 
-    if not all_logits:
-        if was_training:
-            model.train()
-        return {
-            "normal_logit_bias": 0.0,
-            "val_fpr": 0.0,
-            "val_recall": 0.0,
-            "val_acc": 0.0,
-            "val_macro_f1": 0.0,
-        }
+    if not any(int((t == int(normal_idx)).sum()) for t in all_targets):
+        raise ValueError("calibrate_normal_logit_bias: brak okien 'normal' w validate, FPR jest nieokreślony "
+                         "(użyj --target-val-fpr 0 albo kalibracji out-of-fold).")
 
     logits_np = torch.cat(all_logits, dim=0).numpy().astype(np.float64)
     targets_np = torch.cat(all_targets, dim=0).numpy().astype(np.int64)
@@ -1006,6 +1022,18 @@ def calibrate_normal_logit_bias(
 
     normal_mask = targets_np == int(normal_idx)
     fault_mask = ~normal_mask
+
+    # Dysk każdego okna 'normal'; tylko gdy kolejność okien z loadera odpowiada file_paths.
+    drive_inv: Optional[np.ndarray] = None
+    ds_paths = getattr(getattr(val_loader, "dataset", None), "file_paths", None)
+    if ds_paths is not None and len(ds_paths) == len(targets_np):
+        ds_labels = np.asarray([int(y) for y in val_loader.dataset.labels])
+        if isinstance(getattr(val_loader, "sampler", None), SequentialSampler) and np.array_equal(ds_labels, targets_np):
+            _, drive_inv = np.unique(drive_keys_for_npy([p for p, m in zip(ds_paths, normal_mask) if m]),
+                                     return_inverse=True)
+        else:
+            warnings.warn("calibrate_normal_logit_bias: loader walidacyjny zmienia kolejność okien, FPR liczony po "
+                          "oknach zamiast po dyskach.", RuntimeWarning, stacklevel=2)
 
     best_satisfying: Optional[Dict[str, float]] = None
     best_fallback: Optional[Dict[str, float]] = None
@@ -1024,7 +1052,10 @@ def calibrate_normal_logit_bias(
 
         fault_p = 1.0 - probs[:, int(normal_idx)] if 0 <= int(normal_idx) < num_classes else np.zeros(len(targets_np))
         pred_fault = fault_p >= float(fault_prob_threshold)
-        val_fpr = float(np.mean(pred_fault[normal_mask])) if np.any(normal_mask) else 0.0
+        val_fpr_windows = float(np.mean(pred_fault[normal_mask])) if np.any(normal_mask) else 0.0
+        val_fpr = val_fpr_windows
+        if drive_inv is not None:
+            val_fpr = float(np.mean(np.bincount(drive_inv, weights=pred_fault[normal_mask]) / np.bincount(drive_inv)))
         val_rec = float(np.mean(pred_fault[fault_mask])) if np.any(fault_mask) else 0.0
 
         preds_cls = np.argmax(probs, axis=1)
@@ -1034,6 +1065,8 @@ def calibrate_normal_logit_bias(
         metrics = {
             "normal_logit_bias": b,
             "val_fpr": val_fpr,
+            "val_fpr_windows": val_fpr_windows,
+            "fpr_unit": "window" if drive_inv is None else "drive",
             "val_recall": val_rec,
             "val_acc": val_acc,
             "val_macro_f1": val_macro_f1,

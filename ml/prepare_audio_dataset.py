@@ -534,8 +534,8 @@ def categorize_real_files(
         "hdd_grinding_noise_mechanical_friction.wav": "scratching",
         "freesound_804471_disk_grinding_and_clicking.wav": "scratching",
         "freesound_90957_dying_hard_drive_platter_drag.wav": "scratching",
-        "github_deervo_quantum_bigfoot_grinding_load.wav": "scratching",
-        "github_deervo_quantum_bigfoot_grinding_loop.wav": "scratching",
+        "github_deervo_quantum_bigfoot_grinding_load.wav": "normal",  # zdrowy dysk (emulator SSD), decyzja 2026-12-21
+        "github_deervo_quantum_bigfoot_grinding_loop.wav": "normal",  # zdrowy dysk (emulator SSD), decyzja 2026-12-21
         "github_deervo_seagate_st225_bad_condition.wav": "scratching",
 
         "wd_green_stiction_motor_beep.wav": "beeping",
@@ -558,13 +558,13 @@ def categorize_real_files(
         "freesound_262872_1995_compaq_actuator_click.wav": "normal",
         "freesound_86744_dying_western_digital_fan_click.wav": "clicking",
         "freesound_71929_ns_hard_drive_seek_knocks.wav": "normal",
-        "github_deervo_ibm_deskstar_75gxp_deathstar_load1.wav": "clicking",
-        "github_deervo_ibm_deskstar_75gxp_deathstar_load2.wav": "clicking",
-        "github_deervo_fujitsu_mpg3204at_failure_load1.wav": "clicking",
-        "github_deervo_fujitsu_mpg3204at_failure_load2.wav": "clicking",
-        "github_clicker_loop_1.wav": "clicking",
-        "github_clicker_loop_2.wav": "clicking",
-        "github_clicker_loop_3.wav": "clicking",
+        "github_deervo_ibm_deskstar_75gxp_deathstar_load1.wav": "normal",  # zdrowy dysk (emulator SSD), decyzja 2026-12-21
+        "github_deervo_ibm_deskstar_75gxp_deathstar_load2.wav": "normal",  # zdrowy dysk (emulator SSD), decyzja 2026-12-21
+        "github_deervo_fujitsu_mpg3204at_failure_load1.wav": "normal",  # zdrowy dysk (emulator SSD), decyzja 2026-12-21
+        "github_deervo_fujitsu_mpg3204at_failure_load2.wav": "normal",  # zdrowy dysk (emulator SSD), decyzja 2026-12-21
+        "github_clicker_loop_1.wav": "normal",  # zdrowy dysk (emulator SSD), decyzja 2026-12-21
+        "github_clicker_loop_2.wav": "normal",  # zdrowy dysk (emulator SSD), decyzja 2026-12-21
+        "github_clicker_loop_3.wav": "normal",  # zdrowy dysk (emulator SSD), decyzja 2026-12-21
         # Autentyczne nagrania zdrowych dysków (normal) z Freesound / Web
         "freesound_554672_Old_Hard_Drive_Spin_Up_and_Spin_Dow.wav": "normal",
         "freesound_166439_Hard_Disk_Drive__turns_on_and_spins.wav": "normal",
@@ -621,6 +621,7 @@ def categorize_real_files(
         "archive_slowly_degenerating_hdd.wav": "Utwór muzyczny (archive.org Merzlabel, minimal/breakbeat), nie nagranie dysku - Out-of-Distribution",
         "freesound_250214_hdd_external_folder-access_long_wav.wav": "Rejestracja cewką indukcyjną (pickup EM) - Out-of-Distribution",
         "freesound_250217_hdd_laptop_spindown_wav.wav": "Rejestracja cewką indukcyjną (pickup EM) - Out-of-Distribution",
+        "freesound_137209_Write_To_Hard_drive_WAV.wav": "Prawdopodobne zakłócenia EM (Akai MPC), decyzja użytkownika 2026-12-21 - Out-of-Distribution",
         "freesound_426060_interference_radio_TV_data_computer.wav": "Zakłócenia elektromagnetyczne (EMI/RF) - Out-of-Distribution",
         "freesound_543831_Hard_Drive_Electromagnetic_Sounds_w.wav": "Rejestracja cewką indukcyjną (pickup magnetyczny) - Out-of-Distribution",
         "freesound_663453_R4_00373_ElectromagneticHardDrive_w.wav": "Rejestracja przetwornikiem elektromagnetycznym - Out-of-Distribution",

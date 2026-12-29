@@ -96,13 +96,13 @@ clicking/freesound_860383_HARD_DRIVE_FAILURE-1.wav,clicking,freesound_hdd,johnfi
 clicking/freesound_86744_admirals_experience_with_western_digital.wav,clicking,freesound_hdd,admiral_potato,freesound_86744,domyslny,brak przesłanek; osobny dysk
 clicking/fujitsu_60gb_clicking.wav,clicking,northwind,,fujitsu_60gb,niepewny,"fujitsu_60gb_clicking i _sweeping: ten sam model i pojemność, to samo źródło (zatwierdzone 2026-12-16)"
 clicking/fujitsu_60gb_sweeping.wav,clicking,northwind,,fujitsu_60gb,niepewny,"fujitsu_60gb_clicking i _sweeping: ten sam model i pojemność, to samo źródło (zatwierdzone 2026-12-16)"
-clicking/github_clicker_loop_1.wav,clicking,harvested_archive,,github_clicker,pewny,pętle tego samego nagrania clickera
-clicking/github_clicker_loop_2.wav,clicking,harvested_archive,,github_clicker,pewny,pętle tego samego nagrania clickera
-clicking/github_clicker_loop_3.wav,clicking,harvested_archive,,github_clicker,pewny,pętle tego samego nagrania clickera
-clicking/github_deervo_fujitsu_mpg3204at_failure_load1.wav,clicking,harvested_archive,,deervo_fujitsu_mpg3204at,pewny,ten sam Fujitsu MPG3204AT (load1/load2)
-clicking/github_deervo_fujitsu_mpg3204at_failure_load2.wav,clicking,harvested_archive,,deervo_fujitsu_mpg3204at,pewny,ten sam Fujitsu MPG3204AT (load1/load2)
-clicking/github_deervo_ibm_deskstar_75gxp_deathstar_load1.wav,clicking,harvested_archive,,deervo_ibm_deskstar_75gxp,pewny,ten sam IBM Deskstar 75GXP (load1/load2)
-clicking/github_deervo_ibm_deskstar_75gxp_deathstar_load2.wav,clicking,harvested_archive,,deervo_ibm_deskstar_75gxp,pewny,ten sam IBM Deskstar 75GXP (load1/load2)
+normal/github_clicker_loop_1.wav,normal,harvested_archive,,github_clicker,pewny,pętle tego samego nagrania clickera
+normal/github_clicker_loop_2.wav,normal,harvested_archive,,github_clicker,pewny,pętle tego samego nagrania clickera
+normal/github_clicker_loop_3.wav,normal,harvested_archive,,github_clicker,pewny,pętle tego samego nagrania clickera
+normal/github_deervo_fujitsu_mpg3204at_failure_load1.wav,normal,harvested_archive,,deervo_fujitsu_mpg3204at,pewny,ten sam Fujitsu MPG3204AT (load1/load2)
+normal/github_deervo_fujitsu_mpg3204at_failure_load2.wav,normal,harvested_archive,,deervo_fujitsu_mpg3204at,pewny,ten sam Fujitsu MPG3204AT (load1/load2)
+normal/github_deervo_ibm_deskstar_75gxp_deathstar_load1.wav,normal,harvested_archive,,deervo_ibm_deskstar_75gxp,pewny,ten sam IBM Deskstar 75GXP (load1/load2)
+normal/github_deervo_ibm_deskstar_75gxp_deathstar_load2.wav,normal,harvested_archive,,deervo_ibm_deskstar_75gxp,pewny,ten sam IBM Deskstar 75GXP (load1/load2)
 clicking/hitachi_ibm_clicking.wav,clicking,northwind,,hitachi_ibm_clicking,domyslny,brak przesłanek; osobny dysk
 clicking/maxtor_160gb_steady_knocking.wav,clicking,northwind,,maxtor_160gb_steady_knocking,domyslny,brak przesłanek; osobny dysk
 clicking/maxtor_calypso_constant_clicking.wav,clicking,northwind,,maxtor_calypso_constant_clicking,domyslny,brak przesłanek; osobny dysk
@@ -128,15 +128,12 @@ normal/freesound_114172_MTrk_Internal_Hard_Drive_Defrag_Clicks_C.wav,normal,free
 normal/freesound_114173_MTrk_Internal_Hard_Drive_Defrag_Clicks_C.wav,normal,freesound_hdd,ericstrausser,freesound_session_114172,pewny,"jedna sesja nagraniowa (kolejne ID, ten sam tytuł)"
 normal/freesound_114174_MTrk_Internal_Hard_Drive_Defrag_Clicks_C.wav,normal,freesound_hdd,ericstrausser,freesound_session_114172,pewny,"jedna sesja nagraniowa (kolejne ID, ten sam tytuł)"
 normal/freesound_118258_Hard_Drive_Hum_wav.wav,normal,independent_web_hdd,pwausc1,freesound_118258,domyslny,brak przesłanek; osobny dysk
-normal/freesound_137209_Write_To_Hard_drive_WAV.wav,normal,independent_web_hdd,jobro,freesound_137209,domyslny,brak przesłanek; osobny dysk
 normal/freesound_166439_Hard_Disk_Drive__turns_on_and_spins.wav,normal,independent_web_hdd,ultradust,freesound_166439,domyslny,brak przesłanek; osobny dysk
 normal/freesound_166641_Seagate_Barracuda_7200_14_-_Slow_Sp.wav,normal,independent_web_hdd,Klerrp,freesound_166641,niepewny,"ten sam autor Freesound (Klerrp) co: freesound_149220, freesound_182366 (zatwierdzone 2026-12-16)"
 normal/freesound_168049_ExternalHDD_PowerCycling_hint_of_1s.wav,normal,independent_web_hdd,zigzagzen,freesound_168049,domyslny,brak przesłanek; osobny dysk
 normal/freesound_170849_hdd_spinning_wav.wav,normal,independent_web_hdd,samchitto,freesound_170849,domyslny,brak przesłanek; osobny dysk
 normal/freesound_182366_Maxtor_Atlas_10K_V_-_10000rpm_-_FDB.wav,normal,independent_web_hdd,Klerrp,freesound_182366,niepewny,"ten sam autor Freesound (Klerrp) co: freesound_149220, freesound_166641 (zatwierdzone 2026-12-16)"
 normal/freesound_199676_R05_0372-1_mp3.wav,normal,freesound_hdd,WaveAdventurer,freesound_waveadventurer_r05,niepewny,"R05_0372-1 i R05_0037: pliki z jednego rejestratora, dysk nieopisany (zatwierdzone 2026-12-16)"
-normal/freesound_250214_hdd_external_folder-access_long_wav.wav,normal,independent_web_hdd,nickijupiter,freesound_250214,niepewny,ten sam autor Freesound (nickijupiter) co: freesound_250217 (zatwierdzone 2026-12-16)
-normal/freesound_250217_hdd_laptop_spindown_wav.wav,normal,independent_web_hdd,nickijupiter,freesound_250217,niepewny,ten sam autor Freesound (nickijupiter) co: freesound_250214 (zatwierdzone 2026-12-16)
 normal/freesound_251549_R05_0037_mp3.wav,normal,freesound_hdd,WaveAdventurer,freesound_waveadventurer_r05,niepewny,"R05_0372-1 i R05_0037: pliki z jednego rejestratora, dysk nieopisany (zatwierdzone 2026-12-16)"
 normal/freesound_262872_Electronic__Computer__Hard_Drive_-_1990s.wav,normal,freesound_hdd,jaegrover,freesound_262872,domyslny,brak przesłanek; osobny dysk
 normal/freesound_262956_harddrive_spin_up_wav.wav,normal,independent_web_hdd,parabolix,freesound_262956,domyslny,brak przesłanek; osobny dysk
@@ -296,13 +293,12 @@ scratching/The Screeching Hard Drive of Death.wav,scratching,additional,,the scr
 scratching/Unhealthiest laptop sound ever - hard disk crash caught on tape.wav,scratching,additional,,unhealthiest laptop sound ever - hard disk crash caught on tape,domyslny,brak przesłanek; osobny dysk
 scratching/WD102AA_Scratched_area_read_retries.wav,scratching,verified_real,,wd102aa_scratched_area_read_retries,domyslny,brak przesłanek; osobny dysk
 scratching/acs_headcrash_mp3.wav,scratching,archive_hdd,,acs_headcrash,domyslny,brak przesłanek; osobny dysk
-scratching/archive_slowly_degenerating_hdd.wav,scratching,independent_web_hdd,,archive_slowly_degenerating_hdd,domyslny,brak przesłanek; osobny dysk
 scratching/ecc-seagate-500-A78103.wav,scratching,northwind,,ecc-seagate-500-a78103,domyslny,brak przesłanek; osobny dysk
 scratching/freesound_804471_disk_drive_failing.wav,scratching,freesound_hdd,markb,freesound_804471,domyslny,brak przesłanek; osobny dysk
 scratching/freesound_90957_Dying_Hard_Drive_wav.wav,scratching,freesound_hdd,Benboncan,freesound_90957,domyslny,brak przesłanek; osobny dysk
 scratching/fujitsu_20gb_bad_media_scratches.wav,scratching,northwind,,fujitsu_20gb_bad_media_scratches,domyslny,brak przesłanek; osobny dysk
-scratching/github_deervo_quantum_bigfoot_grinding_load.wav,scratching,harvested_archive,,deervo_quantum_bigfoot,pewny,ten sam Quantum Bigfoot (load/loop)
-scratching/github_deervo_quantum_bigfoot_grinding_loop.wav,scratching,harvested_archive,,deervo_quantum_bigfoot,pewny,ten sam Quantum Bigfoot (load/loop)
+normal/github_deervo_quantum_bigfoot_grinding_load.wav,normal,harvested_archive,,deervo_quantum_bigfoot,pewny,ten sam Quantum Bigfoot (load/loop)
+normal/github_deervo_quantum_bigfoot_grinding_loop.wav,normal,harvested_archive,,deervo_quantum_bigfoot,pewny,ten sam Quantum Bigfoot (load/loop)
 scratching/github_deervo_seagate_st225_bad_condition.wav,scratching,harvested_archive,,github_deervo_seagate_st225_bad_condition,domyslny,brak przesłanek; osobny dysk
 scratching/hard drive scratched surface.wav,scratching,additional,,hard drive scratched surface,domyslny,brak przesłanek; osobny dysk
 scratching/ibm_40gb_bad_heads_rattles_squeals.wav,scratching,northwind,,ibm_40gb_bad_heads_rattles_squeals,domyslny,brak przesłanek; osobny dysk

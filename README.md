@@ -183,7 +183,7 @@ AcousticHddSentinel/
 ├── scripts/                                   # Skrypty nagrywania ALC1220, instalacji APK, LLM bridge i kuracji
 ├── android/                                   # Natywna aplikacja Android (100% Java 17, 30 klas, 20 klas testowych / 133 testy)
 │   └── app/src/main/assets/                   # best_hdd_cnn_model_int8.onnx, best_hdd_cnn_model.onnx, classes.json, model_card.json
-├── data/raw/PROCESSED_SOURCES_REGISTRY.json   # Rejestr pochodzenia i sum MD5 próbek źródłowych
+├── data/raw/PROCESSED_SOURCES_REGISTRY.json   # Rejestr przejrzanych źródeł (sumy MD5 są w metadata.json źródeł)
 ├── training_output/                           # Raporty ewaluacyjne JSON/CSV/TXT i classes.json (wagi .pt generowane lokalnie)
 ├── exported_models/                           # Karta modelu model_card.json i classes.json (artefakty .onnx generowane lokalnie)
 └── docx/                                      # Dokumentacja techniczna, ADR-y i diagramy

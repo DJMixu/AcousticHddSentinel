@@ -86,8 +86,9 @@ AcousticHddSentinel/
 │   ├── test_model_mutation_gaps.py / test_training_loop_mutation_gaps.py # Luki z testów mutacyjnych (model, pętla SMPC, kalibracja OOD)
 │   ├── test_ensemble_committee_bias.py / test_bias_provenance.py # Bias komitetu na surowych logitach; proweniencja biasu w karcie modelu
 │   ├── test_session_rules.py / test_ood_window_rule.py # Reguła sesji i okna OOD wspólne z aplikacją (ml/app_parity.py)
+│   ├── test_audit_2026_12_29.py       # Regresje audytu: proweniencja i cache CV, import z telefonu, cisza w sesji, karta modelu, cechy strażnika, bias po dyskach, mapa dysków
 │   ├── regression_model_behavior.py   # Raport (bez asercji) zachowania realnego modelu z SHA modelu
-│   ├── verify_binary_verdict_and_real_drives.py # Test 320 okien rzeczywistych dysków laboratoryjnych + ambient + unseen test
+│   ├── verify_binary_verdict_and_real_drives.py # Bramka modelu z aplikacji (4-min study, tło PC, split test); model C jej nie przechodzi (FPR okien test 36%)
 │   ├── verify_dsp_parity_python_java.py # Weryfikacja numerycznej parzystości DSP & RPM (Python vs Android Java 17)
 │   ├── verify_cnn_model.py            # 6-etapowy test weryfikacyjny sprawności modelu PyTorch
 │   ├── profile_normalization_quality.py # Profiler i weryfikator jakości normalizacji DSP
@@ -119,7 +120,7 @@ AcousticHddSentinel/
 │   │   ├── src/main/assets/           # Skwantyzowany model ONNX INT8, classes.json, model_card.json
 │   │   ├── src/main/java/             # Pakiety: audio (AudioRecord, RAW mode), data (SQLite), dsp (Zero GC Churn), ml (Wzorzec Strategii Dual-Model), ui (MVVM & LiveData)
 │   │   ├── src/main/res/              # Zasoby UI (układ radarowy, motywy Material 3, kolory, ikony)
-│   │   ├── src/test/java/             # 36 klas testowych (232 testy jednostkowych w czystej Javie 17, stan 2026-12-21)
+│   │   ├── src/test/java/             # 37 klas testowych (241 testów jednostkowych w czystej Javie 17, stan 2026-12-29)
 │   │   ├── build.gradle.kts           # Zależności: ONNX Runtime Mobile, AndroidX AppCompat, Material 3, Lifecycle (0 Kotlina)
 │   │   └── AndroidManifest.xml        # Uprawnienia RECORD_AUDIO, deklaracje aktywności
 │   ├── build.gradle.kts / settings.gradle.kts # Konfiguracja projektu Gradle
@@ -128,7 +129,7 @@ AcousticHddSentinel/
 │
 ├── data/                              # Baza surowych nagrań laboratoryjnych (Ground Truth)
 │   └── raw/                           # 353 autentyczne nagrania audio (northwind, aesonlabs, archive, freesound, web, verified_real)
-│       └── PROCESSED_SOURCES_REGISTRY.json # Rejestr unikalnych próbek i sum kontrolnych MD5
+│       └── PROCESSED_SOURCES_REGISTRY.json # Rejestr przejrzanych źródeł (bez sum MD5; te są w metadata.json źródeł)
 │
 ├── dataset_categorized/               # Nagrania źródłowe podzielone na 4 klasy
 ├── dataset_encoded/                   # 4 248 tensorów .npy z 313 nagrań (split_manifest.json: train 3 788, validate 170, test 290); synth_*, oe_* i github_hdds_* (oryginalne nagrania HDDSynth, nie syntetyki) tylko w train
@@ -189,12 +190,13 @@ python tests/test_computer_sound_rejection.py
 python tests/test_dsp_guard_and_pipeline.py
 
 # 6. Raport (nie test): wykrywalność awarii na całym datasecie audio:
-python scripts/full_dataset_fault_detection_rate.py
+# (manifest musi pochodzić z treningu modelu; dla modelu C: ~/demo_work/dataset_v7c)
+python scripts/full_dataset_fault_detection_rate.py --encoded-dir ~/demo_work/dataset_v7c
 
 # 7. Raport (nie test): ewaluacja potoku aplikacji (z DSP vs bez DSP):
-python scripts/evaluate_app_pipeline_on_dataset.py
+python scripts/evaluate_app_pipeline_on_dataset.py --encoded-dir ~/demo_work/dataset_v7c
 
-# 8. Zestaw testów jednostkowych aplikacji mobilnej Android (Czysta Java 17, 36 klas, 232 testy):
+# 8. Zestaw testów jednostkowych aplikacji mobilnej Android (Czysta Java 17, 37 klas, 241 testów):
 cd android && ./gradlew test && cd ..
 ```
 
@@ -228,7 +230,9 @@ python ml/compare_ensembles.py --ensemble-dir ./training_output/ensemble
 
 ### G. Eksport do formatów produkcyjnych (ONNX, TorchScript, Android Java 17):
 ```bash
-python ml/export_model.py --weights training_output/best_hdd_cnn_model.pt --output-dir exported_models --sync-android
+# UWAGA: te wagi to v5, nie model C z aplikacji. Komenda nie przechodzi bramki INT8 (4/170 okien);
+# --sync-android podmieniłby model w aplikacji, dodawaj go tylko świadomie.
+python ml/export_model.py --weights training_output/best_hdd_cnn_model.pt --output-dir <katalog_roboczy>
 ```
 
 ### H. Testy modułu aplikacji mobilnej Android:
@@ -259,13 +263,15 @@ cd android && ./gradlew test
 
   Po ujednoliceniu reguły sesji (2026-12-21, TODO.md): A `6.3%` / `31.8%`, B `5.0%` / `33.2%`, C `7.2%` / `26.8%`; B−A sparowane w rep0: +6.4 pp czułości (CI +1.6…+11.2), 1 para.
 
+  Po audycie 2026-12-29 (1-oknowe ogony pomijane, cisza nie kończy sesji; te same logity, tylko CNN): A `7.1%` / `32.0%`, B `4.9%` / `35.2%`, C `6.9%` / `26.0%`; kryteria nadal niespełnione. To inna definicja sesji: nie porównywać z liczbami wyżej. CNN + DSP: A `7.3%` / `35.3%`, B `4.7%` / `40.2%`, C `6.4%` / `28.0%` (`cv_runs/guard_loo_2026-12-29/`); przy biasie dobieranym osobno (cross-fit) strażnik daje A +3.3 pp czułości (CI +0.7…+5.9), FPR bez istotnej zmiany; zysk nie przenosi się na aplikację, która ma stały bias (przy stałym biasie weta mogą czułość tylko obniżyć). B−A sparowane w rep0, CNN: +9.8 pp czułości (CI +3.7…+16.2), 1 para.
+
   B ma 1 powtórzenie i dzieli seed 777 z A: obiecujący, niepotwierdzony. C ma istotnie niższą czułość niż A. Strażnik DSP nie zmienia istotnie FPR. Bias `normal` jest niestabilny między powtórzeniami (A: 2.2 / 3.8 / 3.45).
 - **Model w aplikacji (od 2026-12-20, build demo `7dd72cc`):** model C (dane v7 + szum OE + augmentacja odtwarzania), `normal_logit_bias = −1.4` wybrany na `demo_test` (nie cross-fit), progi OOD = podłoga clampa 0.30 (proweniencja w `model_card.json`, sekcja `open_set_ood`). Nie oceniony protokołem CV po dyskach: liczb demo nie cytować. Ścieżka aplikacji zmieniła się od buildu demo (`f0c155f`: FIR, odrzucanie 400 ms, wczesne zatrzymanie, reguła OOD).
 - **Decyzja (2026-12-17):** `smpc_v7` nie był trenowany; wtedy aplikacja została na `smpc_v5_calibrated`. v5 nie był oceniony tym protokołem: na starym podziale po pliku miał FPR `7.27%` i czułość `48.09%` (potok aplikacji z DSP, wynik optymistyczny). `smpc_v6` (FPR 25.8%) nie został wyeksportowany. Kolejny krok to dane (więcej nagrań awarii z różnych dysków, holdout z telefonu), a nie strojenie przepisu na tej samej CV.
 - **Holdouty:** `4-min study` (4 dyski z jednej sesji, `320` okien) i `PC ambient` (`33` okna) są za małe, żeby rozstrzygać o FPR. Bramka „FPR ≤ 1% na 320 oknach” jest statystycznie nierozstrzygalna.
 - **Macierz testów (2026-12-21, liczba funkcji `test_*` wg grep; wszystkie pliki `tests/test_*.py` mają asercje i niezerowy kod wyjścia):**
   - Python: `test_smpc_architecture` 17, `test_rpm_harmonics_analyzer` 14, `test_dsp_guard_and_pipeline` 15, `test_computer_sound_rejection` 22 (bez expectedFailure, błędy strażnika jako `skip("BUG")`), `test_guard_detectors` 25, `test_sampler_and_drive_split` 21, `test_export_and_calibration_safety` 25, `test_low_priority_ml` 19, `test_low_priority_scripts` 19, `test_gpu_resident_loader` 15, `test_cv_scripts` 17, `test_cv_analyze` 13, `test_model_mutation_gaps` 12, `test_training_loop_mutation_gaps` 4, `test_ensemble_committee_bias` 4, `test_bias_provenance` 5, `test_train_provenance_extra` 14, `test_normal_bias_consistency` 7, `test_ood_window_rule` 8, `test_session_rules` 6, `test_segment_cuts_crossfade` 6, `test_dataset_bias_and_composition` 8, `test_train_precheck` 5, `test_unmapped_drive_key` 4, `test_training_provenance` 2, `test_logits_csv_bias_zero` 1, `test_project_logic` (kontrola integralności danych); raport bez asercji: `regression_model_behavior.py`;
-  - Android: `./gradlew test` 232 testy w 36 klasach (m.in. złoty tensor Python↔Java, `decimateInto`, wczesne zatrzymanie, bramka sesji).
+  - Android: `./gradlew test` 241 testów w 37 klasach (2026-12-29) (m.in. złoty tensor Python↔Java, `decimateInto`, wczesne zatrzymanie, bramka sesji).
 
 ---
 

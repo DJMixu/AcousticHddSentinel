@@ -21,6 +21,8 @@ import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.content.ContextCompat;
 import androidx.core.view.GravityCompat;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowInsetsCompat;
 import androidx.lifecycle.ViewModelProvider;
 import androidx.recyclerview.widget.LinearLayoutManager;
 
@@ -155,6 +157,16 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void setupNavigationDrawer() {
+        // Szuflada rysuje się pod paskiem stanu; NavigationView nie odsuwa własnego nagłówka, więc robimy to sami.
+        View drawerHeader = binding.navigationView.getHeaderView(0);
+        int headerPaddingTop = drawerHeader.getPaddingTop();
+        ViewCompat.setOnApplyWindowInsetsListener(drawerHeader, (v, insets) -> {
+            int top = insets.getInsets(WindowInsetsCompat.Type.systemBars()
+                    | WindowInsetsCompat.Type.displayCutout()).top;
+            v.setPadding(v.getPaddingLeft(), headerPaddingTop + top, v.getPaddingRight(), v.getPaddingBottom());
+            return insets;
+        });
+
         binding.btnOpenDrawer.setOnClickListener(v -> {
             if (binding.drawerLayout.isDrawerOpen(GravityCompat.START)) {
                 binding.drawerLayout.closeDrawer(GravityCompat.START);

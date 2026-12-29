@@ -133,7 +133,7 @@ AcousticHddSentinel/
 │       └── PROCESSED_SOURCES_REGISTRY.json # Rejestr przejrzanych źródeł (bez sum MD5; te są w metadata.json źródeł)
 │
 ├── dataset_categorized/               # Nagrania źródłowe podzielone na 4 klasy
-├── dataset_encoded/                   # 4 248 tensorów .npy z 313 nagrań (split_manifest.json: train 3 788, validate 170, test 290); synth_*, oe_* i github_hdds_* (oryginalne nagrania HDDSynth, nie syntetyki) tylko w train
+├── dataset_encoded/                   # 3 634 tensory .npy z 310 nagrań (split_manifest.json: train 3 197, validate 130, test 307; regeneracja 2026-12-29); synth_*, oe_* i github_hdds_* (oryginalne nagrania HDDSynth, nie syntetyki) tylko w train
 │
 ├── training_output/                   # Wagi smpc_v5_calibrated (zob. LAST_RUN_SUMMARY.md) i raporty; smpc_v6/ odrzucony (FPR 25.8%). Aplikacja od 2026-12-20 używa modelu C (wagi w ~/demo_work, zob. §5 i model_card.json)
 │   ├── best_hdd_cnn_model.pt          # Wagi smpc_v5_calibrated (normal_logit_bias = 2.00); nie jest to model z aplikacji
@@ -248,7 +248,15 @@ cd android && ./gradlew test
 > [!WARNING]
 > **Model nie spełnia kryteriów akceptacji** (FPR ≤ 5% i czułość ≥ 85% na poziomie sesji 9 s, równa waga dysków). Wcześniejsze liczby (Macro F1 84.63%, Accuracy 70.74%, czułość 80.05%, wyniki v4 na 4 683 tensorach) są nieważne. Przyczyny: syntetyczna klasa `normal`, duplikaty między splitami, strojenie na `test` i ślepy test szczelności (szczegóły w README i TODO.md). Nie cytuj ich.
 
-- **Zbiór danych:** `313` nagrań → `4 248` tensorów (`train 3 788` / `validate 170` / `test 290`, `dataset_encoded/split_manifest.json`), podział po fizycznym dysku (`data/recording_drive_map.csv`). `synth_*`, `oe_*` i `github_hdds_*` (oryginalne nagrania HDDSynth) tylko w `train`. `validate` ma za mało dysków na wybór checkpointu lub biasu.
+- **Po regeneracji danych (2026-12-29, `cv_runs/new_data_2026-12-29/`)**: `310` nagrań → `3 634` tensory (`train 3 197` / `validate 130` / `test 307`), `175` dysków (`45` sprawnych / `130` uszkodzonych), 3 powtórzenia każdego wariantu. To główne, aktualne wyniki; nie są wprost porównywalne ze starszymi (inne dane i etykiety).
+
+  | Wariant (3 powt.) | CNN: FPR / czułość | CNN + DSP: FPR / czułość |
+  | :--- | :---: | :---: |
+  | A: przepis v5, 1 model | `5.1%` (2.4–8.3) / `34.9%` (30.3–39.5) | `5.9%` (2.8–9.5) / `32.8%` (28.0–37.8) |
+  | B: komitet 3 seedów | `5.4%` (2.6–8.6) / `35.4%` (30.5–40.3) | `5.4%` (2.5–8.6) / `36.1%` (30.7–41.7) |
+
+  Kryteria niespełnione. B nie jest istotnie lepszy od A (czułość CNN +0.5 pp, CI −3.6…+4.4; CNN + DSP +3.3 pp, CI −0.8…+7.4); wcześniejsza przewaga B z 1 powtórzenia się nie potwierdziła. Strażnik DSP w A pogarsza czułość o 2.1 pp (CI −3.8…−0.5) i FPR o 0.8 pp (CI +0.1…+1.8), w B bez istotnej zmiany. Rozrzut czułości między powtórzeniami A: 26–45%. Wariantu C nie trenowano na nowych danych.
+- **Zbiór danych starszej CV (do 2026-12-29):** `313` nagrań → `4 248` tensorów (`train 3 788` / `validate 170` / `test 290`, `dataset_encoded/split_manifest.json`), podział po fizycznym dysku (`data/recording_drive_map.csv`). `synth_*`, `oe_*` i `github_hdds_*` (oryginalne nagrania HDDSynth) tylko w `train`. `validate` ma za mało dysków na wybór checkpointu lub biasu.
 - **Protokół główny** (`scripts/cross_validate.py`, `scripts/cv_analyze.py`; wyniki w `cv_runs/SUMMARY.md` i `cv_runs/SUMMARY_dsp_v2.md`):
   - 5 foldów po `drive_id`, `179` dysków (`44` sprawne / `135` uszkodzone);
   - sesja 9 s (5 okien): awaria, gdy co najmniej 2 okna mają P(fault) ≥ 0.70; od 2026-12-21 jedna reguła sesji z wczesnym zatrzymaniem jak w aplikacji (`ml/app_parity.py`: `session_verdict`, `early_stop_index`; ogony dopełniane ciszą), wspólna dla CV, `evaluate_acceptance`, `cv_analyze`, symulacji i demo;

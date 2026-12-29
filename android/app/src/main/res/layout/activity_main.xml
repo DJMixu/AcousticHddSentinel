@@ -406,6 +406,17 @@
                     </LinearLayout>
                 </com.google.android.material.card.MaterialCardView>
 
+                <!-- Stałe zastrzeżenie: prototyp, nie zastępuje SMART -->
+                <TextView
+                    android:id="@+id/tvPrototypeNotice"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:paddingHorizontal="4dp"
+                    android:text="@string/prototype_notice"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="12sp" />
+
                 <!-- ===================== KARTA WERDYKTU (ukryta domyślnie) ===================== -->
                 <com.google.android.material.card.MaterialCardView
                     android:id="@+id/cardResult"

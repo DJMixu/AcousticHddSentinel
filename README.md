@@ -89,7 +89,15 @@ Moduł [android/](android/) został zaimplementowany w **100% w czystej Javie 17
 > [!WARNING]
 > **Model nie spełnia kryteriów akceptacji** (FPR ≤ 5% i czułość ≥ 85% na poziomie sesji, równa waga dysków). Wcześniejsze wersje tego README podawały Macro F1 `84.63%`, a później Accuracy `70.74%` i czułość `80.05%`. Te liczby były zawyżone (zob. niżej) i zostały wycofane.
 
-- **Zbiór danych:** `358` plików źródłowych w `data/raw/` (rejestr [data/raw/PROCESSED_SOURCES_REGISTRY.json](data/raw/PROCESSED_SOURCES_REGISTRY.json)) $\to$ `313` nagrań po deduplikacji (MD5 PCM i korelacja obwiedni RMS między formatami) $\to$ **`4 248` tensorów `.npy`** `(128, 259, 3)`: `train: 3 788`, `validate: 170`, `test: 290` ([dataset_encoded/split_manifest.json](dataset_encoded/split_manifest.json)).
+- **Po regeneracji danych (2026-12-29, `cv_runs/new_data_2026-12-29/`)**: `310` nagrań → `3 634` tensory (`train 3 197` / `validate 130` / `test 307`), `175` dysków (`45` sprawnych / `130` uszkodzonych), 3 powtórzenia każdego wariantu. To główne, aktualne wyniki; nie są wprost porównywalne ze starszymi (inne dane i etykiety).
+
+  | Wariant (3 powt.) | CNN: FPR / czułość | CNN + DSP: FPR / czułość |
+  | :--- | :---: | :---: |
+  | A: przepis v5, 1 model | `5.1%` (2.4–8.3) / `34.9%` (30.3–39.5) | `5.9%` (2.8–9.5) / `32.8%` (28.0–37.8) |
+  | B: komitet 3 seedów | `5.4%` (2.6–8.6) / `35.4%` (30.5–40.3) | `5.4%` (2.5–8.6) / `36.1%` (30.7–41.7) |
+
+  Kryteria niespełnione. B nie jest istotnie lepszy od A (czułość CNN +0.5 pp, CI −3.6…+4.4; CNN + DSP +3.3 pp, CI −0.8…+7.4); wcześniejsza przewaga B z 1 powtórzenia się nie potwierdziła. Strażnik DSP w A pogarsza czułość o 2.1 pp (CI −3.8…−0.5) i FPR o 0.8 pp (CI +0.1…+1.8), w B bez istotnej zmiany. Rozrzut czułości między powtórzeniami A: 26–45%. Wariantu C nie trenowano na nowych danych.
+- **Zbiór danych starszej CV (do 2026-12-29):** `358` plików źródłowych w `data/raw/` (rejestr [data/raw/PROCESSED_SOURCES_REGISTRY.json](data/raw/PROCESSED_SOURCES_REGISTRY.json)) $\to$ `313` nagrań po deduplikacji (MD5 PCM i korelacja obwiedni RMS między formatami) $\to$ **`4 248` tensorów `.npy`** `(128, 259, 3)`: `train: 3 788`, `validate: 170`, `test: 290` ([dataset_encoded/split_manifest.json](dataset_encoded/split_manifest.json)).
   - Podział `68% / 14% / 18%` po **fizycznym dysku** (mapa [data/recording_drive_map.csv](data/recording_drive_map.csv)), a nie po pliku. Nagrania syntetyczne (`synth_*`), `oe_*` i `github_hdds_*` trafiają wyłącznie do `train`.
   - Holdouty spoza podziału: `tests/recordings_4min_study/` (4 sprawne dyski z jednej sesji, `320` okien) i `data/raw/computer_ambient/` (`33` okna tła PC).
 - **Główna ocena: walidacja krzyżowa po fizycznych dyskach** (`scripts/cross_validate.py`, `scripts/cv_analyze.py`, [cv_runs/SUMMARY.md](cv_runs/SUMMARY.md)): 5 foldów, `179` dysków (`44` sprawne / `135` uszkodzone), sesje 9 s / 5 okien, bias `normal` dobierany cross-fit, 95% CI z bootstrapu po dyskach.
@@ -102,7 +110,8 @@ Moduł [android/](android/) został zaimplementowany w **100% w czystej Javie 17
   | C: inny skład klasy `normal`, CNN | `5.9%` | `23.5%` |
 
   Wiersze „+ DSP” dotyczą strażnika po poprawkach M7/M8/M10/L1–L3 ([cv_runs/SUMMARY_dsp_v2.md](cv_runs/SUMMARY_dsp_v2.md)). Strażnik DSP nie zmienia istotnie FPR. Bias klasy `normal` jest niestabilny między powtórzeniami (2.2 / 3.8 / 3.45), więc pojedynczy próg produkcyjny byłby arbitralny.
-- **Model w aplikacji (`smpc_v5_calibrated`, [training_output/LAST_RUN_SUMMARY.md](training_output/LAST_RUN_SUMMARY.md)):** na starym podziale (`241` okien `test`): Accuracy `62.66%`, Macro F1 `53.32%` (`beeping` 47.62%, `clicking` 55.36%, `normal` 75.00%, `scratching` 35.29%); potok aplikacji z DSP: czułość `48.09%` przy FPR `7.27%` (próg $P(\text{fault}) \ge 0.70$). Wynik jest optymistyczny: ten `test` służył do wyboru wariantu, a podział był po pliku i zawierał duplikaty MP3/WAV. Holdout `4-min study`: FPR `0.31%` (1/320), `PC ambient`: `0/33`; przy 4 dyskach z jednej sesji to nie jest statystycznie rozstrzygające.
+- **Model w aplikacji (od 2026-12-20):** model C z builda demo (`normal_logit_bias = −1.4`), prototyp nieoceniony protokołem CV po dyskach.
+- **Poprzedni model aplikacji (`smpc_v5_calibrated`, [training_output/LAST_RUN_SUMMARY.md](training_output/LAST_RUN_SUMMARY.md)):** na starym podziale (`241` okien `test`): Accuracy `62.66%`, Macro F1 `53.32%` (`beeping` 47.62%, `clicking` 55.36%, `normal` 75.00%, `scratching` 35.29%); potok aplikacji z DSP: czułość `48.09%` przy FPR `7.27%` (próg $P(\text{fault}) \ge 0.70$). Wynik jest optymistyczny: ten `test` służył do wyboru wariantu, a podział był po pliku i zawierał duplikaty MP3/WAV. Holdout `4-min study`: FPR `0.31%` (1/320), `PC ambient`: `0/33`; przy 4 dyskach z jednej sesji to nie jest statystycznie rozstrzygające.
 - **`smpc_v6`** (podział po dyskach, `247` okien `test`): FPR `25.8%` (CI 10–45%), czułość `66.7%` (51–82%). Nie eksportowany.
 
 ### Dlaczego wcześniejsze wyniki były zawyżone

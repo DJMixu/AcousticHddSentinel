@@ -41,7 +41,8 @@
     <string name="specs_title">Specyfikacja Techniczna</string>
     <string name="drawer_header_title">Acoustic HDD Sentinel</string>
     <string name="drawer_header_subtitle">Deep Audio Spectrogram AI &amp; RPM Sentinel</string>
-    <string name="drawer_header_version">v5.2.0 • Pure Java 17 / ONNX INT8</string>
+    <string name="drawer_header_version">v1.0.0 (prototyp) • Java 17 / ONNX INT8</string>
+    <string name="prototype_notice">Prototyp badawczy. Wynik może być błędny i nie zastępuje odczytu SMART ani kopii zapasowej danych. „Sprawny” oznacza tylko, że nie słychać awarii.</string>
 
     <!-- Dostępność i opisy -->
     <string name="desc_open_drawer">Otwórz menu nawigacyjne</string>
